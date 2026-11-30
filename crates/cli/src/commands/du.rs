@@ -683,6 +683,23 @@ mod tests {
         assert_eq!(initial.object_count, 7);
     }
 
+    #[test]
+    fn scoping_an_unmeasured_bucket_reports_pending_statistics_not_not_found() {
+        let mut report = snapshot(100);
+        report.unmeasured_buckets.push("waiting".into());
+        let request = UsageScanRequest {
+            bucket: Some("waiting".into()),
+            prefix: None,
+            include_versions: false,
+            include_incomplete_uploads: false,
+        };
+
+        let error = scope_snapshot(report, "alias", &request).expect_err("bucket is unmeasured");
+
+        assert!(matches!(error, Error::UnsupportedFeature(message)
+            if message == "Usage statistics for existing bucket 'alias/waiting' are pending or unavailable"));
+    }
+
     #[tokio::test]
     async fn du_uses_advertised_server_snapshot_without_scanning() {
         let target = parse_target("local").expect("valid target");
