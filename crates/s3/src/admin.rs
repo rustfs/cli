@@ -5441,8 +5441,15 @@ impl AdminApi for AdminClient {
         self.request(Method::GET, "/tier", None, None).await
     }
 
-    async fn tier_stats(&self) -> Result<serde_json::Value> {
-        self.request(Method::GET, "/tier-stats", None, None).await
+    async fn tier_stats(&self, tier: Option<&str>) -> Result<serde_json::Value> {
+        let query = tier.map(|name| [("tier", name)]);
+        self.request(
+            Method::GET,
+            "/tier-stats",
+            query.as_ref().map(|q| q.as_slice()),
+            None,
+        )
+        .await
     }
 
     async fn add_tier(&self, config: rc_core::admin::TierConfig) -> Result<()> {

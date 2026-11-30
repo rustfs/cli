@@ -5,7 +5,7 @@
 use clap::{Args, Subcommand};
 use comfy_table::{ContentArrangement, Table};
 use rc_core::admin::{AdminApi, TierConfig, TierCreds, TierType};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::exit_code::ExitCode;
 use crate::output::{Formatter, OutputConfig};
@@ -126,13 +126,82 @@ struct TierOperationOutput {
     action: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TierStatsCounters {
+    #[serde(alias = "total_size")]
+    total_size: u64,
+    #[serde(alias = "num_objects")]
+    num_objects: u64,
+    #[serde(alias = "num_versions")]
+    num_versions: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TierInventoryStatus {
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TierActivityStatus {
+    status: String,
+    nodes_reporting: usize,
+    nodes_expected: usize,
+    #[serde(default)]
+    unavailable_nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TierInfoV2Entry {
+    name: String,
+    #[serde(default)]
+    inventory: Option<TierStatsCounters>,
+    transitions_last24h: TierStatsCounters,
+    #[serde(default)]
+    transitions_updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TierStatsV2Payload {
+    contract_version: u32,
+    inventory: TierInventoryStatus,
+    activity: TierActivityStatus,
+    tiers: Vec<TierInfoV2Entry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TierInfoStats {
+    contract_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inventory_status: Option<TierInventoryStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inventory: Option<TierStatsCounters>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity_status: Option<TierActivityStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transitions_last24h: Option<TierStatsCounters>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transitions_updated_at: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TierInfoOutput {
     tier_name: String,
     config: TierConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
-    stats: Option<serde_json::Value>,
+    stats: Option<TierInfoStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats_error: Option<String>,
 }
 
 /// Execute a tier subcommand
@@ -300,9 +369,12 @@ async fn execute_info(args: TierNameArg, output_config: OutputConfig) -> ExitCod
     };
 
     let tier_name = config.tier_name().to_string();
-    let stats = match client.tier_stats().await {
-        Ok(stats) => stats.get(&tier_name).cloned(),
-        Err(_) => None,
+    let (stats, stats_error) = match client.tier_stats(Some(&tier_name)).await {
+        Ok(raw) => match extract_tier_stats(&raw, &tier_name) {
+            Ok(stats) => (stats, None),
+            Err(error) => (None, Some(error)),
+        },
+        Err(error) => (None, Some(error.to_string())),
     };
 
     if formatter.is_json() {
@@ -310,27 +382,168 @@ async fn execute_info(args: TierNameArg, output_config: OutputConfig) -> ExitCod
             tier_name,
             config,
             stats,
+            stats_error,
         });
     } else {
-        formatter.println(&format!("Tier: {}", config.tier_name()));
-        formatter.println(&format!("Type: {}", config.tier_type));
-        formatter.println(&format!("Endpoint: {}", config.endpoint()));
-        formatter.println(&format!("Bucket: {}", config.bucket()));
-        formatter.println(&format!("Prefix: {}", display_or_dash(config.prefix())));
-        formatter.println(&format!("Region: {}", display_or_dash(config.region())));
-        if let Some(stats) = stats {
-            formatter.println("Stats:");
-            match serde_json::to_string_pretty(&stats) {
-                Ok(pretty) => formatter.println(&pretty),
-                Err(error) => {
-                    formatter.error(&format!("Failed to format tier stats: {error}"));
-                    return ExitCode::GeneralError;
-                }
-            }
+        for line in format_tier_info_lines(&config, stats.as_ref(), stats_error.as_deref()) {
+            formatter.println(&line);
         }
     }
 
     ExitCode::Success
+}
+
+fn extract_tier_stats(
+    raw: &serde_json::Value,
+    tier_name: &str,
+) -> std::result::Result<Option<TierInfoStats>, String> {
+    let Some(obj) = raw.as_object() else {
+        return Err("unexpected tier-stats response format".to_string());
+    };
+
+    if obj.contains_key("contractVersion") || obj.contains_key("tiers") {
+        let payload: TierStatsV2Payload = serde_json::from_value(raw.clone())
+            .map_err(|error| format!("failed to parse tier-stats v2 response: {error}"))?;
+        let matched = payload
+            .tiers
+            .into_iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(tier_name));
+
+        let inventory = if payload.inventory.status == "accounted" {
+            matched.as_ref().and_then(|entry| entry.inventory.clone())
+        } else {
+            None
+        };
+        let (transitions_last24h, transitions_updated_at) = match matched {
+            Some(entry) => (
+                Some(entry.transitions_last24h),
+                entry.transitions_updated_at,
+            ),
+            None => (None, None),
+        };
+
+        return Ok(Some(TierInfoStats {
+            contract_version: payload.contract_version,
+            inventory_status: Some(payload.inventory),
+            inventory,
+            activity_status: Some(payload.activity),
+            transitions_last24h,
+            transitions_updated_at,
+        }));
+    }
+
+    // Backward-compatible V1 fallback: top-level map of tier name -> rolling 24h counters.
+    let Some((_, value)) = obj
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(tier_name))
+    else {
+        return Ok(None);
+    };
+
+    let counters: TierStatsCounters = serde_json::from_value(value.clone())
+        .map_err(|error| format!("failed to parse legacy tier-stats response: {error}"))?;
+    Ok(Some(TierInfoStats {
+        contract_version: 1,
+        inventory_status: None,
+        inventory: None,
+        activity_status: None,
+        transitions_last24h: Some(counters),
+        transitions_updated_at: None,
+    }))
+}
+
+fn format_tier_info_lines(
+    config: &TierConfig,
+    stats: Option<&TierInfoStats>,
+    stats_error: Option<&str>,
+) -> Vec<String> {
+    let mut lines = vec![
+        format!("Tier: {}", config.tier_name()),
+        format!("Type: {}", config.tier_type),
+        format!("Endpoint: {}", config.endpoint()),
+        format!("Bucket: {}", config.bucket()),
+        format!("Prefix: {}", display_or_dash(config.prefix())),
+        format!("Region: {}", display_or_dash(config.region())),
+    ];
+
+    if let Some(error) = stats_error {
+        lines.push(String::new());
+        lines.push(format!("Stats: unavailable ({error})"));
+        return lines;
+    }
+
+    let Some(stats) = stats else {
+        return lines;
+    };
+
+    if let Some(status) = &stats.inventory_status {
+        lines.push(String::new());
+        lines.push("Inventory (cluster-wide):".to_string());
+        lines.push(format!("  Status: {}", format_inventory_status(status)));
+        if let Some(inv) = &stats.inventory {
+            lines.push(format!(
+                "  Size: {} ({} B)",
+                humansize::format_size(inv.total_size, humansize::BINARY),
+                inv.total_size
+            ));
+            lines.push(format!("  Objects: {}", inv.num_objects));
+            lines.push(format!("  Versions: {}", inv.num_versions));
+        } else if status.status == "accounted" {
+            lines.push("  Usage: no inventory recorded for this tier yet".to_string());
+        }
+    }
+
+    if let Some(transitions) = &stats.transitions_last24h {
+        lines.push(String::new());
+        lines.push("Transitions (last 24h):".to_string());
+        if let Some(activity) = &stats.activity_status {
+            lines.push(format!(
+                "  Status: {}",
+                format_activity_status(activity, stats.transitions_updated_at.as_deref())
+            ));
+        }
+        lines.push(format!(
+            "  Size: {} ({} B)",
+            humansize::format_size(transitions.total_size, humansize::BINARY),
+            transitions.total_size
+        ));
+        lines.push(format!("  Objects: {}", transitions.num_objects));
+        lines.push(format!("  Versions: {}", transitions.num_versions));
+    }
+
+    lines
+}
+
+fn format_inventory_status(status: &TierInventoryStatus) -> String {
+    let mut details = Vec::new();
+    if let Some(updated_at) = &status.updated_at {
+        details.push(format!("updated: {updated_at}"));
+    }
+    if let Some(detail) = &status.detail {
+        details.push(detail.clone());
+    }
+    if details.is_empty() {
+        status.status.clone()
+    } else {
+        format!("{} ({})", status.status, details.join("; "))
+    }
+}
+
+fn format_activity_status(activity: &TierActivityStatus, updated_at: Option<&str>) -> String {
+    let mut details = vec![format!(
+        "{}/{} nodes",
+        activity.nodes_reporting, activity.nodes_expected
+    )];
+    if !activity.unavailable_nodes.is_empty() {
+        details.push(format!(
+            "unavailable: {}",
+            activity.unavailable_nodes.join(", ")
+        ));
+    }
+    if let Some(updated_at) = updated_at {
+        details.push(format!("updated: {updated_at}"));
+    }
+    format!("{} ({})", activity.status, details.join("; "))
 }
 
 fn find_tier_config<'a>(tiers: &'a [TierConfig], tier_name: &str) -> Option<&'a TierConfig> {
@@ -641,5 +854,200 @@ mod tests {
 
         let code = execute_add(args, OutputConfig::default()).await;
         assert_eq!(code, ExitCode::UsageError);
+    }
+
+    fn sample_s3_tier_config() -> TierConfig {
+        build_tier_config(&TierConfigParams {
+            tier_type: TierType::S3,
+            name: "COLD",
+            endpoint: "https://s3.example.com",
+            access_key: "AKID",
+            secret_key: "SECRET",
+            bucket: "cold-archive",
+            prefix: "prod/",
+            region: "us-ashburn-1",
+            storage_class: "",
+        })
+    }
+
+    #[test]
+    fn test_extract_tier_stats_v2_accounted_case_insensitive() {
+        let raw = serde_json::json!({
+            "contractVersion": 2,
+            "inventory": {
+                "status": "accounted",
+                "updatedAt": "2026-11-30T06:00:00Z"
+            },
+            "activity": {
+                "status": "complete",
+                "nodesReporting": 4,
+                "nodesExpected": 4,
+                "unavailableNodes": []
+            },
+            "tiers": [
+                {
+                    "name": "COLD",
+                    "type": "s3",
+                    "inventory": {
+                        "totalSize": 2048,
+                        "numObjects": 5,
+                        "numVersions": 7
+                    },
+                    "transitionsLast24h": {
+                        "totalSize": 512,
+                        "numObjects": 1,
+                        "numVersions": 2
+                    },
+                    "transitionsUpdatedAt": "2026-11-30T06:00:00Z"
+                }
+            ]
+        });
+
+        let stats = extract_tier_stats(&raw, "cold")
+            .expect("v2 response should parse")
+            .expect("matched tier stats should be present");
+
+        assert_eq!(stats.contract_version, 2);
+        assert_eq!(
+            stats.inventory,
+            Some(TierStatsCounters {
+                total_size: 2048,
+                num_objects: 5,
+                num_versions: 7,
+            })
+        );
+        assert_eq!(
+            stats.transitions_last24h,
+            Some(TierStatsCounters {
+                total_size: 512,
+                num_objects: 1,
+                num_versions: 2,
+            })
+        );
+
+        let lines = format_tier_info_lines(&sample_s3_tier_config(), Some(&stats), None);
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("Inventory (cluster-wide):"));
+        assert!(rendered.contains("Status: accounted (updated: 2026-11-30T06:00:00Z)"));
+        assert!(rendered.contains("Size: 2 KiB (2048 B)"));
+        assert!(rendered.contains("Objects: 5"));
+        assert!(rendered.contains("Versions: 7"));
+        assert!(rendered.contains("Transitions (last 24h):"));
+        assert!(rendered.contains("Status: complete (4/4 nodes; updated: 2026-11-30T06:00:00Z)"));
+        assert!(rendered.contains("Size: 512 B (512 B)"));
+    }
+
+    #[test]
+    fn test_extract_tier_stats_v2_not_accounted_does_not_fabricate_zero_inventory() {
+        let raw = serde_json::json!({
+            "contractVersion": 2,
+            "inventory": {
+                "status": "not-accounted",
+                "detail": "the persisted usage snapshot carries no per-tier accounting"
+            },
+            "activity": {
+                "status": "partial",
+                "nodesReporting": 2,
+                "nodesExpected": 3,
+                "unavailableNodes": ["node-3:9000"]
+            },
+            "tiers": [
+                {
+                    "name": "COLD",
+                    "type": "s3",
+                    "transitionsLast24h": {
+                        "totalSize": 1024,
+                        "numObjects": 2,
+                        "numVersions": 2
+                    }
+                }
+            ]
+        });
+
+        let stats = extract_tier_stats(&raw, "COLD")
+            .expect("v2 not-accounted response should parse")
+            .expect("stats wrapper should be returned");
+
+        assert!(stats.inventory.is_none());
+        let lines = format_tier_info_lines(&sample_s3_tier_config(), Some(&stats), None);
+        let rendered = lines.join("\n");
+        assert!(rendered.contains(
+            "Status: not-accounted (the persisted usage snapshot carries no per-tier accounting)"
+        ));
+        assert!(!rendered.contains("Size: 0 B"));
+        assert!(rendered.contains("Status: partial (2/3 nodes; unavailable: node-3:9000)"));
+        assert!(rendered.contains("Size: 1 KiB (1024 B)"));
+    }
+
+    #[test]
+    fn test_extract_tier_stats_v2_accounted_without_tier_inventory_entry() {
+        let raw = serde_json::json!({
+            "contractVersion": 2,
+            "inventory": {
+                "status": "accounted",
+                "updatedAt": "2026-11-30T06:00:00Z"
+            },
+            "activity": {
+                "status": "complete",
+                "nodesReporting": 1,
+                "nodesExpected": 1,
+                "unavailableNodes": []
+            },
+            "tiers": [
+                {
+                    "name": "COLD",
+                    "type": "s3",
+                    "transitionsLast24h": {
+                        "totalSize": 0,
+                        "numObjects": 0,
+                        "numVersions": 0
+                    }
+                }
+            ]
+        });
+
+        let stats = extract_tier_stats(&raw, "COLD")
+            .expect("v2 response should parse")
+            .expect("stats should be present");
+        assert!(stats.inventory.is_none());
+
+        let lines = format_tier_info_lines(&sample_s3_tier_config(), Some(&stats), None);
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("Usage: no inventory recorded for this tier yet"));
+    }
+
+    #[test]
+    fn test_extract_tier_stats_v1_legacy_fallback() {
+        let raw = serde_json::json!({
+            "COLD": {
+                "total_size": 4096,
+                "num_objects": 3,
+                "num_versions": 4
+            }
+        });
+
+        let stats = extract_tier_stats(&raw, "cold")
+            .expect("v1 legacy map should parse")
+            .expect("tier entry should match case-insensitively");
+
+        assert_eq!(stats.contract_version, 1);
+        assert!(stats.inventory.is_none());
+        assert_eq!(
+            stats.transitions_last24h,
+            Some(TierStatsCounters {
+                total_size: 4096,
+                num_objects: 3,
+                num_versions: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn test_extract_tier_stats_rejects_malformed_payload_and_formats_error() {
+        let err = extract_tier_stats(&serde_json::json!(["unexpected"]), "COLD")
+            .expect_err("non-object payload must fail loudly");
+        let lines = format_tier_info_lines(&sample_s3_tier_config(), None, Some(&err));
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("Stats: unavailable (unexpected tier-stats response format)"));
     }
 }

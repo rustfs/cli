@@ -332,8 +332,8 @@ pub trait AdminApi: Send + Sync {
     /// List all configured storage tiers
     async fn list_tiers(&self) -> Result<Vec<TierConfig>>;
 
-    /// Get tier statistics
-    async fn tier_stats(&self) -> Result<serde_json::Value>;
+    /// Get tier statistics (optionally filtered by tier name)
+    async fn tier_stats(&self, tier: Option<&str>) -> Result<serde_json::Value>;
 
     /// Add a new storage tier
     async fn add_tier(&self, config: TierConfig) -> Result<()>;
