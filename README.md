@@ -398,6 +398,8 @@ rc du local/photos --incomplete
 rc du local --snapshot
 ```
 
+During sustained writes or lifecycle transitions, `rc du local/photos --snapshot` can show the latest completed scanner traversal as an estimate until the bucket has certified usage. The output includes the original observation time. JSON reports mark the result as partial and include the bucket in `data.observed_statistics`. Cluster totals exclude these estimates.
+
 For large buckets, a live scan may take many S3 requests. Existing scripts using `--fallback` still try the snapshot first. See the [operational utilities reference](docs/reference/rc/ops.md) for permissions, version counts, and partial results.
 
 ## Command Overview
