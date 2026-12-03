@@ -36,7 +36,7 @@ Download the appropriate `.deb` or `.rpm` package from the [Releases](https://gi
 ### Homebrew (macOS/Linux)
 
 ```bash
-brew install rustfs/tap/rc
+brew install rustfs-cli
 ```
 
 ### Scoop (Windows)
