@@ -143,6 +143,9 @@ pub struct UsageReport {
     /// Original complete measurement times, independent of owner fencing.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub bucket_snapshot_at: std::collections::BTreeMap<String, Timestamp>,
+    /// Full scanner traversals that lack a bucket certificate, keyed by their original observation time.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub observed_statistics: std::collections::BTreeMap<String, Timestamp>,
     /// Initial measurements, keyed by bucket and original checkpoint time.
     /// These rows are partial and never replace complete server measurements.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -182,6 +185,7 @@ impl UsageReport {
     /// Create an empty report that can be populated with bucket rows.
     pub fn empty(source: UsageSource, scope: UsageScope, path: Option<String>) -> Self {
         Self {
+            observed_statistics: Default::default(),
             initial_statistics: Default::default(),
             bucket_snapshot_at: Default::default(),
             unmeasured_buckets: Vec::new(),
@@ -222,29 +226,28 @@ impl UsageReport {
             .sort_by(|left, right| left.name.cmp(&right.name));
         self.failures
             .sort_by(|left, right| left.bucket.cmp(&right.bucket));
-        self.total_bytes = self.buckets.iter().fold(0_u64, |total, bucket| {
+        // A bucket-scoped estimate describes that bucket alone. A cluster total
+        // excludes observations because concurrent changes prevented certification.
+        let counted = self.buckets.iter().filter(|row| {
+            self.scope != UsageScope::Cluster || !self.observed_statistics.contains_key(&row.name)
+        });
+        self.total_bytes = counted.clone().fold(0_u64, |total, bucket| {
             total.saturating_add(bucket.total_bytes)
         });
-        self.object_count = self.buckets.iter().fold(0_u64, |total, bucket| {
+        self.object_count = counted.clone().fold(0_u64, |total, bucket| {
             total.saturating_add(bucket.object_count)
         });
-        self.version_count = sum_optional(self.buckets.iter().map(|bucket| bucket.version_count))
+        self.version_count = sum_optional(counted.clone().map(|bucket| bucket.version_count))
             .or_else(|| versions_were_requested.then_some(0));
         self.delete_marker_count =
-            sum_optional(self.buckets.iter().map(|bucket| bucket.delete_marker_count))
+            sum_optional(counted.clone().map(|bucket| bucket.delete_marker_count))
                 .or_else(|| delete_markers_were_requested.then_some(0));
-        self.incomplete_upload_count = sum_optional(
-            self.buckets
-                .iter()
-                .map(|bucket| bucket.incomplete_upload_count),
-        )
-        .or_else(|| incomplete_uploads_were_requested.then_some(0));
-        self.incomplete_upload_bytes = sum_optional(
-            self.buckets
-                .iter()
-                .map(|bucket| bucket.incomplete_upload_bytes),
-        )
-        .or_else(|| incomplete_bytes_were_requested.then_some(0));
+        self.incomplete_upload_count =
+            sum_optional(counted.clone().map(|bucket| bucket.incomplete_upload_count))
+                .or_else(|| incomplete_uploads_were_requested.then_some(0));
+        self.incomplete_upload_bytes =
+            sum_optional(counted.map(|bucket| bucket.incomplete_upload_bytes))
+                .or_else(|| incomplete_bytes_were_requested.then_some(0));
     }
 }
 
