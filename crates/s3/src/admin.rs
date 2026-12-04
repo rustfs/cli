@@ -60,8 +60,13 @@ use rc_core::admin::{
     SiteStatusOptions, StorageInfo, UpdateGroupMembersRequest, UpdateServiceAccountRequest, User,
     UserCredentialApi, UserMfaStatus, UserStatus,
 };
+use rc_core::lifecycle::{
+    HOURLY_LIFECYCLE_VERSION, HourlyLifecycleConfiguration, HourlyLifecycleRule,
+};
 use rc_core::{Alias, Error, Result};
-use reqwest::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{
+    CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, IF_MATCH,
+};
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -376,6 +381,87 @@ impl AdminClient {
 
     fn admin_v4_url(&self, path: &str) -> String {
         format!("{}/rustfs/admin/v4{}", self.endpoint, path)
+    }
+
+    /// Read a bucket's hourly rules and revision, including an empty configuration.
+    pub async fn get_hourly_lifecycle(&self, bucket: &str) -> Result<HourlyLifecycleConfiguration> {
+        self.hourly_lifecycle_request(Method::GET, bucket, &[], None)
+            .await
+    }
+
+    /// Replace hourly rules if the read revision still matches the server.
+    pub async fn put_hourly_lifecycle(
+        &self,
+        bucket: &str,
+        revision: &str,
+        rules: &[HourlyLifecycleRule],
+    ) -> Result<()> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "version": HOURLY_LIFECYCLE_VERSION,
+            "rules": rules,
+        }))?;
+        self.hourly_lifecycle_request(Method::PUT, bucket, &body, Some(revision))
+            .await?;
+        Ok(())
+    }
+
+    async fn hourly_lifecycle_request(
+        &self,
+        method: Method,
+        bucket: &str,
+        body: &[u8],
+        revision: Option<&str>,
+    ) -> Result<HourlyLifecycleConfiguration> {
+        let url = self.admin_v4_url(&format!(
+            "/buckets/{}/lifecycle/hourly",
+            urlencoding::encode(bucket),
+        ));
+        let mut headers = self.request_headers(body)?;
+        if let Some(revision) = revision {
+            let condition = HeaderValue::from_str(&format!("\"{revision}\""))
+                .map_err(|_| Error::General("Invalid hourly lifecycle revision".into()))?;
+            headers.insert(IF_MATCH, condition);
+        }
+        let headers = self.sign_request(&method, &url, &headers, body).await?;
+        let mut request = self.http_client.request(method, &url).headers(headers);
+        if !body.is_empty() {
+            request = request.body(body.to_vec());
+        }
+
+        let response = request
+            .send()
+            .await
+            .map_err(|error| Error::Network(format!("Hourly lifecycle request failed: {error}")))?;
+        let status = response.status();
+        let body =
+            read_bounded_response_body(response, 1024 * 1024, "Hourly lifecycle response").await?;
+        if !status.is_success() {
+            return Err(match status {
+                StatusCode::UPGRADE_REQUIRED if body.is_empty() => Error::UnsupportedFeature(
+                    "Hourly lifecycle requires a newer RustFS server".into(),
+                ),
+                StatusCode::PRECONDITION_FAILED => Error::Conflict(
+                    "Hourly lifecycle rules changed. Read the latest rules and retry".into(),
+                ),
+                _ => self.map_error(status, &String::from_utf8_lossy(&body)),
+            });
+        }
+        let config: HourlyLifecycleConfiguration = serde_json::from_slice(&body)?;
+        if config.version != HOURLY_LIFECYCLE_VERSION {
+            return Err(Error::UnsupportedFeature(format!(
+                "Hourly lifecycle format version {}",
+                config.version
+            )));
+        }
+        if config.revision.is_empty()
+            || !config
+                .revision
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(Error::General("Invalid hourly lifecycle revision".into()));
+        }
+        Ok(config)
     }
 
     pub(crate) const fn http_client(&self) -> &Client {
