@@ -275,6 +275,19 @@ rc ilm tier remove WARM local --force
 rc ilm restore local/my-bucket/archived-file.dat --days 7
 ```
 
+On a RustFS server with hourly lifecycle support, expire current cache objects after a fixed number of hours. RustFS measures their age from the last write and removes eligible objects asynchronously.
+
+```bash
+rc bucket lifecycle rule add local/runner-cache --prefix cache/ --expiry-hours 6
+rc bucket lifecycle rule list local/runner-cache --include-hourly
+rc bucket lifecycle rule edit local/runner-cache --scope hourly --id RULE_ID --expiry-hours 12
+rc bucket lifecycle rule export local/runner-cache --scope hourly > hourly.json
+rc bucket lifecycle rule import local/runner-cache hourly.json --scope hourly
+rc bucket lifecycle rule remove local/runner-cache --scope hourly --id RULE_ID
+```
+
+Use `--scope hourly` to manage the hourly configuration. When the RustFS admin API uses a separate address, pass `--admin-endpoint` to these commands.
+
 ### Bucket Replication
 
 ```bash

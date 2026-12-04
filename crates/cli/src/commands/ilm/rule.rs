@@ -11,9 +11,12 @@ use rc_core::{
 };
 use rc_s3::S3Client;
 use serde::Serialize;
+use std::num::NonZeroU32;
 
 use crate::exit_code::ExitCode;
 use crate::output::{Formatter, OutputConfig};
+
+mod hourly;
 
 #[derive(Subcommand, Debug)]
 pub enum RuleCommands {
@@ -24,7 +27,7 @@ pub enum RuleCommands {
     Edit(EditRuleArgs),
 
     /// List lifecycle rules on a bucket
-    List(BucketArg),
+    List(ListRuleArgs),
 
     /// Remove lifecycle rules from a bucket
     Remove(RemoveRuleArgs),
@@ -44,6 +47,19 @@ pub struct BucketArg {
     /// Force operation even if capability detection fails
     #[arg(long)]
     pub force: bool,
+
+    #[command(flatten)]
+    pub lifecycle: hourly::LifecycleArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct ListRuleArgs {
+    #[command(flatten)]
+    pub bucket: BucketArg,
+
+    /// Include the RustFS hourly rules alongside the standard S3 rules.
+    #[arg(long, conflicts_with = "scope")]
+    pub include_hourly: bool,
 }
 
 #[derive(Args, Debug)]
@@ -58,6 +74,10 @@ pub struct AddRuleArgs {
     /// Expiration date for current versions (ISO 8601)
     #[arg(long)]
     pub expiry_date: Option<String>,
+
+    /// Expire current versions after this many hours (RustFS extension).
+    #[arg(long, value_parser = hourly::parse_hours, conflicts_with_all = ["expiry_days", "expiry_date", "expired_object_delete_marker"])]
+    pub expiry_hours: Option<NonZeroU32>,
 
     /// Transition days for current versions
     #[arg(long)]
@@ -102,6 +122,9 @@ pub struct AddRuleArgs {
     /// Force operation even if capability detection fails
     #[arg(long)]
     pub force: bool,
+
+    #[command(flatten)]
+    pub lifecycle: hourly::LifecycleArgs,
 }
 
 #[derive(Args, Debug)]
@@ -120,6 +143,10 @@ pub struct EditRuleArgs {
     /// Expiration date for current versions (ISO 8601)
     #[arg(long)]
     pub expiry_date: Option<String>,
+
+    /// Set the duration of an existing RustFS hourly expiration rule.
+    #[arg(long, value_parser = hourly::parse_hours, conflicts_with_all = ["expiry_days", "expiry_date", "expired_object_delete_marker"])]
+    pub expiry_hours: Option<NonZeroU32>,
 
     /// Transition days for current versions
     #[arg(long)]
@@ -164,6 +191,9 @@ pub struct EditRuleArgs {
     /// Force operation even if capability detection fails
     #[arg(long)]
     pub force: bool,
+
+    #[command(flatten)]
+    pub lifecycle: hourly::LifecycleArgs,
 }
 
 #[derive(Args, Debug)]
@@ -175,13 +205,16 @@ pub struct RemoveRuleArgs {
     #[arg(long)]
     pub id: Option<String>,
 
-    /// Remove all lifecycle rules
+    /// Remove all rules in the selected scope
     #[arg(long)]
     pub all: bool,
 
     /// Force operation even if capability detection fails
     #[arg(long)]
     pub force: bool,
+
+    #[command(flatten)]
+    pub lifecycle: hourly::LifecycleArgs,
 }
 
 #[derive(Args, Debug)]
@@ -195,6 +228,9 @@ pub struct ImportRuleArgs {
     /// Force operation even if capability detection fails
     #[arg(long)]
     pub force: bool,
+
+    #[command(flatten)]
+    pub lifecycle: hourly::LifecycleArgs,
 }
 
 #[derive(Debug, Serialize)]
@@ -224,6 +260,10 @@ pub async fn execute(cmd: RuleCommands, output_config: OutputConfig) -> ExitCode
 
 async fn execute_add(args: AddRuleArgs, output_config: OutputConfig) -> ExitCode {
     let formatter = Formatter::new(output_config);
+
+    if args.expiry_hours.is_some() || args.lifecycle.is_hourly() {
+        return hourly::add(args, &formatter).await;
+    }
 
     if let Err(error) = validate_expired_delete_marker_inputs(
         args.expired_object_delete_marker,
@@ -369,6 +409,10 @@ async fn execute_add(args: AddRuleArgs, output_config: OutputConfig) -> ExitCode
 
 async fn execute_edit(args: EditRuleArgs, output_config: OutputConfig) -> ExitCode {
     let formatter = Formatter::new(output_config);
+
+    if args.expiry_hours.is_some() || args.lifecycle.is_hourly() {
+        return hourly::edit(args, &formatter).await;
+    }
 
     let (alias_name, bucket) = match parse_bucket_path(&args.path) {
         Ok(parts) => parts,
@@ -523,8 +567,14 @@ async fn execute_edit(args: EditRuleArgs, output_config: OutputConfig) -> ExitCo
     }
 }
 
-async fn execute_list(args: BucketArg, output_config: OutputConfig) -> ExitCode {
+async fn execute_list(args: ListRuleArgs, output_config: OutputConfig) -> ExitCode {
     let formatter = Formatter::new(output_config);
+    let include_hourly = args.include_hourly;
+    let args = args.bucket;
+
+    if args.lifecycle.is_hourly() {
+        return hourly::list(&args, &formatter).await;
+    }
 
     let (alias_name, bucket) = match parse_bucket_path(&args.path) {
         Ok(parts) => parts,
@@ -547,12 +597,29 @@ async fn execute_list(args: BucketArg, output_config: OutputConfig) -> ExitCode 
         }
     };
 
+    let hourly_rules = if include_hourly {
+        match hourly::read(&args.path, &args.lifecycle).await {
+            Ok((_, _, config)) => Some(config.rules),
+            Err(error) => return hourly::report_error(&formatter, error),
+        }
+    } else {
+        None
+    };
+
     if formatter.is_json() {
-        formatter.json(&RuleListOutput { bucket, rules });
+        if let Some(hourly_rules) = hourly_rules {
+            formatter.json(&serde_json::json!({
+                "bucket": bucket,
+                "standardRules": rules,
+                "hourlyRules": hourly_rules,
+            }));
+        } else {
+            formatter.json(&RuleListOutput { bucket, rules });
+        }
         return ExitCode::Success;
     }
 
-    if rules.is_empty() {
+    if rules.is_empty() && hourly_rules.as_ref().is_none_or(Vec::is_empty) {
         formatter.println("No lifecycle rules found.");
         return ExitCode::Success;
     }
@@ -588,6 +655,10 @@ async fn execute_list(args: BucketArg, output_config: OutputConfig) -> ExitCode 
         ]);
     }
 
+    for rule in hourly_rules.iter().flatten() {
+        table.add_row(hourly::list_row(rule));
+    }
+
     formatter.println(&table.to_string());
     ExitCode::Success
 }
@@ -598,6 +669,10 @@ async fn execute_remove(args: RemoveRuleArgs, output_config: OutputConfig) -> Ex
     if args.id.is_none() && !args.all {
         formatter.error("Either --id or --all is required");
         return ExitCode::UsageError;
+    }
+
+    if args.lifecycle.is_hourly() {
+        return hourly::remove(args, &formatter).await;
     }
 
     let (alias_name, bucket) = match parse_bucket_path(&args.path) {
@@ -682,6 +757,10 @@ async fn execute_remove(args: RemoveRuleArgs, output_config: OutputConfig) -> Ex
 async fn execute_export(args: BucketArg, output_config: OutputConfig) -> ExitCode {
     let formatter = Formatter::new(output_config);
 
+    if args.lifecycle.is_hourly() {
+        return hourly::export(&args, &formatter).await;
+    }
+
     let (alias_name, bucket) = match parse_bucket_path(&args.path) {
         Ok(parts) => parts,
         Err(error) => {
@@ -710,6 +789,10 @@ async fn execute_export(args: BucketArg, output_config: OutputConfig) -> ExitCod
 
 async fn execute_import(args: ImportRuleArgs, output_config: OutputConfig) -> ExitCode {
     let formatter = Formatter::new(output_config);
+
+    if args.lifecycle.is_hourly() {
+        return hourly::import(args, &formatter).await;
+    }
 
     let (alias_name, bucket) = match parse_bucket_path(&args.path) {
         Ok(parts) => parts,
@@ -1029,6 +1112,7 @@ mod tests {
             path: "invalid-path".to_string(),
             expiry_days: Some(30),
             expiry_date: None,
+            expiry_hours: None,
             transition_days: None,
             transition_date: None,
             storage_class: None,
@@ -1040,6 +1124,7 @@ mod tests {
             newer_noncurrent_versions: None,
             disable: false,
             force: false,
+            lifecycle: Default::default(),
         };
 
         let code = execute_add(args, OutputConfig::default()).await;
@@ -1052,6 +1137,7 @@ mod tests {
             path: "local/my-bucket".to_string(),
             expiry_days: Some(30),
             expiry_date: None,
+            expiry_hours: None,
             transition_days: None,
             transition_date: None,
             storage_class: None,
@@ -1063,6 +1149,7 @@ mod tests {
             newer_noncurrent_versions: None,
             disable: false,
             force: false,
+            lifecycle: Default::default(),
         };
 
         let code = execute_add(args, OutputConfig::default()).await;
@@ -1210,6 +1297,7 @@ mod tests {
                 path: "missing-alias/my-bucket".to_string(),
                 file: config_path.to_string_lossy().into_owned(),
                 force: false,
+                lifecycle: Default::default(),
             },
             OutputConfig::default(),
         )
@@ -1225,6 +1313,7 @@ mod tests {
             id: None,
             all: false,
             force: false,
+            lifecycle: Default::default(),
         };
 
         let code = execute_remove(args, OutputConfig::default()).await;

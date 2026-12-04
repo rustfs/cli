@@ -17,6 +17,58 @@ pub struct LifecycleConfiguration {
     pub rules: Vec<LifecycleRule>,
 }
 
+/// The RustFS hourly lifecycle wire and export format version.
+pub const HOURLY_LIFECYCLE_VERSION: u32 = 1;
+
+/// An authoritative hourly lifecycle configuration and its write precondition.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HourlyLifecycleConfiguration {
+    pub version: u32,
+    pub revision: String,
+    pub rules: Vec<HourlyLifecycleRule>,
+}
+
+/// A portable hourly lifecycle document without the source bucket's revision.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HourlyLifecycleExport {
+    pub version: u32,
+    pub hourly_rules: Vec<HourlyLifecycleRule>,
+}
+
+/// An expiration rule for the current object version.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HourlyLifecycleRule {
+    pub id: String,
+    pub status: LifecycleRuleStatus,
+    pub hours: std::num::NonZeroU32,
+    pub filter: HourlyLifecycleFilter,
+}
+
+/// Conjunctive filter for an hourly lifecycle rule.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HourlyLifecycleFilter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<HourlyLifecycleTag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_size_greater_than: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_size_less_than: Option<i64>,
+}
+
+/// An exact object tag match in an hourly lifecycle filter.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HourlyLifecycleTag {
+    pub key: String,
+    pub value: String,
+}
+
 /// A single lifecycle rule
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
