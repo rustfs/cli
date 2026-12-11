@@ -63,9 +63,13 @@ pub struct StartArgs {
     #[arg(short, long)]
     pub bucket: Option<String>,
 
-    /// Object prefix to heal
+    /// Exact object key to heal, or a prefix when --recursive is set
     #[arg(short, long)]
     pub prefix: Option<String>,
+
+    /// Heal all keys with the given prefix (requires --bucket and --prefix)
+    #[arg(long)]
+    pub recursive: bool,
 
     /// Scan mode (normal or deep)
     #[arg(long, default_value = "normal")]
@@ -419,6 +423,14 @@ fn print_heal_status(status: &HealStatus, formatter: &Formatter) {
 }
 
 async fn execute_start(args: StartArgs, formatter: &Formatter) -> ExitCode {
+    if args.recursive
+        && (args.bucket.as_deref().is_none_or(str::is_empty)
+            || args.prefix.as_deref().is_none_or(str::is_empty))
+    {
+        formatter.error("--recursive requires a non-empty --bucket and --prefix.");
+        return ExitCode::UsageError;
+    }
+
     let client = match get_admin_client(&args.alias, formatter) {
         Ok(c) => c,
         Err(code) => return code,
@@ -436,6 +448,7 @@ async fn execute_start(args: StartArgs, formatter: &Formatter) -> ExitCode {
     let request = HealStartRequest {
         bucket: args.bucket,
         prefix: args.prefix,
+        recursive: args.recursive,
         scan_mode,
         remove: args.remove,
         recreate: args.recreate,

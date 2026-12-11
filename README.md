@@ -359,6 +359,11 @@ rc admin heal start local --bucket mybucket --scan-mode deep
 rc admin heal status local --bucket mybucket --client-token <TOKEN_FROM_START>
 rc admin heal stop local --bucket mybucket --client-token <TOKEN_FROM_START>
 
+# Prefix manual heal (without --recursive, --prefix selects an exact object key)
+rc admin heal start local --bucket mybucket --prefix 2026/ --recursive --scan-mode deep
+rc admin heal status local --bucket mybucket --prefix 2026/ --client-token <TOKEN_FROM_START>
+rc admin heal stop local --bucket mybucket --prefix 2026/ --client-token <TOKEN_FROM_START>
+
 # Global force stop
 rc admin heal stop local
 

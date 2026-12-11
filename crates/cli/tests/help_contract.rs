@@ -854,6 +854,7 @@ fn nested_subcommand_help_contract() {
             expected_tokens: &[
                 "--bucket",
                 "--prefix",
+                "--recursive",
                 "--scan-mode",
                 "--remove",
                 "--recreate",
