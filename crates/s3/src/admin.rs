@@ -2347,7 +2347,7 @@ fn rustfs_heal_body(request: &HealStartRequest) -> Result<Vec<u8>> {
 }
 
 fn rustfs_heal_start_body(request: &HealStartRequest) -> Result<Vec<u8>> {
-    let recursive = request
+    let root = request
         .bucket
         .as_deref()
         .is_none_or(|bucket| bucket.is_empty())
@@ -2355,6 +2355,7 @@ fn rustfs_heal_start_body(request: &HealStartRequest) -> Result<Vec<u8>> {
             .prefix
             .as_deref()
             .is_none_or(|prefix| prefix.is_empty());
+    let recursive = root || request.recursive;
     serde_json::to_vec(&RustfsHealOptions::from_request(request, recursive)).map_err(Error::Json)
 }
 
@@ -8472,6 +8473,7 @@ mod tests {
             remove: true,
             recreate: true,
             dry_run: true,
+            ..Default::default()
         };
 
         client
@@ -8511,6 +8513,7 @@ mod tests {
             remove: true,
             recreate: true,
             dry_run: true,
+            ..Default::default()
         };
 
         let status = client
