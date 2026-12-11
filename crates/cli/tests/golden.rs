@@ -19,8 +19,7 @@ mod alias_tests {
 
     /// Set up a temporary config directory for isolated testing
     fn setup_test_env() -> TempDir {
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
-        temp_dir
+        TempDir::new().expect("Failed to create temp dir")
     }
 
     #[test]

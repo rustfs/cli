@@ -687,7 +687,7 @@ impl DiscardFaultServer {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let certificate = reqwest::Certificate::from_der(certified.cert.der()).unwrap();
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -813,7 +813,7 @@ async fn delete_residue_fault_fixture_triggers_default_http2_protocol_retries() 
     let server = DiscardFaultServer::start(DiscardFault::RefusedStream).await;
     let client = reqwest::Client::builder()
         .no_proxy()
-        .add_root_certificate(server.certificate.clone())
+        .tls_certs_merge([server.certificate.clone()])
         .build()
         .unwrap();
     let error = tokio::time::timeout(

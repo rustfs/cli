@@ -399,7 +399,7 @@ fn parse_object_validity(value: &str, now: Timestamp) -> Result<Timestamp, Strin
             }
         };
         return now
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
             .checked_add(span)
             .map(|value| value.timestamp())
             .map_err(|error| format!("Retention date overflows the supported UTC range: {error}"));
