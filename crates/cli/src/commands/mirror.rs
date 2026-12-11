@@ -1797,7 +1797,12 @@ async fn finish_staged_download(
 }
 
 fn set_file_modified(path: &Path, modified: Timestamp) -> rc_core::Result<()> {
-    let modified: std::time::SystemTime = modified.into();
+    let modified = std::time::SystemTime::try_from(modified).map_err(|error| {
+        Error::General(format!(
+            "Failed to convert mirror mtime for '{}': {error}",
+            path.display()
+        ))
+    })?;
     let file = std::fs::OpenOptions::new().write(true).open(path)?;
     file.set_times(std::fs::FileTimes::new().set_modified(modified))?;
     Ok(())

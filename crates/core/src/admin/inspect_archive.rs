@@ -11,10 +11,10 @@ use std::time::Duration;
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use async_trait::async_trait;
-use rand::rngs::OsRng;
+use getrandom::SysRng;
 use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey, LineEnding};
 use rsa::traits::PublicKeyParts;
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -104,21 +104,21 @@ impl InspectArchiveCapabilityContract {
 
 /// Opaque RSA private key used only for local archive decryption.
 pub struct InspectArchiveKey {
-    private_key: RsaPrivateKey,
+    private_key: PrivateKey,
     public_key_pem: String,
 }
 
 impl InspectArchiveKey {
     /// Generate a fresh 2048-bit ephemeral key.
     pub fn generate() -> Result<Self> {
-        let private_key = RsaPrivateKey::new(&mut OsRng, 2048)
+        let private_key = PrivateKey::new(&mut SysRng, 2048)
             .map_err(|_| Error::General("Failed to generate diagnostic archive key".to_string()))?;
         Self::from_private_key(private_key)
     }
 
     /// Parse caller-provided PKCS#8 PEM private-key material.
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self> {
-        let private_key = RsaPrivateKey::from_pkcs8_pem(pem).map_err(|_| {
+        let private_key = PrivateKey::from_pkcs8_pem(pem).map_err(|_| {
             Error::InvalidPath(
                 "Diagnostic archive private key must be valid PKCS#8 RSA PEM".to_string(),
             )
@@ -126,14 +126,14 @@ impl InspectArchiveKey {
         Self::from_private_key(private_key)
     }
 
-    fn from_private_key(private_key: RsaPrivateKey) -> Result<Self> {
+    fn from_private_key(private_key: PrivateKey) -> Result<Self> {
         let bits = private_key.size().saturating_mul(8);
         if !(2048..=8192).contains(&bits) {
             return Err(Error::InvalidPath(
                 "Diagnostic archive RSA private key must be between 2048 and 8192 bits".to_string(),
             ));
         }
-        let public_key_pem = RsaPublicKey::from(&private_key)
+        let public_key_pem = PublicKey::from(&private_key)
             .to_public_key_pem(LineEnding::LF)
             .map_err(|_| {
                 Error::General("Failed to derive diagnostic archive public key".to_string())
@@ -303,7 +303,7 @@ pub fn decrypt_and_validate_inspect_archive_with_cancel(
     )?;
     let data_key = Zeroizing::new(
         key.private_key
-            .decrypt(Oaep::new::<Sha256>(), &wrapped_key)
+            .oaep_decrypt::<Sha256>(&wrapped_key)
             .map_err(|_| crypto_error("RSA key unwrap failed"))?,
     );
     let cipher = Aes256Gcm::new_from_slice(&data_key)
@@ -685,8 +685,7 @@ pub fn publish_inspect_archive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aes_gcm::Key;
-    use rsa::pkcs8::DecodePublicKey;
+    use rsa::pkcs8::{DecodePublicKey, EncodePrivateKey};
     use tempfile::tempdir;
 
     fn manifest(raw_metadata: bool) -> InspectArchiveManifest {
@@ -731,12 +730,10 @@ mod tests {
 
     fn encrypt_fixture(key: &InspectArchiveKey, plaintext: &[u8]) -> Vec<u8> {
         let public =
-            RsaPublicKey::from_public_key_pem(key.public_key_pem()).expect("parse public key");
+            PublicKey::from_public_key_pem(key.public_key_pem()).expect("parse public key");
         let data_key = [7_u8; 32];
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&data_key));
-        let wrapped = public
-            .encrypt(&mut OsRng, Oaep::new::<Sha256>(), &data_key)
-            .expect("wrap key");
+        let cipher = Aes256Gcm::new(&data_key.into());
+        let wrapped = public.oaep_encrypt::<Sha256>(&data_key).expect("wrap key");
         let nonce_prefix = [9_u8; 8];
         let mut output = Vec::new();
         output.extend_from_slice(FORMAT_MAGIC);
@@ -808,6 +805,12 @@ mod tests {
         let key = InspectArchiveKey::generate().expect("key");
         let plaintext = tar_fixture(&manifest(false));
         let encrypted = encrypt_fixture(&key, &plaintext);
+        let private_key_pem = key
+            .private_key
+            .to_pkcs8_pem(LineEnding::LF)
+            .expect("encode the local private key");
+        let key =
+            InspectArchiveKey::from_pkcs8_pem(&private_key_pem).expect("reload the local key");
         let verified = decrypt_and_validate_inspect_archive(
             staged(&encrypted, directory.path()),
             &key,

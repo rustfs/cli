@@ -288,10 +288,8 @@ impl AdminClient {
     }
 
     fn with_builder(alias: &Alias, builder: reqwest::ClientBuilder) -> Result<Self> {
-        let mut builder = builder
-            .danger_accept_invalid_certs(alias.insecure)
-            .tls_built_in_native_certs(true)
-            .tls_built_in_webpki_certs(true)
+        let mut builder = crate::client::with_bundled_tls_roots(builder)?
+            .tls_danger_accept_invalid_certs(alias.insecure)
             .redirect(reqwest::redirect::Policy::none());
 
         if let Some(timeout) = &alias.timeout {
@@ -316,9 +314,7 @@ impl AdminClient {
                     "Invalid CA bundle '{bundle_path}': no certificates found"
                 )));
             }
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
-            }
+            builder = builder.tls_certs_merge(certs);
             Some(pem)
         } else {
             None
@@ -341,7 +337,7 @@ impl AdminClient {
             let identity = reqwest::Identity::from_pem(&identity_pem).map_err(|e| {
                 Error::Network(format!("Invalid client certificate/key identity: {e}"))
             })?;
-            builder = builder.use_rustls_tls().identity(identity);
+            builder = builder.identity(identity);
             Some((cert_pem, key_pem))
         } else {
             None
@@ -6354,7 +6350,8 @@ mod tests {
             "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
             hex::encode(Sha256::digest(canonical_request.as_bytes()))
         );
-        let key = v4::generate_signing_key("secret", midnight.into(), "us-east-1", "s3");
+        let midnight = SystemTime::try_from(midnight).expect("convert fixed timestamp");
+        let key = v4::generate_signing_key("secret", midnight, "us-east-1", "s3");
         let signature = v4::calculate_signature(key, to_sign.as_bytes());
         assert_eq!(
             headers["authorization"],
