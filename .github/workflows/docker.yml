@@ -24,8 +24,6 @@ on:
 permissions:
   contents: read
 
-# workflow_run is an automatic trigger, so this job cannot use a GitHub-hosted
-# runner. Image builds need a Docker daemon, which only the dind label provides.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.workflow_run.head_sha || github.sha }}
   cancel-in-progress: false
@@ -36,7 +34,7 @@ env:
 jobs:
   build-and-push:
     if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
-    runs-on: dind-sm-standard-2
+    runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
@@ -76,12 +74,6 @@ jobs:
             fi
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
-
-      - name: Install release download tools
-        if: github.event.inputs.use_release_binaries == 'true'
-        uses: ./.github/actions/setup-self-hosted
-        with:
-          profile: github-cli file
 
       - name: Prepare release binaries
         if: github.event.inputs.use_release_binaries == 'true'
