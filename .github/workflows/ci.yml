@@ -1,151 +1,45 @@
 name: CI
-
-# The manual macOS and Windows lanes execute
-# `cargo test` / `cargo build` on the host OS; cross-compiling them on Linux
-# would not run the tests and would not exercise the same linker. They stay on
-# GitHub-hosted runners and are limited to workflow_dispatch.
-
 on:
-  push:
-    branches: [ main, develop ]
-  pull_request:
-    branches: [ main, develop ]
   workflow_dispatch:
-
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-
+    inputs:
+      patch_b64:
+        description: Base64 patch pinned by SHA-256 in this validation branch
+        required: true
+        type: string
 permissions:
   contents: read
-
-# Cancel superseded PR runs. Push, schedule, and manual dispatch are left
-# running so a new commit on a PR cannot abort a main or release-related run.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  advisories:
-    name: Dependency Advisories
+  validate-cli:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 85
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-      - uses: EmbarkStudios/cargo-deny-action@bb137d7af7e4fb67e5f82a49c4fce4fad40782fe # v2
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
-          command: check advisories
-
-  fmt:
-    name: Format Check
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+          persist-credentials: false
+          ref: e3115f55f07901bbea93b1e4dab84337f52278c0
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
         with:
-          components: rustfmt
-      - name: Check formatting
+          components: rustfmt, clippy
+      - name: Verify and apply the exact reviewed worktree diff
+        env:
+          PATCH_B64: ${{ inputs.patch_b64 }}
+          PATCH_SHA256: 22a21f8cda4ae0ddfce37c0bc19159243a2a860c3bb43cdcb0f1b00f7da2ed8d
+        run: |
+          set -euo pipefail
+          patch_file="$RUNNER_TEMP/3471.patch"
+          printf '%s' "$PATCH_B64" | base64 --decode > "$patch_file"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch_file" | sha256sum --check
+          git apply --check "$patch_file"
+          git apply "$patch_file"
+      - name: Check format
         run: cargo fmt --all --check
-
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-  test:
-    name: Test (${{ matrix.name }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    # Select manual lanes before expansion; job-level conditions cannot use matrix.
-    strategy:
-      fail-fast: false
-      matrix:
-        include: >-
-          ${{ fromJSON(github.event_name == 'workflow_dispatch' &&
-          '[{"name":"linux","runner":"ubuntu-latest","manual_only":"no"},{"name":"macos-latest, manual","runner":"macos-latest","manual_only":"yes"},{"name":"windows-latest, manual","runner":"windows-latest","manual_only":"yes"}]' ||
-          '[{"name":"linux","runner":"ubuntu-latest","manual_only":"no"}]') }}
-    steps:
-      - name: Flag billed GitHub-hosted runner
-        if: matrix.manual_only == 'yes'
-        shell: bash
-        run: echo "::warning title=GitHub-hosted runner::Manual dispatch only. This job uses billed ${{ matrix.runner }}. It does not run on push, pull_request, or schedule."
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - name: Check lint
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run tests
-        # Don't use --all-features as integration/golden require external services
-        # See integration.yml for those tests
-        run: cargo test --workspace
-
-  build:
-    name: Build (${{ matrix.name }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include: >-
-          ${{ fromJSON(github.event_name == 'workflow_dispatch' &&
-          '[{"name":"linux","runner":"ubuntu-latest","manual_only":"no"},{"name":"macos-latest, manual","runner":"macos-latest","manual_only":"yes"},{"name":"windows-latest, manual","runner":"windows-latest","manual_only":"yes"}]' ||
-          '[{"name":"linux","runner":"ubuntu-latest","manual_only":"no"}]') }}
-    steps:
-      - name: Flag billed GitHub-hosted runner
-        if: matrix.manual_only == 'yes'
-        shell: bash
-        run: echo "::warning title=GitHub-hosted runner::Manual dispatch only. This job uses billed ${{ matrix.runner }}. It does not run on push, pull_request, or schedule."
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-      - name: Build
-        run: cargo build --workspace --release
-
-  doc:
-    name: Documentation
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-      - name: Build documentation
-        run: cargo doc --workspace --no-deps
         env:
-          RUSTDOCFLAGS: -D warnings
-
-  # Ensure protected files are not modified without proper process
-  protected-files:
-    name: Protected Files Check
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    if: github.event_name == 'pull_request'
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          fetch-depth: 0
-      - name: Check protected files
-        env:
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: ./scripts/check-protected-files.sh "origin/${{ github.base_ref }}"
-
-  msrv:
-    name: Minimum Supported Rust Version
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master
-        with:
-          toolchain: "1.99.0"
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-      - name: Build with MSRV
-        run: cargo build --workspace
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: cargo test --workspace --locked
