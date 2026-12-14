@@ -827,10 +827,30 @@ impl AdminClient {
     async fn request_bounded_bytes_url(
         &self,
         method: Method,
+        url: String,
+        query: Option<&[(&str, &str)]>,
+        body: Option<&[u8]>,
+        response: BoundedJsonResponse,
+    ) -> Result<Vec<u8>> {
+        self.request_bounded_bytes_with_headers(
+            method,
+            url,
+            query,
+            body,
+            response,
+            HeaderMap::new(),
+        )
+        .await
+    }
+
+    async fn request_bounded_bytes_with_headers(
+        &self,
+        method: Method,
         mut url: String,
         query: Option<&[(&str, &str)]>,
         body: Option<&[u8]>,
         response: BoundedJsonResponse,
+        extra_headers: HeaderMap,
     ) -> Result<Vec<u8>> {
         if let Some(query) = query {
             let query_string = query
@@ -851,7 +871,8 @@ impl AdminClient {
         }
 
         let body_bytes = body.unwrap_or(&[]);
-        let headers = self.request_headers(body_bytes)?;
+        let mut headers = self.request_headers(body_bytes)?;
+        headers.extend(extra_headers);
         let signed_headers = self
             .sign_request(&method, &url, &headers, body_bytes)
             .await?;
@@ -5802,6 +5823,58 @@ impl AdminApi for AdminClient {
             ));
         }
         Ok(result)
+    }
+}
+
+impl AdminClient {
+    /// Inspect or repair one source version using the server's historical evidence API.
+    pub async fn legacy_replica_metadata(
+        &self,
+        bucket: &str,
+        key: &str,
+        version: &str,
+        arn: &str,
+        evidence: Option<&[u8]>,
+    ) -> Result<serde_json::Value> {
+        let mut headers = HeaderMap::new();
+        let method = match evidence {
+            Some(body) if !body.is_empty() && body.len() <= 64 * 1024 => {
+                let digest = HeaderValue::from_str(&Self::sha256_hash(body))
+                    .map_err(|error| Error::Auth(format!("Invalid evidence digest: {error}")))?;
+                headers.insert(
+                    HeaderName::from_static("x-rustfs-replication-evidence-sha256"),
+                    digest,
+                );
+                Method::POST
+            }
+            Some(_) => {
+                return Err(Error::General(
+                    "Replica repair requires 1 to 65536 bytes of evidence".into(),
+                ));
+            }
+            None => Method::GET,
+        };
+        let query = [
+            ("bucket", bucket),
+            ("key", key),
+            ("versionId", version),
+            ("arn", arn),
+        ];
+        let body = self
+            .request_bounded_bytes_with_headers(
+                method,
+                self.admin_url("/replication/legacy-metadata"),
+                Some(&query),
+                evidence,
+                BoundedJsonResponse {
+                    max_bytes: MAX_REPLICATION_INSPECTION_RESPONSE_BYTES,
+                    name: "Replica metadata verification",
+                    error_mapper: |client, status, body| client.map_error(status, body),
+                },
+                headers,
+            )
+            .await?;
+        serde_json::from_slice(&body).map_err(Error::Json)
     }
 }
 

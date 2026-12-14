@@ -3,6 +3,8 @@
 //! Add, update, list, status, remove, export, or import bucket replication rules.
 //! This command orchestrates both the S3 replication API and the Admin remote-target API.
 
+mod repair;
+
 use clap::{Args, Subcommand};
 use comfy_table::{Cell, Table};
 use rc_core::admin::{
@@ -88,6 +90,9 @@ pub enum ReplicateCommands {
     /// Manage bucket replication resync operations
     #[command(subcommand)]
     Resync(ResyncCommands),
+
+    /// Preview or resume an evidence-backed historical replica repair
+    Repair(repair::RepairArgs),
 }
 
 #[derive(Args, Debug)]
@@ -616,6 +621,7 @@ pub async fn execute(args: ReplicateArgs, output_config: OutputConfig) -> ExitCo
         ReplicateCommands::Status(args) => execute_status(args, output_config).await,
         ReplicateCommands::Mrf(args) => execute_mrf(args, output_config).await,
         ReplicateCommands::Diff(args) => execute_diff(args, output_config).await,
+        ReplicateCommands::Repair(args) => repair::execute(args, output_config).await,
         ReplicateCommands::Remove(args) => execute_remove(args, output_config).await,
         ReplicateCommands::Export(args) => execute_export(args, output_config).await,
         ReplicateCommands::Import(args) => execute_import(args, output_config).await,
