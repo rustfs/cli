@@ -5,7 +5,7 @@ use rc_core::admin::recovery::*;
 use rc_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{get_admin_alias, get_admin_client, normalize_admin_alias, recovery};
 use crate::exit_code::ExitCode;
@@ -103,6 +103,9 @@ pub struct JobArgs {
     /// Save the result and its retrieval time to a new local file
     #[arg(long)]
     pub output: Option<PathBuf>,
+    /// Compare the current job with its original receipt before displaying the result
+    #[arg(long)]
+    pub receipt: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -192,7 +195,7 @@ pub async fn execute(command: IntegrityCommands, formatter: &Formatter) -> ExitC
         Ok(alias) => alias,
         Err(code) => return code,
     };
-    let endpoint = match safe_endpoint(&alias.endpoint) {
+    let endpoint = match recovery::safe_endpoint(&alias.endpoint) {
         Ok(endpoint) => endpoint,
         Err(error) => return recovery::error("integrity", &error, false, formatter),
     };
@@ -201,15 +204,6 @@ pub async fn execute(command: IntegrityCommands, formatter: &Formatter) -> ExitC
         Err(code) => return code,
     };
     execute_with_api(&command, &endpoint, &client, formatter).await
-}
-
-fn safe_endpoint(endpoint: &str) -> Result<String> {
-    let mut url = url::Url::parse(endpoint)?;
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.set_fragment(None);
-    Ok(url.to_string())
 }
 
 async fn execute_with_api(
@@ -225,7 +219,7 @@ async fn execute_with_api(
         IntegrityCommands::Migrate(args) => {
             create(&args.create, Some(args), endpoint, api, formatter).await
         }
-        IntegrityCommands::Job(args) => job(args, api, formatter).await,
+        IntegrityCommands::Job(args) => job(args, endpoint, api, formatter).await,
         IntegrityCommands::Resume(args) => {
             control(
                 &args.target,
@@ -596,10 +590,23 @@ fn job_outcome(job: &IntegrityJob) -> (ExitCode, &'static str) {
     }
 }
 
-async fn job(args: &JobArgs, api: &dyn RecoveryApi, formatter: &Formatter) -> Result<ExitCode> {
-    let job = api
-        .integrity_job(&args.target.bucket, &args.target.job_id)
-        .await?;
+async fn job(
+    args: &JobArgs,
+    endpoint: &str,
+    api: &dyn RecoveryApi,
+    formatter: &Formatter,
+) -> Result<ExitCode> {
+    let job = match args.receipt.as_deref() {
+        Some(path) => {
+            read_job_for_receipt(&args.target, path, endpoint, api)
+                .await?
+                .1
+        }
+        None => {
+            api.integrity_job(&args.target.bucket, &args.target.job_id)
+                .await?
+        }
+    };
     let view = JobView {
         job: &job,
         retrieved_at: jiff::Timestamp::now().to_string(),
@@ -623,6 +630,37 @@ async fn job(args: &JobArgs, api: &dyn RecoveryApi, formatter: &Formatter) -> Re
     Ok(code)
 }
 
+async fn read_job_for_receipt(
+    target: &JobTarget,
+    path: &Path,
+    endpoint: &str,
+    api: &dyn RecoveryApi,
+) -> Result<(Receipt, IntegrityJob)> {
+    let receipt: Receipt = recovery::read_json(path, 1024 * 1024)?;
+    if receipt.format_version != 1
+        || !recovery::matches_endpoint(&receipt.endpoint, endpoint)?
+        || receipt.job.bucket != target.bucket
+        || !receipt.job.id.eq_ignore_ascii_case(&target.job_id)
+        || receipt.inventory_bucket_incarnation != receipt.job.bucket_incarnation
+    {
+        return Err(Error::Conflict(
+            "receipt does not identify this endpoint, bucket and job".into(),
+        ));
+    }
+    validate_recovery_uuid(&target.job_id)?;
+    let current = api.integrity_job(&target.bucket, &target.job_id).await?;
+    if current.bucket != target.bucket
+        || !current.id.eq_ignore_ascii_case(&target.job_id)
+        || current.bucket_incarnation != receipt.job.bucket_incarnation
+        || current.request != receipt.job.request
+    {
+        return Err(Error::Conflict(
+            "current job differs from the saved receipt; review the durable job".into(),
+        ));
+    }
+    Ok((receipt, current))
+}
+
 async fn control(
     target: &JobTarget,
     operation: &str,
@@ -633,22 +671,7 @@ async fn control(
 ) -> Result<ExitCode> {
     validate_recovery_uuid(&target.job_id)?;
     if let Some(path) = receipt_path {
-        let receipt: Receipt = recovery::read_json(path, 1024 * 1024)?;
-        if receipt.format_version != 1
-            || receipt.endpoint != endpoint
-            || receipt.job.bucket != target.bucket
-            || receipt.job.id != target.job_id
-        {
-            return Err(Error::Conflict(
-                "receipt does not identify this endpoint, bucket and job".into(),
-            ));
-        }
-        let current = api.integrity_job(&target.bucket, &target.job_id).await?;
-        if current.bucket_incarnation != receipt.job.bucket_incarnation
-            || current.request != receipt.job.request
-        {
-            return Err(Error::Conflict("current job differs from the saved receipt; review the durable job before resuming".into()));
-        }
+        let (receipt, current) = read_job_for_receipt(target, path, endpoint, api).await?;
         // A receipt must not bypass the selection rules enforced by creation.
         let mut normalized = current.request.clone();
         normalized.validate_and_normalize()?;

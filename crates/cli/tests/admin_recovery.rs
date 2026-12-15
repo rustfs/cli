@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 const ID: &str = "11111111-1111-4111-8111-111111111111";
 const INCARNATION: &str = "22222222-2222-4222-8222-222222222222";
 const NODE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const REQUEST_ID: &str = "33333333-3333-4333-8333-333333333333";
 const DIGEST: &str = "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=";
 
 fn validator() -> Validator {
@@ -287,6 +288,244 @@ fn mrf_actions_distinguish_retained_acknowledgment_unknown_and_authentication_er
     );
     assert_eq!(value["status"], "error");
     insta::assert_json_snapshot!("recovery_auth_error", value);
+}
+
+#[test]
+fn versioned_disposition_transmits_revision_and_writes_reconciliation_package() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("mrf-reconciliation.json");
+    let request_id = "33333333-3333-4333-8333-333333333333";
+    let revision = "c".repeat(64);
+    let (endpoint, receiver, server) = start_admin_response_test_server(
+        "200 OK",
+        "application/json",
+        observation(json!({"result":"action","action":{
+            "responsibilityId":ID, "state":"active", "dataVerified":false, "durableResponsibilityRetained":true
+        }})).to_string(),
+    );
+    let args = [
+        "admin",
+        "heal",
+        "mrf",
+        "recheck",
+        "local",
+        "--node-id",
+        NODE,
+        "--responsibility-id",
+        ID,
+        "--expected-bucket-incarnation",
+        INCARNATION,
+        "--request-id",
+        request_id,
+        "--expected-revision",
+        revision.as_str(),
+        "--receipt",
+        path.to_str().unwrap(),
+    ];
+    let value = record(&command(&endpoint, root.path(), &args), 0);
+    assert_eq!(value["status"], "accepted");
+    let request = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+    assert_eq!(request.method, "POST");
+    assert_eq!(
+        request.target,
+        "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions?version=2"
+    );
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["request"]["requestId"], request_id);
+    assert_eq!(body["expectedRevision"], revision);
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["kind"], "mrf-reconciliation");
+    assert_eq!(saved["formatVersion"], 1);
+    assert_eq!(saved["nodeId"], NODE);
+    assert_eq!(saved["request"], body["request"]);
+}
+
+#[test]
+fn mrf_diagnostics_returns_terminal_evidence_without_a_disposition_or_payload_verdict() {
+    let (value, request) = run(
+        &[
+            "admin",
+            "heal",
+            "mrf",
+            "diagnostics",
+            "local",
+            "--node-id",
+            NODE,
+            "--responsibility-id",
+            ID,
+        ],
+        "200 OK",
+        observation(json!({"result":"diagnostics","diagnostics":{
+            "contractVersion":1, "observedAtMs":8, "processEpoch":INCARNATION, "responsibilityId":ID,
+            "attempts":[{"taskId":"canonical-task","source":"partial_write","admission":"merged",
+                "observedAtMs":7,"taskSource":"read_repair","taskStatus":"running"},
+                {"taskId":null,"source":"partial_write","admission":"full","observedAtMs":6}],
+            "terminal":{"state":"repair_evidence","completedAtMs":7}
+        }})),
+        0,
+    );
+    assert_eq!(request.method, "GET");
+    assert_eq!(
+        request.target,
+        format!("/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{NODE}/{ID}?view=diagnostics")
+    );
+    assert_eq!(value["status"], "observed");
+    let diagnostic = &value["data"]["nodes"][0]["reply"]["diagnostics"];
+    assert_eq!(diagnostic["attempts"][0]["taskSource"], "read_repair");
+    assert_eq!(diagnostic["attempts"][0]["taskStatus"], "running");
+    assert!(diagnostic["attempts"][1].get("taskStatus").is_none());
+    assert_eq!(diagnostic["terminal"]["state"], "repair_evidence");
+    let mut invalid = value;
+    invalid["data"]["nodes"][0]["reply"]["diagnostics"]["attempts"][0]["taskStatus"] = json!(false);
+    assert!(!validator().is_valid(&invalid));
+}
+
+#[test]
+fn mrf_diagnostics_text_includes_the_live_task_status() {
+    let root = tempfile::tempdir().unwrap();
+    let response = observation(json!({"result":"diagnostics","diagnostics":{
+        "contractVersion":1, "observedAtMs":8, "processEpoch":INCARNATION, "responsibilityId":ID,
+        "attempts":[{"taskId":"canonical-task","source":"mrf","admission":"accepted",
+            "observedAtMs":7,"taskStatus":"running"}], "terminal":null
+    }}));
+    let (endpoint, receiver, server) =
+        start_admin_response_test_server("200 OK", "application/json", response.to_string());
+    let output = Command::new(rc_binary())
+        .args([
+            "admin",
+            "heal",
+            "mrf",
+            "diagnostics",
+            "local",
+            "--node-id",
+            NODE,
+            "--responsibility-id",
+            ID,
+        ])
+        .env("RC_CONFIG_DIR", root.path())
+        .env("RC_HOST_local", rc_host_alias(&endpoint))
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .output()
+        .unwrap();
+    receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Task status: running"));
+}
+
+#[test]
+fn mrf_versioned_actions_distinguish_unsupported_rejected_and_unknown() {
+    let args = [
+        "admin",
+        "heal",
+        "mrf",
+        "recheck",
+        "local",
+        "--node-id",
+        NODE,
+        "--responsibility-id",
+        ID,
+        "--expected-bucket-incarnation",
+        INCARNATION,
+        "--request-id",
+        REQUEST_ID,
+        "--expected-revision",
+        NODE,
+    ];
+    for status in [
+        "404 Not Found",
+        "405 Method Not Allowed",
+        "501 Not Implemented",
+    ] {
+        let (value, request) = run(&args, status, json!({}), 7);
+        assert_eq!(request.method, "POST");
+        assert_eq!(value["status"], "unsupported");
+        assert_eq!(value["error"]["automatic_retry"], false);
+    }
+    for (code, status) in [
+        ("revision_changed", "rejected"),
+        ("persistence_failed", "unknown"),
+    ] {
+        let mut response = observation(json!({"result":"error","code":code}));
+        response["nodes"][0]["state"] = json!("error");
+        assert_eq!(run(&args, "200 OK", response, 1).0["status"], status);
+    }
+    assert_eq!(
+        run(&args, "503 Service Unavailable", json!({}), 1).0["status"],
+        "unknown"
+    );
+}
+
+#[test]
+fn mrf_active_preserves_continuations_and_refuses_parked_rows() {
+    let args = [
+        "admin", "heal", "mrf", "active", "local", "--limit", "1", "--cursor", "start",
+    ];
+    let mut page = observation(json!({
+        "result":"list", "observedAtMs":12,
+        "snapshot":{"contractVersion":2, "nodeLocal":true, "responsibilities":[], "nextCursor":null}
+    }));
+    page["nextCursor"] = json!("more");
+    let (value, request) = run(&args, "200 OK", page.clone(), 1);
+    assert!(request.target.contains("view=active"));
+    assert!(request.target.contains("cursor=start"));
+    assert_eq!(value["status"], "partial");
+    assert_eq!(value["data"]["nextCursor"], "more");
+    page["nodes"][0]["reply"]["snapshot"]["responsibilities"] = json!([{
+        "responsibilityId":ID, "bucket":"bucket", "object":"key", "status":"held_unverified_legacy"
+    }]);
+    assert_eq!(run(&args, "200 OK", page, 1).0["status"], "error");
+}
+
+#[test]
+fn mrf_receipt_distinguishes_absence_from_a_different_request() {
+    let args = [
+        "admin",
+        "heal",
+        "mrf",
+        "receipt",
+        "local",
+        "--node-id",
+        NODE,
+        "--responsibility-id",
+        ID,
+        "--request-id",
+        REQUEST_ID,
+    ];
+    for (request_id, status) in [(REQUEST_ID, "not_observed"), (INCARNATION, "error")] {
+        let response = observation(json!({"result":"receipt","receipt":{
+            "contractVersion":1, "responsibilityId":ID, "requestId":request_id, "action":null
+        }}));
+        let (value, request) = run(&args, "200 OK", response, 1);
+        assert_eq!(request.method, "GET");
+        assert!(request.target.contains("view=receipt"));
+        assert!(request.target.contains(&format!("request_id={REQUEST_ID}")));
+        assert_eq!(value["status"], status);
+    }
+}
+
+#[test]
+fn mrf_diagnostics_rejects_unrelated_responsibilities_and_invalid_process_epochs() {
+    let args = [
+        "admin",
+        "heal",
+        "mrf",
+        "diagnostics",
+        "local",
+        "--node-id",
+        NODE,
+        "--responsibility-id",
+        ID,
+    ];
+    for (id, epoch) in [(INCARNATION, REQUEST_ID), (ID, "invalid")] {
+        let response = observation(json!({"result":"diagnostics","diagnostics":{
+            "contractVersion":1, "observedAtMs":8, "processEpoch":epoch,
+            "responsibilityId":id, "attempts":[], "terminal":null
+        }}));
+        assert_eq!(run(&args, "200 OK", response, 1).0["status"], "error");
+    }
 }
 
 #[test]
