@@ -49,6 +49,12 @@ pub enum MrfReply {
     Action {
         action: MrfActionResult,
     },
+    Diagnostics {
+        diagnostics: MrfDiagnostics,
+    },
+    Receipt {
+        receipt: MrfActionReceipt,
+    },
     Error {
         code: String,
     },
@@ -71,6 +77,12 @@ pub struct MrfSummary {
     pub operator_accepted_count: u64,
     pub best_effort_queue_depth: u64,
     pub responsibility_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanner_heal_executed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_repair_executed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recreate_failed_loops: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,6 +100,8 @@ pub struct MrfCurrentResponsibility {
     pub contract_version: u32,
     pub observed_at_ms: u64,
     pub responsibility: Option<MrfResponsibility>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -115,13 +129,65 @@ pub struct MrfActionResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MrfDiagnostics {
+    pub contract_version: u32,
+    pub observed_at_ms: u64,
+    pub process_epoch: String,
+    pub responsibility_id: String,
+    pub attempts: Vec<MrfTaskAttempt>,
+    pub terminal: Option<MrfTerminalObservation>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MrfTaskAttempt {
+    pub task_id: Option<String>,
+    pub source: String,
+    pub admission: String,
+    pub observed_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_source: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MrfTerminalObservation {
+    pub state: String,
+    pub completed_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MrfActionReceipt {
+    pub contract_version: u32,
+    pub responsibility_id: String,
+    pub request_id: String,
+    pub action: Option<MrfActionResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_digest: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MrfVersionedAction {
+    pub node_id: String,
+    pub expected_revision: String,
+    pub request: MrfActionRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MrfAction {
     pub node_id: String,
     pub request: MrfActionRequest,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MrfActionRequest {
     pub action: String,
@@ -139,6 +205,82 @@ pub struct MrfActionRequest {
     pub reference: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+}
+
+impl MrfActionRequest {
+    /// Expected lifecycle acknowledgement for this action.
+    pub fn acknowledged_state(&self) -> Option<&'static str> {
+        match self.action.as_str() {
+            "refresh" => Some("refreshed"),
+            "recheck" => Some("active"),
+            "acceptUnverifiedRisk" => Some("operatorAcceptedUnverified"),
+            _ => None,
+        }
+    }
+
+    /// Match the server's SHA-256 of the canonical disposition tuple.
+    ///
+    /// # Errors
+    /// Returns a validation error if the saved request cannot describe a guarded action.
+    pub fn receipt_digest(&self, revision: &str, actor: &str) -> Result<String> {
+        use sha2::{Digest as _, Sha256};
+        validate_recovery_uuid(&self.responsibility_id)?;
+        validate_mrf_revision(revision)?;
+        let request_id = self.request_id.as_deref().unwrap_or_default();
+        validate_recovery_uuid(request_id)?;
+        let invalid = || Error::InvalidPath("invalid saved disposition".into());
+        let state = self.acknowledged_state().ok_or_else(invalid)?;
+        if actor.trim().is_empty() || actor.len() > 256 {
+            return Err(invalid());
+        }
+        if let Some(incarnation) = &self.expected_bucket_incarnation_id {
+            validate_recovery_uuid(incarnation)?;
+        } else if state != "refreshed" {
+            return Err(invalid());
+        }
+        let audit = if state == "operatorAcceptedUnverified" {
+            let reason = self.reason.as_deref().ok_or_else(invalid)?;
+            let reference = self.reference.as_deref().ok_or_else(invalid)?;
+            if self.acknowledge_unverified_data_risk != Some(true)
+                || reason.trim().is_empty()
+                || reason.len() > 1024
+                || reference.trim().is_empty()
+                || reference.len() > 256
+            {
+                return Err(invalid());
+            }
+            Some((
+                reason,
+                reference,
+                self.acknowledge_unknown_source_incarnation
+                    .ok_or_else(invalid)?,
+                self.acknowledge_bucket_incarnation_mismatch
+                    .ok_or_else(invalid)?,
+            ))
+        } else {
+            if self.reason.is_some()
+                || self.reference.is_some()
+                || self.acknowledge_unverified_data_risk.is_some()
+                || self.acknowledge_unknown_source_incarnation.is_some()
+                || self.acknowledge_bucket_incarnation_mismatch.is_some()
+            {
+                return Err(invalid());
+            }
+            None
+        };
+        let payload = serde_json::to_vec(&(
+            self.responsibility_id.to_ascii_lowercase(),
+            request_id.to_ascii_lowercase(),
+            revision,
+            actor,
+            state,
+            self.expected_bucket_incarnation_id
+                .as_deref()
+                .map(str::to_ascii_lowercase),
+            audit,
+        ))?;
+        Ok(hex::encode(Sha256::digest(payload)))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -221,6 +363,15 @@ pub trait RecoveryApi: Send + Sync {
     async fn mrf_list(&self, cursor: Option<&str>, limit: u16) -> Result<MrfObservation>;
     async fn mrf_get(&self, node: &str, id: &str) -> Result<MrfObservation>;
     async fn mrf_action(&self, action: &MrfAction) -> Result<MrfObservation>;
+    async fn mrf_active(&self, cursor: Option<&str>, limit: u16) -> Result<MrfObservation>;
+    async fn mrf_diagnostics(&self, node: &str, id: &str) -> Result<MrfObservation>;
+    async fn mrf_action_receipt(
+        &self,
+        node: &str,
+        id: &str,
+        request_id: &str,
+    ) -> Result<MrfObservation>;
+    async fn mrf_versioned_action(&self, action: &MrfVersionedAction) -> Result<MrfObservation>;
     async fn integrity_readiness(&self) -> Result<Value>;
     async fn integrity_inventory(
         &self,
@@ -239,6 +390,21 @@ pub trait RecoveryApi: Send + Sync {
         id: &str,
         operation: &str,
     ) -> Result<IntegrityJob>;
+}
+
+/// Validates an opaque server-issued MRF revision.
+pub fn validate_mrf_revision(value: &str) -> Result<()> {
+    if value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err(Error::InvalidPath(
+            "expected a 64-character lowercase MRF revision".into(),
+        ))
+    }
 }
 
 /// Rejects malformed selectors before they can become URL path components.

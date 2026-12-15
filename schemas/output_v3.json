@@ -1906,6 +1906,7 @@
       "properties": {
         "contractVersion": {"const": 1},
         "observedAtMs": {"type": "integer", "minimum": 0},
+        "revision": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "responsibility": {"anyOf": [{"$ref": "#/definitions/mrfResponsibility"}, {"type": "null"}]}
       }
     },
@@ -1917,6 +1918,56 @@
         "state": {"type": "string"},
         "dataVerified": {"const": false},
         "durableResponsibilityRetained": {"const": true}
+      }
+    },
+    "mrfDiagnostics": {
+      "type": "object",
+      "required": ["contractVersion", "observedAtMs", "processEpoch", "responsibilityId", "attempts", "terminal"],
+      "properties": {
+        "contractVersion": {"const": 1},
+        "observedAtMs": {"type": "integer", "minimum": 0},
+        "processEpoch": {"type": "string"},
+        "responsibilityId": {"type": "string"},
+        "attempts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["taskId", "source", "admission", "observedAtMs"],
+            "properties": {
+              "taskId": {"$ref": "#/definitions/nullableString"},
+              "source": {"type": "string"},
+              "admission": {"type": "string"},
+              "observedAtMs": {"type": "integer", "minimum": 0},
+              "taskSource": {"type": "string"}
+            }
+          }
+        },
+        "terminal": {
+          "anyOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "required": ["state", "completedAtMs"],
+              "properties": {
+                "state": {"type": "string"},
+                "completedAtMs": {"type": "integer", "minimum": 0}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "mrfActionReceipt": {
+      "type": "object",
+      "required": ["contractVersion", "responsibilityId", "requestId", "action"],
+      "properties": {
+        "contractVersion": {"const": 1},
+        "responsibilityId": {"type": "string"},
+        "requestId": {"type": "string"},
+        "action": {"anyOf": [{"$ref": "#/definitions/mrfActionResult"}, {"type": "null"}]},
+        "actor": {"type": "string"},
+        "expectedRevision": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "requestDigest": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
       }
     },
     "mrfReply": {
@@ -1952,6 +2003,22 @@
           "properties": {
             "result": {"const": "action"},
             "action": {"$ref": "#/definitions/mrfActionResult"}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["result", "diagnostics"],
+          "properties": {
+            "result": {"const": "diagnostics"},
+            "diagnostics": {"$ref": "#/definitions/mrfDiagnostics"}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["result", "receipt"],
+          "properties": {
+            "result": {"const": "receipt"},
+            "receipt": {"$ref": "#/definitions/mrfActionReceipt"}
           }
         },
         {
@@ -2272,7 +2339,7 @@
           "properties": {
             "schema_version": {"const": 3},
             "type": {"const": "mrf_observation"},
-            "status": {"enum": ["observed", "partial", "not_observed", "accepted", "unsupported", "unknown"]},
+            "status": {"enum": ["observed", "partial", "not_observed", "accepted", "unsupported", "unknown", "rejected"]},
             "message": {"type": "string", "minLength": 1},
             "data": {"$ref": "#/definitions/mrfObservation"}
           },

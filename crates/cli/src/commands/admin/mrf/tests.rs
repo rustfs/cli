@@ -33,16 +33,19 @@ fn actions() -> Vec<MrfCommands> {
         MrfCommands::Refresh(RefreshArgs {
             target: target(),
             expected_bucket_incarnation: Some(INCARNATION.into()),
+            request_id: None,
+            tracking: ActionTracking::default(),
         }),
         MrfCommands::Recheck(RecheckArgs {
             target: target(),
             expected_bucket_incarnation: INCARNATION.into(),
+            request_id: None,
+            tracking: ActionTracking::default(),
         }),
         MrfCommands::AcceptRisk(AcceptArgs {
-            target: RecheckArgs {
-                target: target(),
-                expected_bucket_incarnation: INCARNATION.into(),
-            },
+            target: target(),
+            expected_bucket_incarnation: INCARNATION.into(),
+            tracking: ActionTracking::default(),
             request_id: REQUEST_ID.into(),
             reason: "Operator decision".into(),
             reference: "CASE-3177".into(),
@@ -89,7 +92,7 @@ async fn status_and_list_keep_complete_partial_and_unsupported_exit_codes_distin
             }
             api.observations.lock().unwrap().push_back(Ok(response));
             assert_eq!(
-                execute_with_api(&command, &api, &formatter()).await,
+                execute_with_api(&command, ENDPOINT, &api, &formatter()).await,
                 expected,
                 "{command:?}: {state}"
             );
@@ -121,10 +124,11 @@ async fn get_reports_absence_as_unconfirmed_and_preserves_auth_error() {
                     contract_version: 1,
                     observed_at_ms: 20,
                     responsibility,
+                    revision: None,
                 },
             })));
         assert_eq!(
-            execute_with_api(&MrfCommands::Get(target()), &api, &formatter()).await,
+            execute_with_api(&MrfCommands::Get(target()), ENDPOINT, &api, &formatter()).await,
             expected
         );
         assert_eq!(
@@ -138,7 +142,7 @@ async fn get_reports_absence_as_unconfirmed_and_preserves_auth_error() {
         .unwrap()
         .push_back(Err(Error::Auth("denied".into())));
     assert_eq!(
-        execute_with_api(&MrfCommands::Get(target()), &api, &formatter()).await,
+        execute_with_api(&MrfCommands::Get(target()), ENDPOINT, &api, &formatter()).await,
         ExitCode::AuthError
     );
 }
@@ -166,7 +170,7 @@ async fn every_action_requires_matching_retained_unverified_receipt() {
                     },
                 })));
             assert_eq!(
-                execute_with_api(&command, &api, &formatter()).await,
+                execute_with_api(&command, ENDPOINT, &api, &formatter()).await,
                 expected
             );
             assert_eq!(
@@ -180,7 +184,7 @@ async fn every_action_requires_matching_retained_unverified_receipt() {
             .unwrap()
             .push_back(Err(Error::Network("ack lost".into())));
         assert_eq!(
-            execute_with_api(&command, &api, &formatter()).await,
+            execute_with_api(&command, ENDPOINT, &api, &formatter()).await,
             ExitCode::GeneralError
         );
         assert_eq!(
@@ -192,6 +196,161 @@ async fn every_action_requires_matching_retained_unverified_receipt() {
 }
 
 #[tokio::test]
+async fn versioned_mutation_writes_original_request_before_a_lost_reply_and_never_resends() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("request.json");
+    let revision = "a".repeat(64);
+    let command = MrfCommands::Recheck(RecheckArgs {
+        target: target(),
+        expected_bucket_incarnation: INCARNATION.into(),
+        request_id: Some(REQUEST_ID.into()),
+        tracking: ActionTracking {
+            expected_revision: Some(revision.clone()),
+            receipt: Some(output.clone()),
+        },
+    });
+    let api = MockApi::default();
+    api.observations
+        .lock()
+        .unwrap()
+        .push_back(Err(Error::Network("ack lost".into())));
+    assert_eq!(
+        execute_with_api(&command, ENDPOINT, &api, &formatter()).await,
+        ExitCode::GeneralError
+    );
+    let handoff: Reconciliation = recovery::read_json(&output, 1024 * 1024).unwrap();
+    let calls = api.calls.lock().unwrap();
+    assert_eq!(
+        handoff.expected_revision.as_deref(),
+        Some(revision.as_str())
+    );
+    assert_eq!(handoff.request.request_id.as_deref(), Some(REQUEST_ID));
+    assert_eq!(
+        *calls,
+        vec![Call::VersionedAction(serde_json::json!({
+            "nodeId": NODE,
+            "request": handoff.request,
+            "expectedRevision": revision,
+        }))]
+    );
+}
+
+#[tokio::test]
+async fn reconciliation_is_read_only_and_rejects_a_different_endpoint_or_action() {
+    for variant in [
+        "same",
+        "other_endpoint",
+        "other_action",
+        "missing_digest",
+        "tampered_reason",
+        "legacy",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("request.json");
+        let revision = "a".repeat(64);
+        let commands = actions();
+        let index = if variant == "tampered_reason" { 2 } else { 1 };
+        let mut action = commands[index].action().unwrap().unwrap();
+        action.request.request_id = Some(REQUEST_ID.into());
+        let actor = "operator";
+        let digest = action.request.receipt_digest(&revision, actor).unwrap();
+        let state = action.request.acknowledged_state().unwrap();
+        if variant == "tampered_reason" {
+            action.request.reason = Some("changed after acknowledgement".into());
+        }
+        let package = Reconciliation {
+            kind: "mrf-reconciliation".into(),
+            format_version: 1,
+            endpoint: if variant == "other_endpoint" {
+                "http://other:9000/".into()
+            } else {
+                ENDPOINT.into()
+            },
+            node_id: NODE.into(),
+            request: action.request,
+            expected_revision: (variant != "legacy").then_some(revision.clone()),
+        };
+        recovery::save_receipt(recovery::prepare_receipt(&input).unwrap(), &input, &package)
+            .unwrap();
+        let api = MockApi::default();
+        let reply = if variant == "legacy" {
+            MrfReply::Get {
+                observation: MrfCurrentResponsibility {
+                    contract_version: 1,
+                    observed_at_ms: 10,
+                    responsibility: None,
+                    revision: None,
+                },
+            }
+        } else {
+            MrfReply::Receipt {
+                receipt: MrfActionReceipt {
+                    contract_version: 1,
+                    responsibility_id: ID.into(),
+                    request_id: REQUEST_ID.into(),
+                    action: Some(MrfActionResult {
+                        responsibility_id: ID.into(),
+                        state: if variant == "other_action" {
+                            "refreshed".into()
+                        } else {
+                            state.into()
+                        },
+                        data_verified: false,
+                        durable_responsibility_retained: true,
+                    }),
+                    actor: Some(actor.into()),
+                    expected_revision: Some(revision),
+                    request_digest: (variant != "missing_digest").then_some(digest),
+                },
+            }
+        };
+        api.observations
+            .lock()
+            .unwrap()
+            .push_back(Ok(observation(reply)));
+        let command = MrfCommands::Reconcile(ReconcileArgs {
+            alias: "local".into(),
+            receipt: input,
+        });
+        assert_eq!(
+            execute_with_api(&command, ENDPOINT, &api, &formatter()).await,
+            match variant {
+                "same" => ExitCode::Success,
+                "legacy" => ExitCode::GeneralError,
+                _ => ExitCode::Conflict,
+            },
+        );
+        let calls = api.calls.lock().unwrap();
+        assert_eq!(
+            *calls,
+            match variant {
+                "other_endpoint" => vec![],
+                "legacy" => vec![Call::Get(NODE.into(), ID.into())],
+                _ => vec![Call::Receipt(NODE.into(), ID.into(), REQUEST_ID.into())],
+            }
+        );
+    }
+}
+
+#[test]
+fn owning_node_rejection_keeps_the_legacy_status_and_explains_the_retry_boundary() {
+    let action = actions()[1].action().unwrap().unwrap();
+    let mut response = observation(MrfReply::Error {
+        code: "stale_generation".into(),
+    });
+    response.nodes[0].state = "error".into();
+    let (exit, status, message) = outcome(&response, Some(&action));
+    assert_eq!(exit, ExitCode::GeneralError);
+    assert_eq!(status, "unknown");
+    assert!(message.contains("rejected"));
+    response.nodes[0].reply = Some(MrfReply::Error {
+        code: "persistence_failed".into(),
+    });
+    let (_, _, message) = outcome(&response, Some(&action));
+    assert!(message.contains("not confirmed"));
+}
+
+#[tokio::test]
 async fn risk_acceptance_invalid_acknowledgment_does_not_call_api() {
     let MrfCommands::AcceptRisk(mut args) = actions().pop().unwrap() else {
         panic!("risk action fixture")
@@ -199,7 +358,7 @@ async fn risk_acceptance_invalid_acknowledgment_does_not_call_api() {
     args.acknowledge_unverified_data_risk = false;
     let api = MockApi::default();
     assert_eq!(
-        execute_with_api(&MrfCommands::AcceptRisk(args), &api, &formatter()).await,
+        execute_with_api(&MrfCommands::AcceptRisk(args), ENDPOINT, &api, &formatter()).await,
         ExitCode::UsageError
     );
     assert!(api.calls.lock().unwrap().is_empty());

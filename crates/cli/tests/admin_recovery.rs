@@ -290,6 +290,91 @@ fn mrf_actions_distinguish_retained_acknowledgment_unknown_and_authentication_er
 }
 
 #[test]
+fn versioned_disposition_transmits_revision_and_writes_reconciliation_package() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("mrf-reconciliation.json");
+    let request_id = "33333333-3333-4333-8333-333333333333";
+    let revision = "c".repeat(64);
+    let (endpoint, receiver, server) = start_admin_response_test_server(
+        "200 OK",
+        "application/json",
+        observation(json!({"result":"action","action":{
+            "responsibilityId":ID, "state":"active", "dataVerified":false, "durableResponsibilityRetained":true
+        }})).to_string(),
+    );
+    let args = [
+        "admin",
+        "heal",
+        "mrf",
+        "recheck",
+        "local",
+        "--node-id",
+        NODE,
+        "--responsibility-id",
+        ID,
+        "--expected-bucket-incarnation",
+        INCARNATION,
+        "--request-id",
+        request_id,
+        "--expected-revision",
+        revision.as_str(),
+        "--receipt",
+        path.to_str().unwrap(),
+    ];
+    let value = record(&command(&endpoint, root.path(), &args), 0);
+    assert_eq!(value["status"], "accepted");
+    let request = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+    assert_eq!(request.method, "POST");
+    assert_eq!(
+        request.target,
+        "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions/v2"
+    );
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["request"]["requestId"], request_id);
+    assert_eq!(body["expectedRevision"], revision);
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["kind"], "mrf-reconciliation");
+    assert_eq!(saved["formatVersion"], 1);
+    assert_eq!(saved["nodeId"], NODE);
+    assert_eq!(saved["request"], body["request"]);
+}
+
+#[test]
+fn mrf_diagnostics_returns_terminal_evidence_without_a_disposition_or_payload_verdict() {
+    let (value, request) = run(
+        &[
+            "admin",
+            "heal",
+            "mrf",
+            "diagnostics",
+            "local",
+            "--node-id",
+            NODE,
+            "--responsibility-id",
+            ID,
+        ],
+        "200 OK",
+        observation(json!({"result":"diagnostics","diagnostics":{
+            "contractVersion":1, "observedAtMs":8, "processEpoch":INCARNATION, "responsibilityId":ID,
+            "attempts":[{"taskId":"canonical-task","source":"partial_write","admission":"merged",
+                "observedAtMs":7,"taskSource":"read_repair"}],
+            "terminal":{"state":"repair_evidence","completedAtMs":7}
+        }})),
+        0,
+    );
+    assert_eq!(request.method, "GET");
+    assert_eq!(
+        request.target,
+        format!("/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{NODE}/{ID}/diagnostics")
+    );
+    assert_eq!(value["status"], "observed");
+    let diagnostic = &value["data"]["nodes"][0]["reply"]["diagnostics"];
+    assert_eq!(diagnostic["attempts"][0]["taskSource"], "read_repair");
+    assert_eq!(diagnostic["terminal"]["state"], "repair_evidence");
+}
+
+#[test]
 fn inventory_and_readiness_are_observations_not_integrity_certificates() {
     let (value, _) = run(
         &["admin", "integrity", "readiness", "local"],

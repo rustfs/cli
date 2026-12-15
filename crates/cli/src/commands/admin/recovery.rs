@@ -63,6 +63,30 @@ pub(super) fn error_with_message(
     code
 }
 
+pub(super) fn safe_endpoint(endpoint: &str) -> Result<String> {
+    let mut url = url::Url::parse(endpoint)?;
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url.to_string())
+}
+
+pub(super) fn matches_endpoint(saved: &str, configured: &str) -> Result<bool> {
+    let saved_url = url::Url::parse(saved)
+        .map_err(|_| Error::InvalidPath("invalid recovery receipt endpoint".into()))?;
+    let configured = safe_endpoint(configured)?;
+    let normalized = saved_url.as_str();
+    Ok(matches!(saved_url.scheme(), "http" | "https")
+        && saved_url.host_str().is_some()
+        && saved_url.username().is_empty()
+        && saved_url.password().is_none()
+        && saved_url.query().is_none()
+        && saved_url.fragment().is_none()
+        && normalized.strip_suffix('/').unwrap_or(normalized)
+            == configured.strip_suffix('/').unwrap_or(&configured))
+}
+
 pub(super) fn read_json<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<T> {
     let file = std::fs::File::open(path)?;
     if !file.metadata()?.is_file() {

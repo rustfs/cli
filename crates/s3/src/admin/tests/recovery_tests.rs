@@ -154,6 +154,72 @@ async fn recovery_rejects_response_variant_or_job_identity_substitution() {
 }
 
 #[tokio::test]
+async fn recovery_receipt_rejects_a_different_request_id_on_the_same_node() {
+    let node = "a".repeat(64);
+    let requested = "00000000-0000-4000-8000-000000000002";
+    let (endpoint, received, handle) = start_admin_owned_test_server(
+        "200 OK",
+        "application/json",
+        observation(json!({"result":"receipt","receipt":{
+            "contractVersion":1,"responsibilityId":ID,"requestId":ID,"action":null
+        }})),
+    );
+    assert!(
+        recovery_client(&endpoint)
+            .mrf_action_receipt(&node, ID, requested)
+            .await
+            .is_err()
+    );
+    let request = received.recv().expect("receipt GET");
+    assert_eq!(request.method, "GET");
+    assert_eq!(
+        request.target,
+        format!(
+            "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{node}/{ID}/actions/{requested}"
+        )
+    );
+    handle.join().expect("server stopped");
+}
+
+#[tokio::test]
+async fn recovery_versioned_action_does_not_fallback_after_a_missing_route() {
+    let (endpoint, received, handle) =
+        start_admin_owned_test_server("404 Not Found", "application/json", "{}".into());
+    let action = MrfVersionedAction {
+        node_id: "a".repeat(64),
+        expected_revision: "b".repeat(64),
+        request: MrfActionRequest {
+            action: "refresh".into(),
+            responsibility_id: ID.into(),
+            expected_bucket_incarnation_id: None,
+            acknowledge_unverified_data_risk: None,
+            acknowledge_unknown_source_incarnation: None,
+            acknowledge_bucket_incarnation_mismatch: None,
+            reason: None,
+            reference: None,
+            request_id: Some(ID.into()),
+        },
+    };
+    assert!(matches!(
+        recovery_client(&endpoint)
+            .mrf_versioned_action(&action)
+            .await,
+        Err(rc_core::Error::UnsupportedFeature(_))
+    ));
+    let request = received.recv().expect("versioned action POST");
+    assert_eq!(request.method, "POST");
+    assert_eq!(
+        request.target,
+        "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions/v2"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request.body).unwrap(),
+        serde_json::to_value(action).unwrap()
+    );
+    handle.join().expect("server stopped");
+}
+
+#[tokio::test]
 async fn recovery_create_normalizes_digest_preserves_null_slot_and_uses_v3() {
     let (endpoint, received, handle) =
         start_admin_owned_test_server("201 Created", "application/json", job());
