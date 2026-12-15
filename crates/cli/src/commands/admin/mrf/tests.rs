@@ -332,6 +332,131 @@ async fn reconciliation_is_read_only_and_rejects_a_different_endpoint_or_action(
     }
 }
 
+#[tokio::test]
+async fn malformed_saved_dispositions_fail_before_any_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("request.json");
+    let api = MockApi::default();
+    for revision in [None, Some("b".repeat(64))] {
+        for invalid in [
+            "reason",
+            "acknowledgment",
+            "incarnation",
+            "request_id",
+            "audit_on_recheck",
+        ] {
+            let mut request = actions()[2].action().unwrap().unwrap().request;
+            match invalid {
+                "reason" => request.reason = Some("   ".into()),
+                "acknowledgment" => request.acknowledge_unverified_data_risk = Some(false),
+                "incarnation" => request.expected_bucket_incarnation_id = None,
+                "request_id" => request.request_id = None,
+                _ => request.action = "recheck".into(),
+            }
+            let saved = Reconciliation {
+                kind: "mrf-reconciliation".into(),
+                format_version: 1,
+                endpoint: ENDPOINT.into(),
+                node_id: NODE.into(),
+                request,
+                expected_revision: revision.clone(),
+            };
+            std::fs::write(&input, serde_json::to_vec(&saved).unwrap()).unwrap();
+            assert!(
+                reconcile(&input, ENDPOINT, &api).await.is_err(),
+                "{invalid}"
+            );
+            assert!(api.calls.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_reconciliation_requires_the_expected_generation_state_and_audit_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("request.json");
+    for (index, status) in [
+        (0, "held_unverified_legacy"),
+        (1, "active"),
+        (2, "operator_accepted_unverified"),
+    ] {
+        let saved = Reconciliation {
+            kind: "mrf-reconciliation".into(),
+            format_version: 1,
+            endpoint: ENDPOINT.into(),
+            node_id: NODE.into(),
+            request: actions()[index].action().unwrap().unwrap().request,
+            expected_revision: None,
+        };
+        std::fs::write(&input, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let base = serde_json::json!({
+            "responsibilityId": ID, "bucket":"bucket", "object":"key", "status":status,
+            "sourceBucketIncarnationId": INCARNATION,
+            "bucketIncarnationId": if index == 1 { None } else { Some(INCARNATION) },
+            "accepted": {
+                "requestId":REQUEST_ID, "reason":"Operator decision", "reference":"CASE-3177",
+                "acknowledgedUnknownSourceIncarnation":false, "acknowledgedIncarnationMismatch":false
+            }
+        });
+        let mut variants = vec!["same", "generation", "identity"];
+        if index != 0 {
+            variants.push("state");
+        }
+        if index == 2 {
+            variants.extend([
+                "requestId",
+                "reason",
+                "reference",
+                "acknowledgedUnknownSourceIncarnation",
+                "acknowledgedIncarnationMismatch",
+                "missing",
+            ]);
+        }
+        for variant in variants {
+            let mut row = base.clone();
+            match variant {
+                "same" => {}
+                "generation" => {
+                    row[if index == 1 {
+                        "sourceBucketIncarnationId"
+                    } else {
+                        "bucketIncarnationId"
+                    }] = ID.into()
+                }
+                "identity" => row["responsibilityId"] = INCARNATION.into(),
+                "state" => row["status"] = "held_unverified_legacy".into(),
+                "missing" => row["accepted"] = serde_json::Value::Null,
+                key => row["accepted"][key] = serde_json::json!(true),
+            }
+            let api = MockApi::default();
+            api.observations
+                .lock()
+                .unwrap()
+                .push_back(Ok(observation(MrfReply::Get {
+                    observation: MrfCurrentResponsibility {
+                        contract_version: 1,
+                        observed_at_ms: 7,
+                        responsibility: Some(serde_json::from_value(row).unwrap()),
+                        revision: None,
+                    },
+                })));
+            let result = reconcile(&input, ENDPOINT, &api).await;
+            if variant == "same" {
+                assert!(result.is_ok(), "{status}");
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Conflict(_))),
+                    "{status} {variant}"
+                );
+            }
+            assert_eq!(
+                *api.calls.lock().unwrap(),
+                vec![Call::Get(NODE.into(), ID.into())]
+            );
+        }
+    }
+}
+
 #[test]
 fn owning_node_rejection_keeps_the_legacy_status_and_explains_the_retry_boundary() {
     let action = actions()[1].action().unwrap().unwrap();

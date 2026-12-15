@@ -93,16 +93,6 @@ impl AdminClient {
     }
 }
 
-fn node_id(value: &str) -> Result<()> {
-    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Ok(())
-    } else {
-        Err(Error::InvalidPath(
-            "nodeId must come from an MRF observation".into(),
-        ))
-    }
-}
-
 fn bucket_path(bucket: &str) -> Result<String> {
     rc_core::admin::validate_local_bucket(bucket)?;
     Ok(format!("/integrity/{}", urlencoding::encode(bucket)))
@@ -124,7 +114,7 @@ fn observation(
         || value
             .nodes
             .iter()
-            .any(|node| node_id(&node.node_id).is_err() || !seen.insert(&node.node_id))
+            .any(|node| validate_mrf_node_id(&node.node_id).is_err() || !seen.insert(&node.node_id))
         || target.is_some_and(|(node, _)| value.nodes.len() != 1 || value.nodes[0].node_id != node)
     {
         return Err(Error::General("invalid MRF node coverage".into()));
@@ -252,7 +242,7 @@ impl RecoveryApi for AdminClient {
     }
 
     async fn mrf_diagnostics(&self, node: &str, id: &str) -> Result<MrfObservation> {
-        node_id(node)?;
+        validate_mrf_node_id(node)?;
         validate_recovery_uuid(id)?;
         observation(
             self.recovery_json(
@@ -274,7 +264,7 @@ impl RecoveryApi for AdminClient {
         id: &str,
         request_id: &str,
     ) -> Result<MrfObservation> {
-        node_id(node)?;
+        validate_mrf_node_id(node)?;
         validate_recovery_uuid(id)?;
         validate_recovery_uuid(request_id)?;
         let reply = observation(
@@ -298,7 +288,7 @@ impl RecoveryApi for AdminClient {
     }
 
     async fn mrf_versioned_action(&self, action: &MrfVersionedAction) -> Result<MrfObservation> {
-        node_id(&action.node_id)?;
+        validate_mrf_node_id(&action.node_id)?;
         validate_mrf_revision(&action.expected_revision)?;
         validate_recovery_uuid(&action.request.responsibility_id)?;
         validate_recovery_uuid(action.request.request_id.as_deref().unwrap_or_default())?;
@@ -320,7 +310,7 @@ impl RecoveryApi for AdminClient {
     }
 
     async fn mrf_get(&self, node: &str, id: &str) -> Result<MrfObservation> {
-        node_id(node)?;
+        validate_mrf_node_id(node)?;
         validate_recovery_uuid(id)?;
         observation(
             self.recovery_json(
@@ -337,7 +327,7 @@ impl RecoveryApi for AdminClient {
     }
 
     async fn mrf_action(&self, action: &MrfAction) -> Result<MrfObservation> {
-        node_id(&action.node_id)?;
+        validate_mrf_node_id(&action.node_id)?;
         validate_recovery_uuid(&action.request.responsibility_id)?;
         if let Some(id) = &action.request.expected_bucket_incarnation_id {
             validate_recovery_uuid(id)?;

@@ -323,11 +323,10 @@ async fn execute_with_api(
         }
         Err(error) => {
             let unknown = action.is_some()
-                && match error {
-                    Error::InvalidPath(_) | Error::Auth(_) => false,
-                    Error::UnsupportedFeature(_) => versioned.is_some(),
-                    _ => true,
-                };
+                && !matches!(
+                    error,
+                    Error::InvalidPath(_) | Error::Auth(_) | Error::UnsupportedFeature(_)
+                );
             if unknown {
                 recovery::error(
                     "mrf_observation",
@@ -576,6 +575,12 @@ fn print_observation(observation: &MrfObservation, formatter: &Formatter) {
                             formatter.sanitize_text(source)
                         ));
                     }
+                    if let Some(status) = &attempt.task_status {
+                        formatter.println(&format!(
+                            "    Task status: {}",
+                            formatter.sanitize_text(status)
+                        ));
+                    }
                 }
                 if let Some(terminal) = &diagnostics.terminal {
                     formatter.println(&format!(
@@ -690,15 +695,64 @@ fn write_reconciliation(
     recovery::save_receipt(recovery::prepare_receipt(path)?, path, &document)
 }
 
+fn matches_legacy_disposition(row: &MrfResponsibility, request: &MrfActionRequest) -> bool {
+    if !row
+        .responsibility_id
+        .eq_ignore_ascii_case(&request.responsibility_id)
+    {
+        return false;
+    }
+    let expected = request.expected_bucket_incarnation_id.as_deref();
+    let same_generation = |actual: Option<&str>| {
+        actual
+            .zip(expected)
+            .is_some_and(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
+    };
+    match request.action.as_str() {
+        "refresh" => match expected {
+            Some(_) => same_generation(row.bucket_incarnation_id.as_deref()),
+            None => {
+                row.source_bucket_incarnation_id.is_none()
+                    && row.status == "legacy_generation_unknown"
+                    && row
+                        .bucket_incarnation_id
+                        .as_deref()
+                        .is_some_and(|id| validate_recovery_uuid(id).is_ok())
+            }
+        },
+        // Active records carry their generation in the source field.
+        "recheck" => {
+            row.status == "active"
+                && same_generation(row.source_bucket_incarnation_id.as_deref())
+                && (row.bucket_incarnation_id.is_none()
+                    || same_generation(row.bucket_incarnation_id.as_deref()))
+        }
+        "acceptUnverifiedRisk" => {
+            let Some(accepted) = &row.accepted else {
+                return false;
+            };
+            row.status == "operator_accepted_unverified"
+                && same_generation(row.bucket_incarnation_id.as_deref())
+                && accepted["requestId"]
+                    .as_str()
+                    .zip(request.request_id.as_deref())
+                    .is_some_and(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
+                && accepted["reason"].as_str() == request.reason.as_deref()
+                && accepted["reference"].as_str() == request.reference.as_deref()
+                && accepted["acknowledgedUnknownSourceIncarnation"].as_bool()
+                    == request.acknowledge_unknown_source_incarnation
+                && accepted["acknowledgedIncarnationMismatch"].as_bool()
+                    == request.acknowledge_bucket_incarnation_mismatch
+        }
+        _ => false,
+    }
+}
+
 async fn reconcile(path: &Path, endpoint: &str, api: &dyn RecoveryApi) -> Result<MrfObservation> {
     let saved: Reconciliation = recovery::read_json(path, 1024 * 1024)?;
     if saved.kind != "mrf-reconciliation"
         || saved.format_version != 1
         || !recovery::matches_endpoint(&saved.endpoint, endpoint)?
-        || !matches!(
-            saved.request.action.as_str(),
-            "refresh" | "recheck" | "acceptUnverifiedRisk"
-        )
     {
         return Err(Error::Conflict(
             "reconciliation file does not identify this deployment or supported action".into(),
@@ -706,12 +760,28 @@ async fn reconcile(path: &Path, endpoint: &str, api: &dyn RecoveryApi) -> Result
     }
     let node = &saved.node_id;
     let id = &saved.request.responsibility_id;
+    validate_mrf_node_id(node)?;
+    saved
+        .request
+        .validate_disposition(saved.expected_revision.as_deref())?;
     let Some(revision) = &saved.expected_revision else {
-        return api.mrf_get(node, id).await;
+        let response = api.mrf_get(node, id).await?;
+        if let [owner] = response.nodes.as_slice()
+            && let Some(MrfReply::Get { observation }) = &owner.reply
+            && let Some(row) = &observation.responsibility
+            && (owner.node_id != *node || !matches_legacy_disposition(row, &saved.request))
+        {
+            return Err(Error::Conflict(
+                "live responsibility does not match the saved disposition".into(),
+            ));
+        }
+        return Ok(response);
     };
-    validate_mrf_revision(revision)?;
-    let request_id = saved.request.request_id.as_deref().unwrap_or_default();
-    validate_recovery_uuid(request_id)?;
+    let request_id = saved
+        .request
+        .request_id
+        .as_deref()
+        .ok_or_else(|| Error::InvalidPath("missing saved request ID".into()))?;
     let response = api.mrf_action_receipt(node, id, request_id).await?;
     if let [node_reply] = response.nodes.as_slice()
         && let Some(MrfReply::Receipt { receipt }) = &node_reply.reply
@@ -723,7 +793,13 @@ async fn reconcile(path: &Path, endpoint: &str, api: &dyn RecoveryApi) -> Result
             }
             _ => false,
         };
-        if receipt.expected_revision.as_ref() != Some(revision)
+        if node_reply.node_id != *node
+            || !receipt.responsibility_id.eq_ignore_ascii_case(id)
+            || !receipt.request_id.eq_ignore_ascii_case(request_id)
+            || !action.responsibility_id.eq_ignore_ascii_case(id)
+            || action.data_verified
+            || !action.durable_responsibility_retained
+            || receipt.expected_revision.as_ref() != Some(revision)
             || Some(action.state.as_str()) != saved.request.acknowledged_state()
             || !matches_digest
         {

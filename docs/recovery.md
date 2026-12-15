@@ -28,7 +28,7 @@ Generate a non-nil UUID for `REQUEST_ID` and retain the exact request. A reason 
 
 ### Query active work, diagnose attempts, and reconcile versioned dispositions
 
-On servers with the enhanced management API, `active` shows one page of active responsibilities with its own cursor. `diagnostics` shows the exact responsibility's retained attempts and any terminal evidence. A stage can be absent after restart or age out of retention. A merged admission refers to the scheduled task, and a full or dropped admission did not create a task. Server-reported terminal evidence, active work, and independent SHA-256 results describe different events.
+On servers with the enhanced management API, `active` shows one page of active responsibilities with its own cursor. `diagnostics` shows the exact responsibility's retained attempts and any terminal evidence. The optional `taskStatus` field reports the current Heal task status when the owner can still correlate an attempt with a live task. A stage can be absent after restart or age out of retention. A merged admission refers to the scheduled task, and a full or dropped admission did not create a task. Server-reported terminal evidence, active work, and independent SHA-256 results describe different events.
 
 ```sh
 rc admin heal mrf active production --limit 64
@@ -38,9 +38,9 @@ rc admin heal mrf receipt production --node-id "$NODE_ID" --responsibility-id "$
 rc admin heal mrf reconcile production --receipt mrf-reconciliation.json
 ```
 
-Read the record and obtain its revision before choosing a versioned action. Use a new nonzero request UUID after reviewing a changed record. Reuse an ID only for the same operator, revision, target, and request fields. An accepted receipt means the disposition was recorded; the content verification result is independent. If the response was lost, use the original node, responsibility and request ID to read the receipt. The CLI never switches an attempted versioned action to the legacy route.
+Read the record and obtain its revision before choosing a versioned action. Use a new nonzero request UUID after reviewing a changed record. Reuse an ID only for the same operator, revision, target, and request fields. An accepted receipt means the disposition was recorded; the content verification result is independent. If the response was lost, use the original node, responsibility and request ID to read the receipt. The CLI never switches an attempted versioned action to the legacy route. HTTP 404, 405 and 501 from an unavailable MRF operation return `unsupported` with exit code 7. A definitive rejection by the owning node returns `rejected`. A lost response or uncertain persistence returns `unknown` and requires reconciliation.
 
-Saving a reconciliation file reserves and writes a new local file before the request is sent. The file may contain object references or risk acceptance details. CLI and Console can exchange format version 1 files. The configured alias must resolve to the same endpoint and deployment path. Import only reads the server. The CLI requires the saved request to match the digest on the retained receipt before confirming a versioned disposition. An older file without a revision is used to query the original responsibility, and its historical action remains unconfirmed unless the live audit fields provide enough evidence.
+Saving a reconciliation file reserves and writes a new local file before the request is sent. The file may contain object references or risk acceptance details. CLI and Console can exchange format version 1 files. The configured alias must resolve to the same endpoint and deployment path. Import only reads the server. The CLI requires the saved request to match the digest on the retained receipt before confirming a versioned disposition. For older files without a revision, the CLI checks the live generation and action state. Risk acceptance also requires a matching request ID, reason, reference and acknowledgements. A mismatch returns a conflict. A matching refresh or recheck describes the current observation only and cannot prove which request caused it.
 
 ## Select objects independently
 

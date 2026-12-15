@@ -1938,7 +1938,8 @@
               "source": {"type": "string"},
               "admission": {"type": "string"},
               "observedAtMs": {"type": "integer", "minimum": 0},
-              "taskSource": {"type": "string"}
+              "taskSource": {"type": "string"},
+              "taskStatus": {"type": "string"}
             }
           }
         },
@@ -2411,7 +2412,7 @@
           "properties": {
             "schema_version": {"const": 3},
             "type": {"$ref": "#/definitions/recoveryFamily"},
-            "status": {"enum": ["error", "unknown"]},
+            "status": {"enum": ["error", "unknown", "unsupported"]},
             "error": {
               "type": "object",
               "required": ["message", "exit_code", "automatic_retry"],
@@ -2422,6 +2423,8 @@
               }
             }
           },
+          "if": {"properties": {"status": {"const": "unsupported"}}},
+          "then": {"properties": {"type": {"const": "mrf_observation"}, "error": {"properties": {"exit_code": {"const": 7}}}}},
           "not": {"required": ["data"]}
         }
       ]

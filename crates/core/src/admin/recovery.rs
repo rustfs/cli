@@ -148,6 +148,8 @@ pub struct MrfTaskAttempt {
     pub observed_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_status: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -218,30 +220,32 @@ impl MrfActionRequest {
         }
     }
 
-    /// Match the server's SHA-256 of the canonical disposition tuple.
+    /// Check both legacy and guarded dispositions before looking up their target.
     ///
     /// # Errors
-    /// Returns a validation error if the saved request cannot describe a guarded action.
-    pub fn receipt_digest(&self, revision: &str, actor: &str) -> Result<String> {
-        use sha2::{Digest as _, Sha256};
-        validate_recovery_uuid(&self.responsibility_id)?;
-        validate_mrf_revision(revision)?;
-        let request_id = self.request_id.as_deref().unwrap_or_default();
-        validate_recovery_uuid(request_id)?;
+    /// Returns a validation error for inconsistent selectors, fields or acknowledgements.
+    pub fn validate_disposition(&self, revision: Option<&str>) -> Result<()> {
         let invalid = || Error::InvalidPath("invalid saved disposition".into());
-        let state = self.acknowledged_state().ok_or_else(invalid)?;
-        if actor.trim().is_empty() || actor.len() > 256 {
+        validate_recovery_uuid(&self.responsibility_id)?;
+        if let Some(revision) = revision {
+            validate_mrf_revision(revision)?;
+        }
+        if let Some(request_id) = &self.request_id {
+            validate_recovery_uuid(request_id)?;
+        } else if revision.is_some() || self.action == "acceptUnverifiedRisk" {
             return Err(invalid());
         }
         if let Some(incarnation) = &self.expected_bucket_incarnation_id {
             validate_recovery_uuid(incarnation)?;
-        } else if state != "refreshed" {
+        } else if self.action != "refresh" {
             return Err(invalid());
         }
-        let audit = if state == "operatorAcceptedUnverified" {
+        if self.action == "acceptUnverifiedRisk" {
             let reason = self.reason.as_deref().ok_or_else(invalid)?;
             let reference = self.reference.as_deref().ok_or_else(invalid)?;
             if self.acknowledge_unverified_data_risk != Some(true)
+                || self.acknowledge_unknown_source_incarnation.is_none()
+                || self.acknowledge_bucket_incarnation_mismatch.is_none()
                 || reason.trim().is_empty()
                 || reason.len() > 1024
                 || reference.trim().is_empty()
@@ -249,25 +253,37 @@ impl MrfActionRequest {
             {
                 return Err(invalid());
             }
-            Some((
-                reason,
-                reference,
-                self.acknowledge_unknown_source_incarnation
-                    .ok_or_else(invalid)?,
-                self.acknowledge_bucket_incarnation_mismatch
-                    .ok_or_else(invalid)?,
-            ))
-        } else {
-            if self.reason.is_some()
-                || self.reference.is_some()
-                || self.acknowledge_unverified_data_risk.is_some()
-                || self.acknowledge_unknown_source_incarnation.is_some()
-                || self.acknowledge_bucket_incarnation_mismatch.is_some()
-            {
-                return Err(invalid());
-            }
-            None
-        };
+        } else if !matches!(self.action.as_str(), "refresh" | "recheck")
+            || self.reason.is_some()
+            || self.reference.is_some()
+            || self.acknowledge_unverified_data_risk.is_some()
+            || self.acknowledge_unknown_source_incarnation.is_some()
+            || self.acknowledge_bucket_incarnation_mismatch.is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// Match the server's SHA-256 of the canonical disposition tuple.
+    ///
+    /// # Errors
+    /// Returns a validation error if the saved request cannot describe a guarded action.
+    pub fn receipt_digest(&self, revision: &str, actor: &str) -> Result<String> {
+        use sha2::{Digest as _, Sha256};
+        self.validate_disposition(Some(revision))?;
+        let invalid = || Error::InvalidPath("invalid saved disposition".into());
+        let request_id = self.request_id.as_deref().ok_or_else(invalid)?;
+        let state = self.acknowledged_state().ok_or_else(invalid)?;
+        if actor.trim().is_empty() || actor.len() > 256 {
+            return Err(invalid());
+        }
+        let audit = (self.action == "acceptUnverifiedRisk").then_some((
+            &self.reason,
+            &self.reference,
+            self.acknowledge_unknown_source_incarnation,
+            self.acknowledge_bucket_incarnation_mismatch,
+        ));
         let payload = serde_json::to_vec(&(
             self.responsibility_id.to_ascii_lowercase(),
             request_id.to_ascii_lowercase(),
@@ -390,6 +406,17 @@ pub trait RecoveryApi: Send + Sync {
         id: &str,
         operation: &str,
     ) -> Result<IntegrityJob>;
+}
+
+/// Validates an opaque MRF owner ID before a request is sent.
+pub fn validate_mrf_node_id(value: &str) -> Result<()> {
+    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(Error::InvalidPath(
+            "nodeId must come from an MRF observation".into(),
+        ))
+    }
 }
 
 /// Validates an opaque server-issued MRF revision.

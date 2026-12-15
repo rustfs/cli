@@ -53,8 +53,15 @@ pub(super) fn error_with_message(
 ) -> ExitCode {
     let code = ExitCode::from_i32(error.exit_code()).unwrap_or(ExitCode::GeneralError);
     if formatter.is_json() {
+        let status = if unknown {
+            "unknown"
+        } else if kind == "mrf_observation" && matches!(error, Error::UnsupportedFeature(_)) {
+            "unsupported"
+        } else {
+            "error"
+        };
         formatter.json_error(&serde_json::json!({
-            "schema_version": 3, "type": kind, "status": if unknown { "unknown" } else { "error" },
+            "schema_version": 3, "type": kind, "status": status,
             "error": { "message": message, "exit_code": code.as_i32(), "automatic_retry": false }
         }));
     } else {
