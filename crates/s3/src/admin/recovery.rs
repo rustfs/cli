@@ -50,7 +50,7 @@ impl AdminClient {
 
     async fn mrf_page(
         &self,
-        suffix: &str,
+        active: bool,
         cursor: Option<&str>,
         limit: u16,
     ) -> Result<MrfObservation> {
@@ -59,6 +59,9 @@ impl AdminClient {
         }
         let limit = limit.to_string();
         let mut query = vec![("limit", limit.as_str())];
+        if active {
+            query.push(("view", "active"));
+        }
         if let Some(cursor) = cursor {
             query.push(("cursor", cursor));
         }
@@ -66,7 +69,7 @@ impl AdminClient {
             self.recovery_json(
                 Method::GET,
                 true,
-                &format!("{MRF_ROOT}/{suffix}"),
+                &format!("{MRF_ROOT}/responsibilities"),
                 &query,
                 None,
             )
@@ -234,11 +237,11 @@ impl RecoveryApi for AdminClient {
     }
 
     async fn mrf_list(&self, cursor: Option<&str>, limit: u16) -> Result<MrfObservation> {
-        self.mrf_page("responsibilities", cursor, limit).await
+        self.mrf_page(false, cursor, limit).await
     }
 
     async fn mrf_active(&self, cursor: Option<&str>, limit: u16) -> Result<MrfObservation> {
-        let page = self.mrf_page("active", cursor, limit).await?;
+        let page = self.mrf_page(true, cursor, limit).await?;
         if page.nodes.iter().any(|node| {
             matches!(&node.reply, Some(MrfReply::List { snapshot, .. })
                 if node.state == "ok" && snapshot.responsibilities.iter().any(|row| row.status != "active"))
@@ -255,8 +258,8 @@ impl RecoveryApi for AdminClient {
             self.recovery_json(
                 Method::GET,
                 true,
-                &format!("{MRF_ROOT}/responsibilities/{node}/{id}/diagnostics"),
-                &[],
+                &format!("{MRF_ROOT}/responsibilities/{node}/{id}"),
+                &[("view", "diagnostics")],
                 None,
             )
             .await?,
@@ -278,8 +281,8 @@ impl RecoveryApi for AdminClient {
             self.recovery_json(
                 Method::GET,
                 true,
-                &format!("{MRF_ROOT}/responsibilities/{node}/{id}/actions/{request_id}"),
-                &[],
+                &format!("{MRF_ROOT}/responsibilities/{node}/{id}"),
+                &[("view", "receipt"), ("request_id", request_id)],
                 None,
             )
             .await?,
@@ -306,8 +309,8 @@ impl RecoveryApi for AdminClient {
             self.recovery_json(
                 Method::POST,
                 true,
-                &format!("{MRF_ROOT}/responsibilities/actions/v2"),
-                &[],
+                &format!("{MRF_ROOT}/responsibilities/actions"),
+                &[("version", "2")],
                 Some(serde_json::to_vec(action)?),
             )
             .await?,

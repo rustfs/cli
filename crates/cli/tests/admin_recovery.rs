@@ -328,7 +328,7 @@ fn versioned_disposition_transmits_revision_and_writes_reconciliation_package() 
     assert_eq!(request.method, "POST");
     assert_eq!(
         request.target,
-        "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions/v2"
+        "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions?version=2"
     );
     let body: Value = serde_json::from_slice(&request.body).unwrap();
     assert_eq!(body["request"]["requestId"], request_id);
@@ -366,7 +366,7 @@ fn mrf_diagnostics_returns_terminal_evidence_without_a_disposition_or_payload_ve
     assert_eq!(request.method, "GET");
     assert_eq!(
         request.target,
-        format!("/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{NODE}/{ID}/diagnostics")
+        format!("/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{NODE}/{ID}?view=diagnostics")
     );
     assert_eq!(value["status"], "observed");
     let diagnostic = &value["data"]["nodes"][0]["reply"]["diagnostics"];

@@ -175,7 +175,7 @@ async fn recovery_receipt_rejects_a_different_request_id_on_the_same_node() {
     assert_eq!(
         request.target,
         format!(
-            "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{node}/{ID}/actions/{requested}"
+            "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{node}/{ID}?view=receipt&request_id={requested}"
         )
     );
     handle.join().expect("server stopped");
@@ -210,7 +210,7 @@ async fn recovery_versioned_action_does_not_fallback_after_a_missing_route() {
     assert_eq!(request.method, "POST");
     assert_eq!(
         request.target,
-        "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions/v2"
+        "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions?version=2"
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&request.body).unwrap(),
