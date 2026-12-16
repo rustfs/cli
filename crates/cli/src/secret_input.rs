@@ -354,7 +354,7 @@ mod tests {
 pub(crate) enum SecretSource {
     /// Read from a named environment variable.
     Environment(String),
-    /// Read from the first line of a file.
+    /// Read from the first line of a file, or from stdin when the path is `-`.
     File(PathBuf),
     /// Prompt on the terminal, with echo off.
     Prompt,
@@ -419,27 +419,13 @@ impl SecretSource {
                 }
                 Ok(value)
             }
+            Self::File(path) if path == Path::new("-") => {
+                let bytes = read_bounded(std::io::stdin().lock(), &ACCOUNT_SECRET_FILE)?;
+                decode_account_secret(&bytes)
+            }
             Self::File(path) => {
                 let bytes = read_protected_file(path, &ACCOUNT_SECRET_FILE)?;
-                // Borrow the zeroizing buffer rather than copying out of it:
-                // `String::from_utf8(bytes.to_vec())` would leave two further
-                // copies of the secret in memory with nothing to wipe them.
-                let text = std::str::from_utf8(&bytes)
-                    .map_err(|_| Error::InvalidPath("The secret file must be UTF-8".to_string()))?;
-                // First line only: an editor-written file usually has a trailing
-                // newline, and a stray second line is more likely a mistake than
-                // part of the secret.
-                let value = Zeroizing::new(
-                    text.lines()
-                        .next()
-                        .unwrap_or_default()
-                        .trim_end_matches(['\r', ' ', '\t'])
-                        .to_string(),
-                );
-                if value.is_empty() {
-                    return Err(Error::InvalidPath("The secret file is empty".to_string()));
-                }
-                Ok(value)
+                decode_account_secret(&bytes)
             }
             Self::Prompt => {
                 let term = console::Term::stderr();
@@ -454,6 +440,29 @@ impl SecretSource {
             }
         }
     }
+}
+
+/// Decode the first line of secret input into a zeroizing string.
+fn decode_account_secret(bytes: &[u8]) -> Result<Zeroizing<String>> {
+    // Borrow the zeroizing buffer rather than copying out of it:
+    // `String::from_utf8(bytes.to_vec())` would leave two further
+    // copies of the secret in memory with nothing to wipe them.
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| Error::InvalidPath("The secret file must be UTF-8".to_string()))?;
+    // First line only: an editor-written file usually has a trailing
+    // newline, and a stray second line is more likely a mistake than
+    // part of the secret.
+    let value = Zeroizing::new(
+        text.lines()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(['\r', ' ', '\t'])
+            .to_string(),
+    );
+    if value.is_empty() {
+        return Err(Error::InvalidPath("The secret file is empty".to_string()));
+    }
+    Ok(value)
 }
 
 /// Read a verification code, which is not secret enough to hide but is still

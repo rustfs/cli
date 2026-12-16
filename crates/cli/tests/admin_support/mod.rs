@@ -1,6 +1,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -306,6 +307,23 @@ pub fn start_admin_binary_sequence_test_server(
     });
 
     (endpoint, receiver, handle)
+}
+
+#[allow(dead_code)]
+pub fn run_with_stdin(mut command: Command, input: &str) -> std::process::Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rc command");
+    child
+        .stdin
+        .take()
+        .expect("child stdin")
+        .write_all(input.as_bytes())
+        .expect("write rc stdin");
+    child.wait_with_output().expect("wait for rc command")
 }
 
 pub fn rc_host_alias(endpoint: &str) -> String {

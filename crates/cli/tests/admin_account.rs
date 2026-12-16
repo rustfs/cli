@@ -13,8 +13,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use admin_support::{
-    rc_binary, rc_host_alias, start_admin_response_test_server, start_admin_sequence_test_server,
-    start_admin_test_server,
+    rc_binary, rc_host_alias, run_with_stdin, start_admin_response_test_server,
+    start_admin_sequence_test_server, start_admin_test_server,
 };
 
 /// An alias pointing at a port nothing is listening on.
@@ -468,6 +468,105 @@ fn mfa_disable_requires_a_password_source_without_a_terminal() {
         .expect("run rc command");
 
     assert_eq!(output.status.code(), Some(2), "expected UsageError");
+}
+
+// ---------------------------------------------------------------------------
+// user add
+// ---------------------------------------------------------------------------
+
+#[test]
+fn user_add_reads_secret_from_environment() {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+    let (endpoint, receiver, handle) = start_admin_test_server("");
+
+    let output = rc()
+        .args([
+            "--json",
+            "admin",
+            "user",
+            "add",
+            "myalias",
+            "analyst",
+            "--secret-from-env",
+            "ANALYST_SECRET",
+        ])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("ANALYST_SECRET", "env-secret-value")
+        .output()
+        .expect("run rc command");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let request = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("captured admin request");
+    assert_eq!(request.method, "PUT");
+    assert_eq!(
+        request.target,
+        "/rustfs/admin/v3/add-user?accessKey=analyst"
+    );
+    let body: serde_json::Value =
+        serde_json::from_slice(&request.body).expect("add-user body should be JSON");
+    assert_eq!(body["secretKey"], "env-secret-value");
+    handle.join().expect("admin test server finished");
+}
+
+#[test]
+fn user_add_reads_the_first_line_of_stdin_secret_file() {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+    let (endpoint, receiver, handle) = start_admin_test_server("");
+    let mut command = rc();
+    command
+        .args([
+            "--json",
+            "admin",
+            "user",
+            "add",
+            "myalias",
+            "analyst",
+            "--secret-file",
+            "-",
+        ])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_myalias", rc_host_alias(&endpoint));
+
+    let output = run_with_stdin(command, "stdin-secret-value\nignored-second-line\n");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let request = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("captured admin request");
+    let body: serde_json::Value =
+        serde_json::from_slice(&request.body).expect("add-user body should be JSON");
+    assert_eq!(body["secretKey"], "stdin-secret-value");
+    handle.join().expect("admin test server finished");
+}
+
+#[test]
+fn user_add_requires_a_secret_source_without_a_terminal() {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+
+    let output = rc()
+        .args(["--json", "admin", "user", "add", "myalias", "analyst"])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .output()
+        .expect("run rc command");
+
+    assert_eq!(output.status.code(), Some(2), "expected UsageError");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--secret-from-env"), "stderr: {stderr}");
+    assert!(stderr.contains("--secret-file"), "stderr: {stderr}");
 }
 
 // ---------------------------------------------------------------------------
