@@ -4,7 +4,8 @@
 
 use clap::{Args, Subcommand};
 use comfy_table::{ContentArrangement, Table};
-use rc_core::admin::{AdminApi, TierConfig, TierCreds, TierType};
+use rc_core::admin::recovery::validate_recovery_uuid;
+use rc_core::admin::{AdminApi, TierConfig, TierCreds, TierMutationStatus, TierType};
 use serde::{Deserialize, Serialize};
 
 use crate::exit_code::ExitCode;
@@ -28,6 +29,12 @@ pub enum TierCommands {
 
     /// Remove a storage tier
     Remove(RemoveTierArgs),
+
+    /// Inspect the active tier mutation or a specific mutation
+    Status(TierStatusArgs),
+
+    /// Request cancellation of a specific tier mutation
+    Cancel(CancelTierMutationArgs),
 }
 
 #[derive(Args, Debug)]
@@ -113,6 +120,31 @@ pub struct RemoveTierArgs {
     /// Force removal even if tier is in use
     #[arg(long)]
     pub force: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct TierStatusArgs {
+    #[command(flatten)]
+    pub target: TierNameArg,
+
+    /// Inspect this mutation UUID instead of the active mutation
+    #[arg(long, value_parser = parse_tier_mutation_id)]
+    pub mutation_id: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct CancelTierMutationArgs {
+    #[command(flatten)]
+    pub target: TierNameArg,
+
+    /// Cancel this exact mutation UUID
+    #[arg(long, value_parser = parse_tier_mutation_id)]
+    pub mutation_id: String,
+}
+
+fn parse_tier_mutation_id(value: &str) -> Result<String, String> {
+    validate_recovery_uuid(value).map_err(|error| error.to_string())?;
+    Ok(value.to_string())
 }
 
 #[derive(Debug, Serialize)]
@@ -212,6 +244,8 @@ pub async fn execute(cmd: TierCommands, output_config: OutputConfig) -> ExitCode
         TierCommands::List(args) => execute_list(args, output_config).await,
         TierCommands::Info(args) => execute_info(args, output_config).await,
         TierCommands::Remove(args) => execute_remove(args, output_config).await,
+        TierCommands::Status(args) => execute_tier_status(args, output_config).await,
+        TierCommands::Cancel(args) => execute_tier_cancel(args, output_config).await,
     }
 }
 
@@ -581,6 +615,63 @@ async fn execute_remove(args: RemoveTierArgs, output_config: OutputConfig) -> Ex
             ExitCode::GeneralError
         }
     }
+}
+
+async fn execute_tier_status(args: TierStatusArgs, output_config: OutputConfig) -> ExitCode {
+    let formatter = Formatter::new(output_config);
+    let client = match get_admin_client(&args.target.alias, &formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+
+    render_tier_mutation(
+        &formatter,
+        client
+            .tier_mutation_status(&args.target.tier_name, args.mutation_id.as_deref())
+            .await,
+    )
+}
+
+async fn execute_tier_cancel(
+    args: CancelTierMutationArgs,
+    output_config: OutputConfig,
+) -> ExitCode {
+    let formatter = Formatter::new(output_config);
+    let client = match get_admin_client(&args.target.alias, &formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+
+    render_tier_mutation(
+        &formatter,
+        client
+            .cancel_tier_mutation(&args.target.tier_name, &args.mutation_id)
+            .await,
+    )
+}
+
+fn render_tier_mutation(
+    formatter: &Formatter,
+    result: rc_core::Result<TierMutationStatus>,
+) -> ExitCode {
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => {
+            let code = crate::commands::exit_code_for_core_error(&error);
+            return formatter.fail(code, &error.to_string());
+        }
+    };
+    if formatter.is_json() {
+        formatter.json(&status);
+    } else {
+        formatter.println(&format!("Tier {}", formatter.sanitize_text(&status.tier)));
+        formatter.println(&format!("Mutation {}", status.mutation_id));
+        formatter.println(&format!("Kind {}", formatter.sanitize_text(&status.kind)));
+        formatter.println(&format!("State {}", formatter.sanitize_text(&status.state)));
+        formatter.println(&format!("Progress sequence {}", status.progress_seq));
+        formatter.println(&format!("Idle time {} ms", status.idle_millis));
+    }
+    ExitCode::Success
 }
 
 // ==================== Helpers ====================

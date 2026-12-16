@@ -7,6 +7,18 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Status of a particular tier configuration mutation reported by the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TierMutationStatus {
+    pub mutation_id: String,
+    pub tier: String,
+    pub kind: String,
+    pub state: String,
+    pub progress_seq: u64,
+    pub idle_millis: u64,
+}
+
 /// Supported remote storage tier types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TierType {

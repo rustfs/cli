@@ -1358,7 +1358,7 @@ fn nested_subcommand_help_contract() {
         HelpCase {
             args: &["ilm", "tier"],
             usage: "Usage: rc ilm tier [OPTIONS] <COMMAND>",
-            expected_tokens: &["add", "edit", "list", "info", "remove"],
+            expected_tokens: &["add", "edit", "list", "info", "remove", "status", "cancel"],
         },
         HelpCase {
             args: &["ilm", "tier", "add"],
@@ -1374,6 +1374,16 @@ fn nested_subcommand_help_contract() {
             args: &["ilm", "tier", "remove"],
             usage: "Usage: rc ilm tier remove [OPTIONS]",
             expected_tokens: &["--force"],
+        },
+        HelpCase {
+            args: &["ilm", "tier", "status"],
+            usage: "Usage: rc ilm tier status [OPTIONS] <TIER_NAME> <ALIAS>",
+            expected_tokens: &["--mutation-id"],
+        },
+        HelpCase {
+            args: &["ilm", "tier", "cancel"],
+            usage: "Usage: rc ilm tier cancel [OPTIONS]",
+            expected_tokens: &["--mutation-id", "<TIER_NAME>", "<ALIAS>"],
         },
         HelpCase {
             args: &["ilm", "restore"],

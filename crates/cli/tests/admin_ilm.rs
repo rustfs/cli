@@ -926,3 +926,177 @@ fn ilm_transition_job_errors_preserve_exit_classes() {
         handle.join().expect("admin test server finished");
     }
 }
+
+const TIER_MUTATION_ID: &str = "ea11f9c5-a96d-41ed-aca2-f3860dfb8e48";
+
+#[test]
+fn tier_mutation_commands_use_the_escaped_tier_and_exact_id_and_preserve_status() {
+    for (command, by_id, method, status, state) in [
+        ("status", false, "GET", "200 OK", "scanning"),
+        ("status", true, "GET", "200 OK", "timed_out"),
+        ("cancel", true, "DELETE", "202 Accepted", "cancelling"),
+        ("cancel", true, "DELETE", "200 OK", "cancelled"),
+    ] {
+        let config = tempfile::tempdir().expect("create config dir");
+        let tier = "COLD+A/B";
+        let payload = serde_json::json!({
+            "mutationId": TIER_MUTATION_ID,
+            "tier": tier,
+            "kind": "remove",
+            "state": state,
+            "progressSeq": 8,
+            "idleMillis": 709,
+        });
+        let (endpoint, receiver, handle) =
+            start_admin_response_test_server(status, "application/json", payload.to_string());
+        let mut args = vec!["--json", "ilm", "tier", command, tier, "local"];
+        if by_id {
+            args.extend(["--mutation-id", TIER_MUTATION_ID]);
+        }
+        let output = Command::new(rc_binary())
+            .args(args)
+            .env("RC_CONFIG_DIR", config.path())
+            .env("RC_HOST_local", rc_host_alias(&endpoint))
+            .output()
+            .expect("run tier mutation command");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout: Value = serde_json::from_slice(&output.stdout).expect("read status JSON");
+        assert_eq!(stdout, payload);
+        let request = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("capture tier mutation request");
+        let suffix = if by_id {
+            format!("mutations/{TIER_MUTATION_ID}")
+        } else {
+            "mutation".to_string()
+        };
+        assert_eq!(request.method, method);
+        assert_eq!(
+            request.target,
+            format!("/rustfs/admin/v3/tier/COLD%2BA%2FB/{suffix}")
+        );
+        assert!(request.body.is_empty());
+        handle.join().expect("finish mock server");
+    }
+}
+
+#[test]
+fn tier_mutation_commands_reject_bad_ids_before_resolving_the_alias() {
+    let config = tempfile::tempdir().expect("create config dir");
+    for (command, id) in [
+        ("cancel", None),
+        ("cancel", Some("00000000-0000-0000-0000-000000000000")),
+        ("cancel", Some("../other")),
+        ("status", Some("ea11f9c5a96d41edaca2f3860dfb8e48")),
+    ] {
+        let mut args = vec![
+            "ilm",
+            "tier",
+            command,
+            "COLD",
+            "an-alias-that-does-not-exist",
+        ];
+        if let Some(id) = id {
+            args.extend(["--mutation-id", id]);
+        }
+        let output = Command::new(rc_binary())
+            .args(args)
+            .env("RC_CONFIG_DIR", config.path())
+            .output()
+            .expect("validate tier mutation arguments");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--mutation-id"));
+    }
+}
+
+#[test]
+fn tier_cancel_propagates_commit_conflict_without_selecting_another_id() {
+    let config = tempfile::tempdir().expect("create config dir");
+    let (endpoint, receiver, handle) = start_admin_response_test_server(
+        "409 Conflict",
+        "application/xml",
+        "<Error><Code>TierMutationNotCancelable</Code><Message>tier mutation committed</Message></Error>".to_string(),
+    );
+    let output = Command::new(rc_binary())
+        .args([
+            "ilm",
+            "tier",
+            "cancel",
+            "COLD",
+            "local",
+            "--mutation-id",
+            TIER_MUTATION_ID,
+        ])
+        .env("RC_CONFIG_DIR", config.path())
+        .env("RC_HOST_local", rc_host_alias(&endpoint))
+        .output()
+        .expect("run tier cancel");
+    assert_eq!(output.status.code(), Some(6));
+    let request = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("capture cancel request");
+    assert_eq!(request.method, "DELETE");
+    assert_eq!(
+        request.target,
+        format!("/rustfs/admin/v3/tier/COLD/mutations/{TIER_MUTATION_ID}")
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("tier mutation committed"));
+    handle.join().expect("finish mock server");
+}
+
+#[test]
+fn tier_status_propagates_not_found_and_rejects_mismatched_receipts() {
+    for (status, content_type, body, exit_code) in [
+        (
+            "404 Not Found",
+            "application/xml",
+            "<Error><Code>TierMutationNotFound</Code><Message>no matching tier mutation</Message></Error>",
+            5,
+        ),
+        (
+            "200 OK",
+            "application/json",
+            r#"{"mutationId":"ea11f9c5-a96d-41ed-aca2-f3860dfb8e49","tier":"COLD","kind":"remove","state":"timed_out","progressSeq":8,"idleMillis":900000}"#,
+            1,
+        ),
+    ] {
+        let config = tempfile::tempdir().expect("create config dir");
+        let (endpoint, receiver, handle) =
+            start_admin_response_test_server(status, content_type, body.to_string());
+        let output = Command::new(rc_binary())
+            .args([
+                "ilm",
+                "tier",
+                "status",
+                "COLD",
+                "local",
+                "--mutation-id",
+                TIER_MUTATION_ID,
+            ])
+            .env("RC_CONFIG_DIR", config.path())
+            .env("RC_HOST_local", rc_host_alias(&endpoint))
+            .output()
+            .expect("run tier status");
+        assert_eq!(
+            output.status.code(),
+            Some(exit_code),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let request = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("capture status request");
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            request.target,
+            format!("/rustfs/admin/v3/tier/COLD/mutations/{TIER_MUTATION_ID}")
+        );
+        assert!(output.stdout.is_empty());
+        handle.join().expect("finish mock server");
+    }
+}
