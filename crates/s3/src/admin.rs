@@ -17,6 +17,7 @@ use aws_sigv4::http_request::{
 use aws_sigv4::sign::v4;
 use bytes::Bytes;
 use futures::StreamExt;
+use rc_core::admin::recovery::validate_recovery_uuid;
 use rc_core::admin::{
     AccessKeyInfo, AccessKeyKind, AccessKeyProvider, AccessKeyRecord, AccountApi, AccountInfo,
     AccountMfaApi, AdminApi, BackgroundHealCoverage, BucketMetadataApi, BucketMetadataArchive,
@@ -57,8 +58,8 @@ use rc_core::admin::{
     SiteReplicationRepairApi, SiteReplicationRepairCapabilityContract,
     SiteReplicationRepairOperationStatus, SiteReplicationRepairPreflight,
     SiteReplicationRepairRequest, SiteReplicationResyncOperation, SiteReplicationResyncStatus,
-    SiteStatusOptions, StorageInfo, UpdateGroupMembersRequest, UpdateServiceAccountRequest, User,
-    UserCredentialApi, UserMfaStatus, UserStatus,
+    SiteStatusOptions, StorageInfo, TierMutationStatus, UpdateGroupMembersRequest,
+    UpdateServiceAccountRequest, User, UserCredentialApi, UserMfaStatus, UserStatus,
 };
 use rc_core::lifecycle::{
     HOURLY_LIFECYCLE_VERSION, HourlyLifecycleConfiguration, HourlyLifecycleRule,
@@ -586,6 +587,34 @@ impl AdminClient {
     ) -> Result<T> {
         self.request_url(method, self.admin_url(path), query, body)
             .await
+    }
+
+    async fn tier_mutation_request(
+        &self,
+        method: Method,
+        tier: &str,
+        mutation_id: Option<&str>,
+    ) -> Result<TierMutationStatus> {
+        let encoded_tier = urlencoding::encode(tier);
+        let path = if let Some(id) = mutation_id {
+            validate_recovery_uuid(id)?;
+            format!("/tier/{encoded_tier}/mutations/{id}")
+        } else {
+            format!("/tier/{encoded_tier}/mutation")
+        };
+        let status: TierMutationStatus = self
+            .request_bounded_json_url(method, self.admin_url(&path))
+            .await?;
+        validate_recovery_uuid(&status.mutation_id)
+            .map_err(|_| Error::General("server returned an invalid tier mutation ID".into()))?;
+        if status.tier != tier
+            || mutation_id.is_some_and(|id| !status.mutation_id.eq_ignore_ascii_case(id))
+        {
+            return Err(Error::General(
+                "server returned status for a different tier mutation".into(),
+            ));
+        }
+        Ok(status)
     }
 
     async fn request_v4<T: for<'de> Deserialize<'de>>(
@@ -5558,6 +5587,24 @@ impl AdminApi for AdminClient {
             self.request_no_response(Method::DELETE, &path, None, None)
                 .await
         }
+    }
+
+    async fn tier_mutation_status(
+        &self,
+        name: &str,
+        mutation_id: Option<&str>,
+    ) -> Result<TierMutationStatus> {
+        self.tier_mutation_request(Method::GET, name, mutation_id)
+            .await
+    }
+
+    async fn cancel_tier_mutation(
+        &self,
+        name: &str,
+        mutation_id: &str,
+    ) -> Result<TierMutationStatus> {
+        self.tier_mutation_request(Method::DELETE, name, Some(mutation_id))
+            .await
     }
 
     async fn run_manual_transition(
