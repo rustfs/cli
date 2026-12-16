@@ -8848,6 +8848,97 @@ mod tests {
     }
 
     #[test]
+    fn build_replication_configuration_xml_always_writes_role_element() {
+        let config = ReplicationConfiguration {
+            role: String::new(),
+            rules: vec![
+                rc_core::ReplicationRule {
+                    id: "rule-1".to_string(),
+                    priority: 1,
+                    status: rc_core::ReplicationRuleStatus::Enabled,
+                    prefix: None,
+                    tags: None,
+                    destination: rc_core::ReplicationDestination {
+                        bucket_arn: "arn:rustfs:replication:us-east-1:123:one".to_string(),
+                        storage_class: None,
+                    },
+                    delete_marker_replication: None,
+                    existing_object_replication: None,
+                    delete_replication: None,
+                },
+                rc_core::ReplicationRule {
+                    id: "rule-2".to_string(),
+                    priority: 2,
+                    status: rc_core::ReplicationRuleStatus::Enabled,
+                    prefix: None,
+                    tags: None,
+                    destination: rc_core::ReplicationDestination {
+                        bucket_arn: "arn:rustfs:replication:us-east-1:123:two".to_string(),
+                        storage_class: None,
+                    },
+                    delete_marker_replication: None,
+                    existing_object_replication: None,
+                    delete_replication: None,
+                },
+            ],
+        };
+
+        let xml = build_replication_configuration_xml(&config);
+        assert!(xml.contains("<Role></Role>"));
+        assert_eq!(xml.matches("<Role>").count(), 1);
+        assert_eq!(xml.matches("</Role>").count(), 1);
+    }
+
+    #[test]
+    fn build_replication_configuration_xml_preserves_non_empty_role() {
+        let config = ReplicationConfiguration {
+            role: "arn:rustfs:replication:us-east-1:123:role".to_string(),
+            rules: vec![rc_core::ReplicationRule {
+                id: "rule-1".to_string(),
+                priority: 1,
+                status: rc_core::ReplicationRuleStatus::Enabled,
+                prefix: None,
+                tags: None,
+                destination: rc_core::ReplicationDestination {
+                    bucket_arn: "arn:rustfs:replication:us-east-1:123:one".to_string(),
+                    storage_class: None,
+                },
+                delete_marker_replication: None,
+                existing_object_replication: None,
+                delete_replication: None,
+            }],
+        };
+
+        let xml = build_replication_configuration_xml(&config);
+        assert!(xml.contains("<Role>arn:rustfs:replication:us-east-1:123:role</Role>"));
+        assert!(!xml.contains("<Role></Role>"));
+    }
+
+    #[test]
+    fn parse_replication_configuration_xml_accepts_explicit_empty_role() {
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ReplicationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Role></Role>
+  <Rule>
+    <Status>Enabled</Status>
+    <Destination>
+      <Bucket>arn:rustfs:replication:us-east-1:123:one</Bucket>
+    </Destination>
+    <ID>rule-1</ID>
+    <Priority>1</Priority>
+  </Rule>
+</ReplicationConfiguration>"#;
+
+        let config = parse_replication_configuration_xml(body).expect("parse replication xml");
+        assert!(config.role.is_empty());
+        assert_eq!(config.rules.len(), 1);
+        assert_eq!(
+            config.rules[0].destination.bucket_arn,
+            "arn:rustfs:replication:us-east-1:123:one"
+        );
+    }
+
+    #[test]
     fn missing_lifecycle_configuration_detection_does_not_hide_missing_bucket() {
         assert!(is_missing_lifecycle_configuration_error(
             "HTTP 404: <Code>NoSuchLifecycleConfiguration</Code>"
