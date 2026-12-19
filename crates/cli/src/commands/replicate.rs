@@ -1007,7 +1007,7 @@ async fn execute_add(args: AddArgs, output_config: OutputConfig) -> ExitCode {
     let mut config = match s3_client.get_bucket_replication(&source_bucket).await {
         Ok(Some(config)) => config,
         Ok(None) => ReplicationConfiguration {
-            role: default_replication_role(&new_rule.destination.bucket_arn),
+            role: String::new(),
             rules: Vec::new(),
         },
         Err(error) => {
@@ -1018,11 +1018,7 @@ async fn execute_add(args: AddArgs, output_config: OutputConfig) -> ExitCode {
         }
     };
 
-    if config.role.is_empty() {
-        config.role = default_replication_role(&new_rule.destination.bucket_arn);
-    }
-
-    config.rules.push(new_rule);
+    append_replication_rule(&mut config, new_rule);
 
     match s3_client
         .set_bucket_replication(&source_bucket, config)
@@ -2843,6 +2839,18 @@ fn default_replication_role(bucket_arn: &str) -> String {
     bucket_arn.to_string()
 }
 
+fn append_replication_rule(config: &mut ReplicationConfiguration, rule: ReplicationRule) {
+    let added_target_arn = rule.destination.bucket_arn.clone();
+    config.rules.push(rule);
+
+    // RustFS rejects a non-empty Role when rules target multiple destination ARNs.
+    if collect_target_arns(config).len() > 1 {
+        config.role.clear();
+    } else if config.role.is_empty() {
+        config.role = default_replication_role(&added_target_arn);
+    }
+}
+
 fn collect_target_arns(config: &ReplicationConfiguration) -> BTreeSet<String> {
     config
         .rules
@@ -3248,6 +3256,78 @@ mod tests {
     fn test_default_replication_role_uses_destination_arn() {
         let arn = "arn:rustfs:replication:us-east-1:123:test";
         assert_eq!(default_replication_role(arn), arn);
+    }
+
+    fn test_replication_rule(id: &str, bucket_arn: &str) -> ReplicationRule {
+        ReplicationRule {
+            id: id.to_string(),
+            priority: 1,
+            status: ReplicationRuleStatus::Enabled,
+            prefix: None,
+            tags: None,
+            destination: ReplicationDestination {
+                bucket_arn: bucket_arn.to_string(),
+                storage_class: None,
+            },
+            delete_marker_replication: None,
+            existing_object_replication: None,
+            delete_replication: None,
+        }
+    }
+
+    #[test]
+    fn test_append_replication_rule_sets_role_for_single_target_config() {
+        let mut config = ReplicationConfiguration {
+            role: String::new(),
+            rules: Vec::new(),
+        };
+
+        append_replication_rule(&mut config, test_replication_rule("rule-1", "arn:one"));
+
+        assert_eq!(config.role, "arn:one");
+        assert_eq!(config.rules.len(), 1);
+    }
+
+    #[test]
+    fn test_append_replication_rule_clears_role_when_adding_second_target() {
+        let mut config = ReplicationConfiguration {
+            role: "arn:one".to_string(),
+            rules: vec![test_replication_rule("rule-1", "arn:one")],
+        };
+
+        append_replication_rule(&mut config, test_replication_rule("rule-2", "arn:two"));
+
+        assert!(config.role.is_empty());
+        assert_eq!(config.rules.len(), 2);
+    }
+
+    #[test]
+    fn test_append_replication_rule_keeps_role_empty_for_multi_target_config() {
+        let mut config = ReplicationConfiguration {
+            role: String::new(),
+            rules: vec![
+                test_replication_rule("rule-1", "arn:one"),
+                test_replication_rule("rule-2", "arn:two"),
+            ],
+        };
+
+        append_replication_rule(&mut config, test_replication_rule("rule-3", "arn:three"));
+
+        assert!(config.role.is_empty());
+        assert_eq!(config.rules.len(), 3);
+    }
+
+    #[test]
+    fn test_append_replication_rule_keeps_role_for_single_shared_target() {
+        let mut config = ReplicationConfiguration {
+            role: String::new(),
+            rules: vec![test_replication_rule("rule-1", "arn:one")],
+        };
+
+        append_replication_rule(&mut config, test_replication_rule("rule-2", "arn:one"));
+
+        assert_eq!(config.role, "arn:one");
+        assert_eq!(config.rules.len(), 2);
     }
 
     #[test]
