@@ -11,6 +11,7 @@ const WINDOW_WAIT: Duration = Duration::from_secs(60);
 pub(crate) const WINDOW: usize = rc_s3::multipart::DEFAULT_PART_SIZE as usize;
 const SMALL_WINDOW: usize = 1024 * 1024;
 const WINDOWS_PER_POOL: usize = 2;
+const FULL_READ_WINDOWS: usize = 4;
 static AGENTS: Semaphore = Semaphore::const_new(8);
 #[cfg(test)]
 pub(crate) static NATIVE_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
@@ -24,24 +25,32 @@ fn window_size(required: u64) -> usize {
 }
 
 #[derive(Default)]
-struct ActivePool {
-    pool: Option<Arc<Pool>>,
+struct ActivePools {
+    ordinary: Option<Arc<Pool>>,
+    wide: Option<Arc<Pool>>,
     // A failed wide registration keeps this size and larger sizes on the original
     // two-window policy for this transport's lifetime.
     narrow_from: Option<usize>,
 }
 
-impl ActivePool {
+impl ActivePools {
     fn lookup(&self, size: usize, requested: usize) -> (usize, Option<Arc<Pool>>) {
         let capacity = if self.narrow_from.is_some_and(|limit| size >= limit) {
             WINDOWS_PER_POOL
         } else {
             requested
         };
-        let compatible = self
-            .pool
-            .as_ref()
-            .filter(|pool| pool.size >= size && *pool.lost.borrow() < pool.capacity)
+        // Prefer the matching pool. A smaller-capacity pool can still serve a
+        // full read if the wider registration fails or the budget is full.
+        let (preferred, fallback) = if capacity == WINDOWS_PER_POOL {
+            (&self.ordinary, &self.wide)
+        } else {
+            (&self.wide, &self.ordinary)
+        };
+        let compatible = preferred
+            .iter()
+            .chain(fallback)
+            .find(|pool| pool.size >= size && *pool.lost.borrow() < pool.capacity)
             .cloned();
         (capacity, compatible)
     }
@@ -49,9 +58,10 @@ impl ActivePool {
 
 pub(crate) struct Pools {
     backend: RdmaBackend,
-    active: Arc<AsyncMutex<ActivePool>>,
+    active: Arc<AsyncMutex<ActivePools>>,
     registration: Arc<AsyncMutex<()>>,
     ordinary_windows: Arc<Semaphore>,
+    full_read_windows: Arc<Semaphore>,
 }
 
 impl Default for Pools {
@@ -67,6 +77,7 @@ impl Pools {
             active: Arc::default(),
             registration: Arc::default(),
             ordinary_windows: Arc::new(Semaphore::new(WINDOWS_PER_POOL)),
+            full_read_windows: Arc::new(Semaphore::new(FULL_READ_WINDOWS)),
         }
     }
 
@@ -80,7 +91,7 @@ impl Pools {
             && required == object_size
             && matches!(object_size, 4_194_304 | 8_388_608 | 16_777_216)
         {
-            4
+            FULL_READ_WINDOWS
         } else {
             WINDOWS_PER_POOL
         };
@@ -96,12 +107,19 @@ impl Pools {
         open: impl Fn(RdmaBackend, usize, usize, Budget) -> Result<Arc<Pool>> + Clone + Send + 'static,
     ) -> Result<Window> {
         let size = window_size(required);
-        let ordinary = if self.backend == RdmaBackend::Nixl && capacity == WINDOWS_PER_POOL {
+        let permit = if self.backend == RdmaBackend::Nixl {
+            // Acquire before registration so requests waiting for a window
+            // cannot keep registering new pools while older reads are active.
+            let limit = if capacity == WINDOWS_PER_POOL {
+                &self.ordinary_windows
+            } else {
+                &self.full_read_windows
+            };
             let started = Instant::now();
-            let permit = tokio::time::timeout(wait, self.ordinary_windows.clone().acquire_owned())
+            let permit = tokio::time::timeout(wait, limit.clone().acquire_owned())
                 .await
                 .map_err(|_| Error::General("Timed out waiting for a registered window".into()))?
-                .expect("ordinary window semaphore remains open");
+                .expect("window semaphore remains open");
             wait = wait.saturating_sub(started.elapsed());
             Some(permit)
         } else {
@@ -114,7 +132,7 @@ impl Pools {
                 _ => self.register_pool(size, capacity, open.clone()).await?,
             };
             if let Some(mut window) = pool.reserve(wait).await? {
-                window._ordinary = ordinary;
+                window._permit = permit;
                 return Ok(window);
             }
         }
@@ -163,9 +181,16 @@ impl Pools {
                 state.narrow_from = Some(state.narrow_from.map_or(size, |limit| limit.min(size)));
             }
             let pool = opened?;
-            let previous = state.pool.replace(pool.clone());
+            let retired = if pool.capacity == WINDOWS_PER_POOL {
+                (state.ordinary.replace(pool.clone()), None)
+            } else {
+                // A wide pool can replace ordinary windows only if it also
+                // covers their size. Keep larger windows for uploads and ranges.
+                let redundant = state.ordinary.take_if(|old| old.size <= pool.size);
+                (state.wide.replace(pool.clone()), redundant)
+            };
             drop(state);
-            drop(previous);
+            drop(retired);
             Ok(pool)
         })
         .await
@@ -212,14 +237,14 @@ impl Pool {
                 let buffer = self.free.lock().unwrap_or_else(|e| e.into_inner())
                     .pop().expect("each permit owns a free window");
                 permit.forget();
-                Ok(Some(Window { buffer: Some(buffer), pool: self.clone(), len: 0, _ordinary: None }))
+                Ok(Some(Window { buffer: Some(buffer), pool: self.clone(), len: 0, _permit: None }))
             }
         }
     }
 }
 
 pub(crate) struct Window {
-    _ordinary: Option<OwnedSemaphorePermit>,
+    _permit: Option<OwnedSemaphorePermit>,
     buffer: Option<Buffer>,
     pool: Arc<Pool>,
     len: usize,
@@ -361,6 +386,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_registration_preserves_both_causes_and_suppresses_wide_retries() {
+        let _guard = NATIVE_TEST_LOCK.lock().await;
         static OPENS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         fn reject(_: RdmaBackend, _: usize, capacity: usize, _: Budget) -> Result<Arc<Pool>> {
             OPENS.lock().unwrap().push(capacity);
@@ -384,7 +410,57 @@ mod tests {
             .await;
         assert!(smaller.is_err());
         assert_eq!(*OPENS.lock().unwrap(), [4, 2, 2, 2, 4, 2]);
-        assert!(pools.active.lock().await.pool.is_none());
+        let active = pools.active.lock().await;
+        assert!(active.ordinary.is_none() && active.wide.is_none());
+    }
+
+    #[cfg(feature = "nixl")]
+    #[tokio::test]
+    async fn mixed_sizes_reuse_both_registrations() {
+        let _guard = NATIVE_TEST_LOCK.lock().await;
+        let pools = Pools::new(RdmaBackend::Nixl);
+        let large = 64 << 20;
+        let small = 4 << 20;
+        let upload = pools.reserve(large).await.unwrap();
+        let read = pools.reserve_read(small, small).await.unwrap();
+        assert_eq!(upload.pool.capacity, 2);
+        assert_eq!(read.pool.capacity, 4);
+
+        // Other clients may consume the remaining registration budget.
+        let _held = AGENTS
+            .try_acquire_many(AGENTS.available_permits().try_into().unwrap())
+            .unwrap();
+        for _ in 0..8 {
+            let range = pools.reserve_read(large, large * 2).await.unwrap();
+            assert!(Arc::ptr_eq(&range.pool, &upload.pool));
+            let next = pools.reserve_read(small, small).await.unwrap();
+            assert!(Arc::ptr_eq(&next.pool, &read.pool));
+        }
+    }
+
+    #[cfg(feature = "nixl")]
+    #[tokio::test]
+    async fn mixed_full_reads_share_one_limit_across_pool_upgrades() {
+        let _guard = NATIVE_TEST_LOCK.lock().await;
+        let pools = Pools::new(RdmaBackend::Nixl);
+        let small = 4 << 20;
+        let large = 8 << 20;
+        let first = pools.reserve_read(small, small).await.unwrap();
+        let mut reads = Vec::new();
+        for _ in 0..3 {
+            reads.push(pools.reserve_read(large, large).await.unwrap());
+        }
+        // The new pool still has a free window while the old pool serves the first read.
+        let fifth = pools.reserve_read(small, small);
+        tokio::pin!(fifth);
+        tokio::select! {
+            biased;
+            _ = &mut fifth => panic!("a fifth full read bypassed the client limit"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(first);
+        let next = fifth.await.unwrap();
+        assert!(Arc::ptr_eq(&next.pool, &reads[0].pool));
     }
 
     #[cfg(feature = "nixl")]
@@ -462,6 +538,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the native NIXL runtime and an active RDMA device"]
     async fn failed_wide_registration_reuses_or_creates_a_real_two_window_pool() {
+        let _guard = NATIVE_TEST_LOCK.lock().await;
         static OPENS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         fn reject_wide(
             backend: RdmaBackend,
@@ -532,6 +609,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the native NIXL runtime and an active RDMA device"]
     async fn full_object_reads_share_one_pool_with_two_ordinary_windows() {
+        let _guard = NATIVE_TEST_LOCK.lock().await;
         let size = 4 << 20;
         let pools = Pools::new(RdmaBackend::Nixl);
         let mut old_put = pools.reserve(size).await.unwrap();
@@ -614,6 +692,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires exclusive access to the native registration budget"]
     async fn quota_preserves_existing_buffers_and_quarantine_retires_all_four() {
+        let _guard = NATIVE_TEST_LOCK.lock().await;
         use rc_s3::data_transport::{ControlExecutor, ControlRequest, ControlResponse};
 
         #[derive(Default)]
