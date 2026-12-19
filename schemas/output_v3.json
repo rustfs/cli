@@ -846,11 +846,41 @@
         "metrics_enabled": { "type": ["boolean", "null"] }
       }
     },
+    "kmsBackendCapabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "encrypt",
+        "decrypt",
+        "generate_data_key",
+        "rotate",
+        "enable_disable",
+        "schedule_deletion",
+        "versioning",
+        "physical_delete",
+        "update_key_metadata",
+        "rewrap",
+        "production_supported"
+      ],
+      "properties": {
+        "encrypt": { "type": "boolean" },
+        "decrypt": { "type": "boolean" },
+        "generate_data_key": { "type": "boolean" },
+        "rotate": { "type": "boolean" },
+        "enable_disable": { "type": "boolean" },
+        "schedule_deletion": { "type": "boolean" },
+        "versioning": { "type": "boolean" },
+        "physical_delete": { "type": "boolean" },
+        "update_key_metadata": { "type": "boolean" },
+        "rewrap": { "type": "boolean" },
+        "production_supported": { "type": "boolean" }
+      }
+    },
     "kmsConfigSummary": {
       "type": ["object", "null"],
       "required": ["backend", "default_key_id", "timeout_seconds", "retry_attempts", "cache", "endpoint", "auth_method", "credentials_configured", "tls_verification_disabled"],
       "properties": {
-        "backend": { "type": "string", "enum": ["local", "vault-kv2", "vault-transit", "unknown"] },
+        "backend": { "type": "string", "enum": ["local", "vault-kv2", "vault-transit", "static", "aws", "unknown"] },
         "default_key_id": { "$ref": "#/definitions/nullableString" },
         "timeout_seconds": { "type": ["integer", "null"], "minimum": 0 },
         "retry_attempts": { "type": ["integer", "null"], "minimum": 0 },
@@ -867,10 +897,16 @@
       "properties": {
         "operation": { "const": "status" },
         "state": { "type": "string", "enum": ["not-configured", "configured", "running", "error", "unknown"] },
-        "backend": { "type": ["string", "null"], "enum": ["local", "vault-kv2", "vault-transit", "unknown", null] },
+        "backend": { "type": ["string", "null"], "enum": ["local", "vault-kv2", "vault-transit", "static", "aws", "unknown", null] },
         "healthy": { "type": ["boolean", "null"] },
         "error_message": { "$ref": "#/definitions/nullableString" },
-        "config": { "$ref": "#/definitions/kmsConfigSummary" }
+        "config": { "$ref": "#/definitions/kmsConfigSummary" },
+        "capabilities": {
+          "oneOf": [
+            { "$ref": "#/definitions/kmsBackendCapabilities" },
+            { "type": "null" }
+          ]
+        }
       }
     },
     "kmsKey": {
@@ -891,13 +927,84 @@
         "tags": { "type": "object", "additionalProperties": { "type": "string" } }
       }
     },
+    "kmsKeyImpact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key_id", "completeness", "coverage", "references"],
+      "properties": {
+        "key_id": { "type": "string", "minLength": 1 },
+        "completeness": {
+          "type": "string",
+          "enum": ["exact", "observed-only", "unavailable", "unknown"]
+        },
+        "coverage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scanned", "not_scanned"],
+          "properties": {
+            "scanned": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "bucket-default-encryption",
+                  "service-default-key",
+                  "object-envelopes",
+                  "in-progress-multipart-uploads",
+                  "unknown"
+                ]
+              }
+            },
+            "not_scanned": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "bucket-default-encryption",
+                  "service-default-key",
+                  "object-envelopes",
+                  "in-progress-multipart-uploads",
+                  "unknown"
+                ]
+              }
+            }
+          }
+        },
+        "references": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "id", "detail"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "bucket-default-encryption",
+                  "service-default-key",
+                  "unreadable-source",
+                  "unreadable-resource",
+                  "unknown"
+                ]
+              },
+              "id": { "type": "string" },
+              "detail": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
     "kmsKeyListData": {
       "type": "object",
       "required": ["operation", "keys", "pagination"],
       "properties": {
         "operation": { "const": "key_list" },
         "keys": { "type": "array", "items": { "$ref": "#/definitions/kmsKey" } },
-        "pagination": { "$ref": "#/definitions/pagination" }
+        "pagination": { "$ref": "#/definitions/pagination" },
+        "unreadable_key_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
       }
     },
     "kmsKeyStatusData": {
@@ -905,7 +1012,13 @@
       "required": ["operation", "key"],
       "properties": {
         "operation": { "const": "key_status" },
-        "key": { "$ref": "#/definitions/kmsKey" }
+        "key": { "$ref": "#/definitions/kmsKey" },
+        "impact": {
+          "oneOf": [
+            { "$ref": "#/definitions/kmsKeyImpact" },
+            { "type": "null" }
+          ]
+        }
       }
     },
     "kmsKeyCreateData": {
@@ -929,7 +1042,13 @@
         "operation": { "const": "key_delete" },
         "key_id": { "type": "string", "minLength": 1 },
         "deletion_date": { "$ref": "#/definitions/nullableString" },
-        "immediate": { "type": "boolean" }
+        "immediate": { "type": "boolean" },
+        "impact": {
+          "oneOf": [
+            { "$ref": "#/definitions/kmsKeyImpact" },
+            { "type": "null" }
+          ]
+        }
       }
     },
     "kmsKeyCancelDeletionData": {
@@ -946,18 +1065,281 @@
         }
       }
     },
+    "kmsKeyMutationData": {
+      "type": "object",
+      "required": ["operation", "key_id", "key"],
+      "properties": {
+        "operation": {
+          "type": "string",
+          "enum": [
+            "key_rotate",
+            "key_enable",
+            "key_disable",
+            "key_set_description",
+            "key_tag",
+            "key_untag"
+          ]
+        },
+        "key_id": { "type": "string", "minLength": 1 },
+        "key": {
+          "oneOf": [
+            { "$ref": "#/definitions/kmsKey" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
     "kmsLifecycleData": {
       "type": "object",
       "required": ["operation", "state"],
       "properties": {
         "operation": {
           "type": "string",
-          "enum": ["configure", "reconfigure", "start", "restart", "stop"]
+          "enum": ["configure", "reconfigure", "reload", "start", "restart", "stop"]
         },
         "state": {
           "type": "string",
           "enum": ["not-configured", "configured", "running", "error", "unknown"]
         }
+      }
+    },
+    "kmsClearCacheData": {
+      "type": "object",
+      "required": ["operation", "status"],
+      "properties": {
+        "operation": { "const": "clear_cache" },
+        "status": { "const": "success" }
+      }
+    },
+    "kmsBackupStatusData": {
+      "type": "object",
+      "required": [
+        "operation",
+        "service_state",
+        "backend",
+        "responsibility",
+        "export_supported",
+        "deployment_identity",
+        "backup_root",
+        "backup_kek_configured",
+        "backup_kek_id",
+        "backup_kek_version",
+        "target_key_dir"
+      ],
+      "properties": {
+        "operation": { "const": "backup_status" },
+        "service_state": {
+          "type": "string",
+          "enum": ["not-configured", "configured", "running", "error", "unknown"]
+        },
+        "backend": {
+          "type": ["string", "null"],
+          "enum": ["local", "vault-kv2", "vault-transit", "static", "aws", "unknown", null]
+        },
+        "responsibility": {
+          "type": ["string", "null"],
+          "enum": ["full-material", "reference-only", "metadata-plus-external-root", "unknown", null]
+        },
+        "export_supported": { "type": "boolean" },
+        "deployment_identity": { "$ref": "#/definitions/nullableString" },
+        "backup_root": { "$ref": "#/definitions/nullableString" },
+        "backup_kek_configured": { "type": "boolean" },
+        "backup_kek_id": { "$ref": "#/definitions/nullableString" },
+        "backup_kek_version": { "type": ["integer", "null"], "minimum": 0 },
+        "target_key_dir": { "$ref": "#/definitions/nullableString" },
+        "unavailable_reason": { "$ref": "#/definitions/nullableString" }
+      }
+    },
+    "kmsBackupCreateData": {
+      "type": "object",
+      "required": [
+        "operation",
+        "backup_id",
+        "snapshot_generation",
+        "deployment_identity",
+        "artifact_count",
+        "manifest_digest",
+        "backup_kek_id",
+        "backup_kek_version",
+        "sanitized_config_included"
+      ],
+      "properties": {
+        "operation": { "const": "backup_create" },
+        "backup_id": { "type": "string", "minLength": 1 },
+        "snapshot_generation": { "type": "integer", "minimum": 0 },
+        "deployment_identity": { "type": "string", "minLength": 1 },
+        "artifact_count": { "type": "integer", "minimum": 0 },
+        "manifest_digest": { "type": "string", "minLength": 1 },
+        "backup_kek_id": { "type": "string", "minLength": 1 },
+        "backup_kek_version": { "type": "integer", "minimum": 0 },
+        "sanitized_config_included": { "type": "boolean" }
+      }
+    },
+    "kmsSanitizedConfig": {
+      "type": "object",
+      "required": [
+        "format_version",
+        "backend",
+        "default_key_id",
+        "allow_insecure_dev_defaults",
+        "timeout_secs",
+        "retry_attempts",
+        "enable_cache",
+        "backend_reference"
+      ],
+      "properties": {
+        "format_version": { "type": "integer", "minimum": 0 },
+        "backend": {
+          "type": "string",
+          "enum": ["local", "vault-kv2", "vault-transit", "static", "aws", "unknown"]
+        },
+        "default_key_id": { "$ref": "#/definitions/nullableString" },
+        "allow_insecure_dev_defaults": { "type": "boolean" },
+        "timeout_secs": { "type": "integer", "minimum": 0 },
+        "retry_attempts": { "type": "integer", "minimum": 0 },
+        "enable_cache": { "type": "boolean" },
+        "backend_reference": { "type": "object" }
+      }
+    },
+    "kmsRestoreDryRunData": {
+      "type": "object",
+      "required": ["operation", "bundle", "restore_permitted", "report"],
+      "properties": {
+        "operation": { "const": "restore_dry_run" },
+        "bundle": { "type": "string", "minLength": 1 },
+        "restore_permitted": { "type": "boolean" },
+        "report": {
+          "type": "object",
+          "required": [
+            "backup_id",
+            "target_deployment_identity",
+            "blockers",
+            "conflicts",
+            "external_mismatches"
+          ],
+          "properties": {
+            "backup_id": { "type": "string", "minLength": 1 },
+            "target_deployment_identity": { "type": "string" },
+            "blockers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["code", "detail"],
+                "properties": {
+                  "code": { "type": "string" },
+                  "detail": { "type": "string" }
+                }
+              }
+            },
+            "conflicts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["key_id", "kind", "detail"],
+                "properties": {
+                  "key_id": { "type": "string" },
+                  "kind": { "type": "string" },
+                  "detail": { "type": "string" }
+                }
+              }
+            },
+            "external_mismatches": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["dependency", "expected", "observed"],
+                "properties": {
+                  "dependency": { "type": "string" },
+                  "expected": { "type": "string" },
+                  "observed": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "config_comparison": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["bundle", "current", "identical"],
+              "properties": {
+                "bundle": { "$ref": "#/definitions/kmsSanitizedConfig" },
+                "current": { "$ref": "#/definitions/kmsSanitizedConfig" },
+                "identical": { "type": "boolean" }
+              }
+            },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "kmsRestoreData": {
+      "type": "object",
+      "required": [
+        "operation",
+        "bundle",
+        "backup_id",
+        "snapshot_generation",
+        "restored_key_ids",
+        "salt_restored",
+        "resumed"
+      ],
+      "properties": {
+        "operation": { "const": "restore" },
+        "bundle": { "type": "string", "minLength": 1 },
+        "backup_id": { "type": "string", "minLength": 1 },
+        "snapshot_generation": { "type": "integer", "minimum": 0 },
+        "restored_key_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "salt_restored": { "type": "boolean" },
+        "resumed": { "type": "boolean" }
+      }
+    },
+    "kmsRestoreAbortData": {
+      "type": "object",
+      "required": ["operation", "target_key_dir", "aborted"],
+      "properties": {
+        "operation": { "const": "restore_abort" },
+        "target_key_dir": { "type": "string", "minLength": 1 },
+        "aborted": { "type": "boolean" }
+      }
+    },
+    "kmsRekeyData": {
+      "type": "object",
+      "required": [
+        "operation",
+        "job_id",
+        "state",
+        "buckets",
+        "current_bucket",
+        "scanned",
+        "rewrapped",
+        "already_current",
+        "not_applicable",
+        "failed"
+      ],
+      "properties": {
+        "operation": {
+          "type": "string",
+          "enum": ["rekey_start", "rekey_status", "rekey_cancel"]
+        },
+        "job_id": { "type": "string", "minLength": 1 },
+        "state": {
+          "type": "string",
+          "enum": ["running", "completed", "cancelled", "unknown"]
+        },
+        "buckets": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "current_bucket": { "$ref": "#/definitions/nullableString" },
+        "scanned": { "type": "integer", "minimum": 0 },
+        "rewrapped": { "type": "integer", "minimum": 0 },
+        "already_current": { "type": "integer", "minimum": 0 },
+        "not_applicable": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 }
       }
     },
     "kmsRoundTripTimings": {
@@ -990,7 +1372,15 @@
         { "$ref": "#/definitions/kmsKeyCreateData" },
         { "$ref": "#/definitions/kmsKeyDeleteData" },
         { "$ref": "#/definitions/kmsKeyCancelDeletionData" },
+        { "$ref": "#/definitions/kmsKeyMutationData" },
         { "$ref": "#/definitions/kmsLifecycleData" },
+        { "$ref": "#/definitions/kmsClearCacheData" },
+        { "$ref": "#/definitions/kmsBackupStatusData" },
+        { "$ref": "#/definitions/kmsBackupCreateData" },
+        { "$ref": "#/definitions/kmsRestoreDryRunData" },
+        { "$ref": "#/definitions/kmsRestoreData" },
+        { "$ref": "#/definitions/kmsRestoreAbortData" },
+        { "$ref": "#/definitions/kmsRekeyData" },
         { "$ref": "#/definitions/kmsRoundTripData" }
       ]
     },

@@ -26,7 +26,27 @@ pub enum KmsBackendKind {
     Local,
     VaultKv2,
     VaultTransit,
+    Static,
+    Aws,
+    #[serde(other)]
     Unknown,
+}
+
+/// Operations supported by the active KMS backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsBackendCapabilities {
+    pub encrypt: bool,
+    pub decrypt: bool,
+    pub generate_data_key: bool,
+    pub rotate: bool,
+    pub enable_disable: bool,
+    pub schedule_deletion: bool,
+    pub versioning: bool,
+    pub physical_delete: bool,
+    pub update_key_metadata: bool,
+    pub rewrap: bool,
+    #[serde(default)]
+    pub production_supported: bool,
 }
 
 /// Non-secret KMS cache configuration.
@@ -60,6 +80,8 @@ pub struct KmsStatus {
     pub healthy: Option<bool>,
     pub error_message: Option<String>,
     pub config: Option<KmsConfigSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<KmsBackendCapabilities>,
 }
 
 /// KMS key state.
@@ -108,6 +130,75 @@ pub struct KmsKeyPage {
     pub keys: Vec<KmsKey>,
     pub truncated: bool,
     pub next_marker: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_key_ids: Vec<String>,
+}
+
+/// Configuration or storage scope checked by a KMS key impact report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KmsReferenceScope {
+    BucketDefaultEncryption,
+    ServiceDefaultKey,
+    ObjectEnvelopes,
+    InProgressMultipartUploads,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Category of a KMS key reference entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KmsKeyReferenceKind {
+    BucketDefaultEncryption,
+    ServiceDefaultKey,
+    UnreadableSource,
+    UnreadableResource,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Exhaustiveness of a KMS key impact report over its scanned sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KmsReferenceCompleteness {
+    Exact,
+    ObservedOnly,
+    Unavailable,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One configuration reference or unreadable source pointing at a KMS key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsKeyReference {
+    pub kind: KmsKeyReferenceKind,
+    pub id: String,
+    pub detail: String,
+}
+
+/// Scanned and unscanned scopes for a KMS key impact report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsReferenceCoverage {
+    pub scanned: Vec<KmsReferenceScope>,
+    pub not_scanned: Vec<KmsReferenceScope>,
+}
+
+/// Configuration reference impact report for a KMS key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsKeyImpact {
+    pub key_id: String,
+    pub completeness: KmsReferenceCompleteness,
+    pub coverage: KmsReferenceCoverage,
+    pub references: Vec<KmsKeyReference>,
+}
+
+/// Result returned when describing a KMS key, optionally including impact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsDescribeKeyResult {
+    pub key: KmsKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<KmsKeyImpact>,
 }
 
 /// Metadata used to create a KMS key without exposing key material.
@@ -131,6 +222,42 @@ pub struct KmsDeleteKeyRequest {
     pub key_id: String,
     pub pending_window_in_days: Option<u32>,
     pub force_immediate: bool,
+    pub confirm_key_id: Option<String>,
+}
+
+impl KmsDeleteKeyRequest {
+    /// Validate deletion request invariants before network transmission.
+    pub fn validate(&self) -> Result<()> {
+        let key_id = validate_required_identifier("KMS key id", &self.key_id)?;
+        if self.force_immediate {
+            if self.pending_window_in_days.is_some() {
+                return Err(crate::Error::InvalidPath(
+                    "Immediate KMS deletion cannot include a pending window".to_string(),
+                ));
+            }
+            if self.confirm_key_id.as_deref() != Some(key_id) {
+                return Err(crate::Error::InvalidPath(
+                    "Immediate KMS key deletion requires confirm_key_id matching the target key id"
+                        .to_string(),
+                ));
+            }
+        } else {
+            if self.confirm_key_id.is_some() {
+                return Err(crate::Error::InvalidPath(
+                    "Scheduled KMS key deletion cannot include confirm_key_id".to_string(),
+                ));
+            }
+            if self
+                .pending_window_in_days
+                .is_some_and(|days| !(7..=30).contains(&days))
+            {
+                return Err(crate::Error::InvalidPath(
+                    "KMS deletion pending window must be between 7 and 30 days".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Result returned after requesting KMS key deletion.
@@ -139,6 +266,8 @@ pub struct KmsDeleteKeyResult {
     pub key_id: String,
     pub deletion_date: Option<String>,
     pub immediate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<KmsKeyImpact>,
 }
 
 /// Result returned after cancelling scheduled KMS key deletion.
@@ -146,6 +275,435 @@ pub struct KmsDeleteKeyResult {
 pub struct KmsCancelKeyDeletionResult {
     pub key_id: String,
     pub key: Option<KmsKey>,
+}
+
+/// Result returned after mutating a KMS key's lifecycle state or metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsKeyMutationResult {
+    pub key_id: String,
+    pub key: Option<KmsKey>,
+}
+
+/// Request to update or clear a KMS key's description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KmsUpdateKeyDescriptionRequest {
+    pub key_id: String,
+    pub description: String,
+}
+
+impl KmsUpdateKeyDescriptionRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_required_identifier("KMS key id", &self.key_id)?;
+        validate_no_control_chars("KMS key description", &self.description)
+    }
+}
+
+/// Request to add or overwrite tags on a KMS key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KmsTagKeyRequest {
+    pub key_id: String,
+    pub tags: BTreeMap<String, String>,
+}
+
+impl KmsTagKeyRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_required_identifier("KMS key id", &self.key_id)?;
+        if self.tags.is_empty() {
+            return Err(crate::Error::InvalidPath(
+                "At least one KMS key tag is required".to_string(),
+            ));
+        }
+        for (key, value) in &self.tags {
+            let trimmed = validate_required_identifier("KMS tag key", key)?;
+            if trimmed == "name" {
+                return Err(crate::Error::InvalidPath(
+                    "The KMS tag key 'name' identifies the key and cannot be updated".to_string(),
+                ));
+            }
+            validate_no_control_chars("KMS tag value", value)?;
+        }
+        Ok(())
+    }
+}
+
+/// Request to remove tag keys from a KMS key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KmsUntagKeyRequest {
+    pub key_id: String,
+    pub tag_keys: Vec<String>,
+}
+
+impl KmsUntagKeyRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_required_identifier("KMS key id", &self.key_id)?;
+        if self.tag_keys.is_empty() {
+            return Err(crate::Error::InvalidPath(
+                "At least one KMS tag key is required".to_string(),
+            ));
+        }
+        for key in &self.tag_keys {
+            let trimmed = validate_required_identifier("KMS tag key", key)?;
+            if trimmed == "name" {
+                return Err(crate::Error::InvalidPath(
+                    "The KMS tag key 'name' identifies the key and cannot be removed".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Result returned after clearing the KMS metadata cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsClearCacheResult {
+    pub status: String,
+}
+
+/// Maximum length of a KMS backup bundle name accepted by the server.
+pub const MAX_KMS_BUNDLE_NAME_LEN: usize = 128;
+
+/// Validate a single-segment KMS backup bundle identifier.
+pub fn validate_kms_bundle_name(name: &str) -> Result<&str> {
+    if name.is_empty() {
+        return Err(crate::Error::InvalidPath(
+            "KMS backup bundle name cannot be empty".to_string(),
+        ));
+    }
+    if name.len() > MAX_KMS_BUNDLE_NAME_LEN {
+        return Err(crate::Error::InvalidPath(format!(
+            "KMS backup bundle name cannot exceed {MAX_KMS_BUNDLE_NAME_LEN} characters"
+        )));
+    }
+    if name == "." || name == ".." || name.starts_with('.') {
+        return Err(crate::Error::InvalidPath(
+            "KMS backup bundle name cannot start with a dot or use path traversal".to_string(),
+        ));
+    }
+    if !name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+    {
+        return Err(crate::Error::InvalidPath(
+            "KMS backup bundle name may only contain [A-Za-z0-9._-]".to_string(),
+        ));
+    }
+    Ok(name)
+}
+
+/// What a KMS backup bundle owns for the configured backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KmsBackupResponsibility {
+    FullMaterial,
+    ReferenceOnly,
+    MetadataPlusExternalRoot,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Non-secret readiness and status summary of the KMS backup subsystem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsBackupStatus {
+    pub service_state: KmsServiceState,
+    pub backend: Option<KmsBackendKind>,
+    pub responsibility: Option<KmsBackupResponsibility>,
+    pub export_supported: bool,
+    pub deployment_identity: Option<String>,
+    pub backup_root: Option<String>,
+    pub backup_kek_configured: bool,
+    pub backup_kek_id: Option<String>,
+    pub backup_kek_version: Option<u32>,
+    pub target_key_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+/// Request to export a KMS backup bundle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KmsBackupCreateRequest {
+    pub backup_id: Option<String>,
+}
+
+impl KmsBackupCreateRequest {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(backup_id) = self.backup_id.as_deref() {
+            validate_kms_bundle_name(backup_id)?;
+        }
+        Ok(())
+    }
+}
+
+/// Metadata returned after creating a KMS backup bundle (never contains KEK material).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsBackupCreateResult {
+    pub backup_id: String,
+    pub snapshot_generation: u64,
+    pub deployment_identity: String,
+    pub artifact_count: u64,
+    pub manifest_digest: String,
+    pub backup_kek_id: String,
+    pub backup_kek_version: u32,
+    pub sanitized_config_included: bool,
+}
+
+/// Explicit conflict resolution policy for destructive KMS restore operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KmsRestoreConflictPolicy {
+    Fail,
+    RestoreIntoEmptyTarget,
+}
+
+/// Machine-readable blocker preventing a KMS restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KmsRestoreBlockerCode {
+    BundleCorrupted,
+    BundleTruncated,
+    UnknownFormatVersion,
+    WrongBackupKek,
+    MissingArtifact,
+    IncompleteBundle,
+    UnsupportedBackend,
+    DeploymentMismatch,
+    ExternalDependencyUnavailable,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One restore preflight blocker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsRestoreBlocker {
+    pub code: KmsRestoreBlockerCode,
+    pub detail: String,
+}
+
+/// Kind of conflict between a backup bundle and existing target state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KmsRestoreConflictKind {
+    KeyAlreadyExists,
+    VersionRegression,
+    GenerationRegression,
+    StateRegression,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One conflict detected during restore preflight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsRestoreConflict {
+    pub key_id: String,
+    pub kind: KmsRestoreConflictKind,
+    pub detail: String,
+}
+
+/// External dependency mismatch detected during restore preflight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsExternalDependencyMismatch {
+    pub dependency: String,
+    pub expected: String,
+    pub observed: String,
+}
+
+/// Zero-write restore preflight report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsRestoreDryRunReport {
+    pub backup_id: String,
+    pub target_deployment_identity: String,
+    pub blockers: Vec<KmsRestoreBlocker>,
+    pub conflicts: Vec<KmsRestoreConflict>,
+    pub external_mismatches: Vec<KmsExternalDependencyMismatch>,
+}
+
+impl KmsRestoreDryRunReport {
+    pub fn restore_permitted(&self) -> bool {
+        self.blockers.is_empty() && self.conflicts.is_empty() && self.external_mismatches.is_empty()
+    }
+}
+
+/// Non-secret backend coordinates recorded in a KMS backup bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum KmsSanitizedBackendReference {
+    Local {
+        key_dir: String,
+        file_permissions: Option<u32>,
+        master_key_configured: bool,
+    },
+    VaultKv2 {
+        address: Option<String>,
+        namespace: Option<String>,
+        kv_mount: String,
+        key_path_prefix: String,
+        auth_method: String,
+        tls_configured: bool,
+    },
+    VaultTransit {
+        address: Option<String>,
+        namespace: Option<String>,
+        mount_path: String,
+        metadata_kv_mount: String,
+        metadata_key_prefix: String,
+        auth_method: String,
+        tls_configured: bool,
+    },
+    Static {
+        key_id: String,
+    },
+    Aws {
+        region: Option<String>,
+        endpoint_url: Option<String>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+/// Allowlisted non-secret KMS configuration summary stored inside a backup bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsSanitizedConfig {
+    pub format_version: u32,
+    pub backend: KmsBackendKind,
+    pub default_key_id: Option<String>,
+    pub allow_insecure_dev_defaults: bool,
+    pub timeout_secs: u64,
+    pub retry_attempts: u32,
+    pub enable_cache: bool,
+    pub backend_reference: KmsSanitizedBackendReference,
+}
+
+/// Comparison between a backup bundle's sanitized config and the running node's config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsConfigComparison {
+    pub bundle: KmsSanitizedConfig,
+    pub current: KmsSanitizedConfig,
+    pub identical: bool,
+}
+
+/// Request for a zero-write KMS restore preflight (`POST /kms/restore/dry-run`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KmsRestoreDryRunRequest {
+    pub bundle: String,
+    pub observed_generation: Option<u64>,
+}
+
+impl KmsRestoreDryRunRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_kms_bundle_name(&self.bundle).map(|_| ())
+    }
+}
+
+/// Result returned by a KMS restore dry-run preflight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsRestoreDryRunResult {
+    pub report: KmsRestoreDryRunReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_comparison: Option<KmsConfigComparison>,
+}
+
+/// Destructive KMS restore request (`POST /kms/restore`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KmsRestoreRequest {
+    pub bundle: String,
+    pub observed_generation: Option<u64>,
+    pub confirm_backup_id: String,
+    pub confirm_conflict_policy: KmsRestoreConflictPolicy,
+}
+
+impl KmsRestoreRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_kms_bundle_name(&self.bundle)?;
+        validate_required_identifier("Confirmed backup id", &self.confirm_backup_id)?;
+        if self.confirm_conflict_policy == KmsRestoreConflictPolicy::Fail {
+            return Err(crate::Error::InvalidPath(
+                "Destructive KMS restore requires a writing conflict policy such as restore-into-empty-target"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Result returned after completing a KMS restore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsRestoreResult {
+    pub backup_id: String,
+    pub snapshot_generation: u64,
+    pub restored_key_ids: Vec<String>,
+    pub salt_restored: bool,
+    pub resumed: bool,
+}
+
+/// Request to abort an interrupted KMS restore (`POST /kms/restore/abort`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KmsRestoreAbortRequest {
+    pub confirm_target_key_dir: String,
+}
+
+impl KmsRestoreAbortRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_required_identifier(
+            "Confirmed target key directory",
+            &self.confirm_target_key_dir,
+        )
+        .map(|_| ())
+    }
+}
+
+/// Result returned after aborting an interrupted KMS restore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsRestoreAbortResult {
+    pub target_key_dir: String,
+    pub aborted: bool,
+}
+
+/// State of a bulk DEK rekey job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KmsRekeyJobState {
+    Running,
+    Completed,
+    Cancelled,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Request to start a bulk DEK rekey sweep (`POST /kms/keys/rekey`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KmsRekeyStartRequest {
+    pub buckets: Vec<String>,
+    pub prefix: Option<String>,
+}
+
+impl KmsRekeyStartRequest {
+    pub fn validate(&self) -> Result<()> {
+        for bucket in &self.buckets {
+            let trimmed = validate_required_identifier("KMS rekey bucket", bucket)?;
+            if trimmed.contains('/') {
+                return Err(crate::Error::InvalidPath(
+                    "KMS rekey bucket cannot contain '/'".to_string(),
+                ));
+            }
+        }
+        if let Some(prefix) = self.prefix.as_deref() {
+            validate_no_control_chars("KMS rekey prefix", prefix)?;
+        }
+        Ok(())
+    }
+}
+
+/// Progress snapshot of a bulk DEK rekey sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KmsRekeyStatus {
+    pub job_id: String,
+    pub state: KmsRekeyJobState,
+    pub buckets: Vec<String>,
+    pub current_bucket: Option<String>,
+    pub scanned: u64,
+    pub rewrapped: u64,
+    pub already_current: u64,
+    pub not_applicable: u64,
+    pub failed: u64,
 }
 
 /// Strict Local backend configuration accepted by RustFS beta.10.
@@ -485,19 +1043,77 @@ fn validate_optional_text(label: &str, value: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn validate_required_identifier<'a>(label: &str, value: &'a str) -> Result<&'a str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(crate::Error::InvalidPath(format!(
+            "{label} cannot be empty"
+        )));
+    }
+    validate_no_control_chars(label, trimmed)?;
+    Ok(trimmed)
+}
+
+fn validate_no_control_chars(label: &str, value: &str) -> Result<()> {
+    if value.chars().any(char::is_control) {
+        return Err(crate::Error::InvalidPath(format!(
+            "{label} cannot contain control characters"
+        )));
+    }
+    Ok(())
+}
+
 /// RustFS KMS administration operations.
 #[async_trait]
 pub trait KmsApi: Send + Sync {
     async fn kms_status(&self) -> Result<KmsStatus>;
+    async fn kms_service_status(&self) -> Result<KmsStatus> {
+        self.kms_status().await
+    }
     async fn kms_list_keys(&self, limit: u32, marker: Option<&str>) -> Result<KmsKeyPage>;
-    async fn kms_describe_key(&self, key_id: &str) -> Result<KmsKey>;
+    async fn kms_describe_key(&self, key_id: &str) -> Result<KmsKey> {
+        Ok(self.kms_describe_key_with_impact(key_id, false).await?.key)
+    }
+    async fn kms_describe_key_with_impact(
+        &self,
+        key_id: &str,
+        include_impact: bool,
+    ) -> Result<KmsDescribeKeyResult>;
     async fn kms_create_key(&self, request: &KmsCreateKeyRequest) -> Result<KmsCreateKeyResult>;
     async fn kms_delete_key(&self, request: &KmsDeleteKeyRequest) -> Result<KmsDeleteKeyResult>;
     async fn kms_cancel_key_deletion(&self, key_id: &str) -> Result<KmsCancelKeyDeletionResult>;
+    async fn kms_rotate_key(&self, key_id: &str) -> Result<KmsKeyMutationResult>;
+    async fn kms_enable_key(&self, key_id: &str) -> Result<KmsKeyMutationResult>;
+    async fn kms_disable_key(&self, key_id: &str) -> Result<KmsKeyMutationResult>;
+    async fn kms_update_key_description(
+        &self,
+        request: &KmsUpdateKeyDescriptionRequest,
+    ) -> Result<KmsKeyMutationResult>;
+    async fn kms_tag_key(&self, request: &KmsTagKeyRequest) -> Result<KmsKeyMutationResult>;
+    async fn kms_untag_key(&self, request: &KmsUntagKeyRequest) -> Result<KmsKeyMutationResult>;
     async fn kms_configure(&self, request: &KmsConfigureRequest) -> Result<KmsServiceState>;
     async fn kms_reconfigure(&self, request: &KmsConfigureRequest) -> Result<KmsServiceState>;
+    async fn kms_reload(&self) -> Result<KmsServiceState>;
+    async fn kms_clear_cache(&self) -> Result<KmsClearCacheResult>;
     async fn kms_start(&self, force: bool) -> Result<KmsServiceState>;
     async fn kms_stop(&self) -> Result<KmsServiceState>;
+    async fn kms_backup_status(&self) -> Result<KmsBackupStatus>;
+    async fn kms_backup_create(
+        &self,
+        request: &KmsBackupCreateRequest,
+    ) -> Result<KmsBackupCreateResult>;
+    async fn kms_restore_dry_run(
+        &self,
+        request: &KmsRestoreDryRunRequest,
+    ) -> Result<KmsRestoreDryRunResult>;
+    async fn kms_restore(&self, request: &KmsRestoreRequest) -> Result<KmsRestoreResult>;
+    async fn kms_restore_abort(
+        &self,
+        request: &KmsRestoreAbortRequest,
+    ) -> Result<KmsRestoreAbortResult>;
+    async fn kms_rekey_start(&self, request: &KmsRekeyStartRequest) -> Result<KmsRekeyStatus>;
+    async fn kms_rekey_status(&self) -> Result<KmsRekeyStatus>;
+    async fn kms_rekey_cancel(&self) -> Result<KmsRekeyStatus>;
 }
 
 #[cfg(test)]
@@ -516,6 +1132,155 @@ mod tests {
                 .expect("key state should serialize"),
             "\"pending-deletion\""
         );
+        assert_eq!(
+            serde_json::to_string(&KmsBackendKind::Aws).expect("aws backend should serialize"),
+            "\"aws\""
+        );
+        assert_eq!(
+            serde_json::to_string(&KmsBackendKind::Static)
+                .expect("static backend should serialize"),
+            "\"static\""
+        );
+    }
+
+    #[test]
+    fn status_capabilities_and_unreadable_keys_remain_optional_for_older_servers() {
+        let legacy_status: KmsStatus = serde_json::from_str(
+            r#"{"state":"running","backend":"aws","healthy":true,"error_message":null,"config":null}"#,
+        )
+        .expect("legacy status without capabilities should deserialize");
+        assert_eq!(legacy_status.backend, Some(KmsBackendKind::Aws));
+        assert!(legacy_status.capabilities.is_none());
+        let encoded = serde_json::to_value(&legacy_status).expect("status should serialize");
+        assert!(encoded.get("capabilities").is_none());
+
+        let legacy_page: KmsKeyPage =
+            serde_json::from_str(r#"{"keys":[],"truncated":false,"next_marker":null}"#)
+                .expect("legacy key page without unreadable_key_ids should deserialize");
+        assert!(legacy_page.unreadable_key_ids.is_empty());
+        let encoded_page = serde_json::to_value(&legacy_page).expect("page should serialize");
+        assert!(encoded_page.get("unreadable_key_ids").is_none());
+    }
+
+    #[test]
+    fn immediate_delete_request_enforces_confirm_key_id_contract() {
+        let valid_scheduled = KmsDeleteKeyRequest {
+            key_id: "key-a".to_string(),
+            pending_window_in_days: Some(7),
+            force_immediate: false,
+            confirm_key_id: None,
+        };
+        valid_scheduled
+            .validate()
+            .expect("scheduled deletion should pass");
+
+        let valid_immediate = KmsDeleteKeyRequest {
+            key_id: "key-a".to_string(),
+            pending_window_in_days: None,
+            force_immediate: true,
+            confirm_key_id: Some("key-a".to_string()),
+        };
+        valid_immediate
+            .validate()
+            .expect("confirmed immediate deletion should pass");
+
+        for invalid in [
+            KmsDeleteKeyRequest {
+                key_id: "key-a".to_string(),
+                pending_window_in_days: None,
+                force_immediate: true,
+                confirm_key_id: None,
+            },
+            KmsDeleteKeyRequest {
+                key_id: "key-a".to_string(),
+                pending_window_in_days: None,
+                force_immediate: true,
+                confirm_key_id: Some("key-b".to_string()),
+            },
+            KmsDeleteKeyRequest {
+                key_id: "key-a".to_string(),
+                pending_window_in_days: Some(7),
+                force_immediate: true,
+                confirm_key_id: Some("key-a".to_string()),
+            },
+            KmsDeleteKeyRequest {
+                key_id: "key-a".to_string(),
+                pending_window_in_days: Some(7),
+                force_immediate: false,
+                confirm_key_id: Some("key-a".to_string()),
+            },
+        ] {
+            invalid
+                .validate()
+                .expect_err("invalid immediate deletion contract should fail");
+        }
+    }
+
+    #[test]
+    fn metadata_tag_and_untag_requests_protect_reserved_name_tag() {
+        let mut bad_tags = BTreeMap::new();
+        bad_tags.insert("name".to_string(), "renamed".to_string());
+        KmsTagKeyRequest {
+            key_id: "key-a".to_string(),
+            tags: bad_tags,
+        }
+        .validate()
+        .expect_err("reserved name tag update should fail");
+
+        KmsUntagKeyRequest {
+            key_id: "key-a".to_string(),
+            tag_keys: vec!["name".to_string()],
+        }
+        .validate()
+        .expect_err("reserved name tag removal should fail");
+
+        let mut good_tags = BTreeMap::new();
+        good_tags.insert("env".to_string(), "prod".to_string());
+        KmsTagKeyRequest {
+            key_id: "key-a".to_string(),
+            tags: good_tags,
+        }
+        .validate()
+        .expect("normal tag update should pass");
+    }
+
+    #[test]
+    fn backup_bundle_restore_and_rekey_requests_validate_safety_gates() {
+        validate_kms_bundle_name("backup-2026_12.01").expect("valid bundle name");
+        for bad in ["", ".", "..", ".hidden", "nested/bundle", "bad space"] {
+            validate_kms_bundle_name(bad).expect_err("unsafe bundle name should fail");
+        }
+
+        KmsRestoreRequest {
+            bundle: "backup-001".to_string(),
+            observed_generation: Some(4),
+            confirm_backup_id: "backup-001".to_string(),
+            confirm_conflict_policy: KmsRestoreConflictPolicy::Fail,
+        }
+        .validate()
+        .expect_err("fail policy cannot authorize a destructive restore");
+
+        KmsRestoreRequest {
+            bundle: "backup-001".to_string(),
+            observed_generation: Some(4),
+            confirm_backup_id: "backup-001".to_string(),
+            confirm_conflict_policy: KmsRestoreConflictPolicy::RestoreIntoEmptyTarget,
+        }
+        .validate()
+        .expect("explicit writing conflict policy should pass");
+
+        KmsRestoreAbortRequest {
+            confirm_target_key_dir: "   ".to_string(),
+        }
+        .validate()
+        .expect_err("empty target directory confirmation should fail");
+
+        KmsRekeyStartRequest {
+            buckets: vec!["bucket/with-slash".to_string()],
+            prefix: None,
+        }
+        .validate()
+        .expect_err("bucket with object path separator should fail");
     }
 
     #[test]

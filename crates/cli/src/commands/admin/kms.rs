@@ -1,11 +1,19 @@
-//! RustFS KMS inspection and safe key lifecycle commands.
+//! RustFS KMS inspection, key lifecycle, backup/restore, metadata, and rekey commands.
+
+mod render;
+#[cfg(test)]
+mod tests;
 
 use clap::{Args, Subcommand};
 use rc_core::admin::{
-    KmsApi, KmsBackendKind, KmsCancelKeyDeletionResult, KmsConfigureRequest, KmsCreateKeyRequest,
-    KmsCreateKeyResult, KmsDeleteKeyRequest, KmsDeleteKeyResult, KmsDiagnosticStore, KmsKey,
-    KmsKeyPage, KmsKeyState, KmsKeyUsage, KmsRoundTripReport, KmsServiceState, KmsStatus,
-    run_kms_round_trip,
+    KmsApi, KmsBackupCreateRequest, KmsBackupCreateResult, KmsBackupStatus,
+    KmsCancelKeyDeletionResult, KmsClearCacheResult, KmsConfigureRequest, KmsCreateKeyRequest,
+    KmsCreateKeyResult, KmsDeleteKeyRequest, KmsDeleteKeyResult, KmsDescribeKeyResult,
+    KmsDiagnosticStore, KmsKey, KmsKeyImpact, KmsKeyMutationResult, KmsRekeyStartRequest,
+    KmsRekeyStatus, KmsRestoreAbortRequest, KmsRestoreAbortResult, KmsRestoreConflictPolicy,
+    KmsRestoreDryRunRequest, KmsRestoreDryRunResult, KmsRestoreRequest, KmsRestoreResult,
+    KmsRoundTripReport, KmsServiceState, KmsStatus, KmsTagKeyRequest, KmsUntagKeyRequest,
+    KmsUpdateKeyDescriptionRequest, run_kms_round_trip, validate_kms_bundle_name,
 };
 use rc_core::{Error, Result};
 use rc_s3::{AdminClient, S3Client};
@@ -19,13 +27,18 @@ use zeroize::Zeroizing;
 use super::{emit_observability_error, get_admin_alias, get_admin_client};
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
+use render::{
+    print_backup_created, print_backup_status, print_key_describe, print_key_impact,
+    print_key_page, print_rekey_status, print_restore_abort_result, print_restore_dry_run,
+    print_restore_result, print_status, service_state_label,
+};
 
 #[derive(Subcommand, Debug)]
 pub enum KmsCommands {
-    /// Display KMS service health and non-secret configuration summary
+    /// Display KMS service health, backend capabilities, and non-secret configuration summary
     Status(KmsStatusArgs),
 
-    /// Inspect KMS keys
+    /// Inspect and manage KMS keys
     #[command(subcommand)]
     Key(KmsKeyCommands),
 
@@ -34,6 +47,12 @@ pub enum KmsCommands {
 
     /// Replace KMS configuration from a protected JSON file or standard input
     Reconfigure(KmsConfigureArgs),
+
+    /// Reload persisted cluster KMS configuration without resubmitting secrets
+    Reload(KmsAliasArgs),
+
+    /// Clear the KMS metadata cache on the server
+    ClearCache(KmsAliasArgs),
 
     /// Start the configured KMS service
     Start(KmsStartArgs),
@@ -44,12 +63,29 @@ pub enum KmsCommands {
     /// Stop the KMS service after explicit confirmation
     Stop(KmsDisruptiveActionArgs),
 
+    /// Inspect backup readiness or create a KMS backup bundle
+    #[command(subcommand)]
+    Backup(KmsBackupCommands),
+
+    /// Run a zero-write KMS restore preflight, execute a confirmed restore, or abort an interrupted restore
+    Restore(KmsRestoreArgs),
+
+    /// Manage bulk DEK envelope rekey sweeps
+    #[command(subcommand)]
+    Rekey(KmsRekeyCommands),
+
     /// Verify SSE-KMS write and read behavior with a temporary object
     Roundtrip(KmsRoundtripArgs),
 }
 
 #[derive(Args, Debug)]
 pub struct KmsStatusArgs {
+    /// Alias name of the server
+    pub alias: String,
+}
+
+#[derive(Args, Debug)]
+pub struct KmsAliasArgs {
     /// Alias name of the server
     pub alias: String,
 }
@@ -126,6 +162,24 @@ pub enum KmsKeyCommands {
 
     /// Cancel a scheduled KMS key deletion
     CancelDeletion(KmsKeyCancelDeletionArgs),
+
+    /// Rotate a KMS key while retaining prior versions for decryption
+    Rotate(KmsKeyTargetArgs),
+
+    /// Enable a disabled KMS key
+    Enable(KmsKeyTargetArgs),
+
+    /// Disable an active KMS key
+    Disable(KmsKeyTargetArgs),
+
+    /// Update or clear a KMS key description
+    SetDescription(KmsKeySetDescriptionArgs),
+
+    /// Add or overwrite metadata tags on a KMS key
+    Tag(KmsKeyTagArgs),
+
+    /// Remove metadata tag keys from a KMS key
+    Untag(KmsKeyUntagArgs),
 }
 
 #[derive(Args, Debug)]
@@ -149,6 +203,10 @@ pub struct KmsKeyStatusArgs {
 
     /// Key identifier; when omitted, use the configured default KMS key
     pub key_id: Option<String>,
+
+    /// Request the configuration reference impact report (?impact=true)
+    #[arg(long)]
+    pub impact: bool,
 }
 
 #[derive(Args, Debug)]
@@ -193,6 +251,10 @@ pub struct KmsKeyDeleteArgs {
     #[arg(long)]
     pub yes: bool,
 
+    /// Confirm immediate deletion by repeating the exact key identifier
+    #[arg(long, requires = "immediate", value_name = "KEY_ID")]
+    pub confirm_key_id: Option<String>,
+
     /// Acknowledge that immediate deletion cannot be cancelled
     #[arg(long, requires = "immediate")]
     pub confirm_immediate: bool,
@@ -205,6 +267,174 @@ pub struct KmsKeyCancelDeletionArgs {
 
     /// Key identifier
     pub key_id: String,
+}
+
+#[derive(Args, Debug)]
+pub struct KmsKeyTargetArgs {
+    /// Alias name of the server
+    pub alias: String,
+
+    /// Key identifier
+    pub key_id: String,
+}
+
+#[derive(Args, Debug)]
+pub struct KmsKeySetDescriptionArgs {
+    /// Alias name of the server
+    pub alias: String,
+
+    /// Key identifier
+    pub key_id: String,
+
+    /// Replacement key description (positional shorthand for --description)
+    #[arg(conflicts_with_all = ["description_flag", "clear"])]
+    pub description: Option<String>,
+
+    /// Replacement key description
+    #[arg(
+        long = "description",
+        id = "description_flag",
+        value_name = "TEXT",
+        conflicts_with = "clear"
+    )]
+    pub description_flag: Option<String>,
+
+    /// Clear the stored key description
+    #[arg(long)]
+    pub clear: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct KmsKeyTagArgs {
+    /// Alias name of the server
+    pub alias: String,
+
+    /// Key identifier
+    pub key_id: String,
+
+    /// Key metadata tag in KEY=VALUE form; may be repeated
+    #[arg(long = "tag", value_name = "KEY=VALUE")]
+    pub tag_flags: Vec<String>,
+
+    /// Key metadata tag in KEY=VALUE form
+    #[arg(value_name = "KEY=VALUE")]
+    pub tags: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct KmsKeyUntagArgs {
+    /// Alias name of the server
+    pub alias: String,
+
+    /// Key identifier
+    pub key_id: String,
+
+    /// Metadata tag key to remove; may be repeated
+    #[arg(long = "tag-key", alias = "key", value_name = "KEY")]
+    pub tag_key_flags: Vec<String>,
+
+    /// Metadata tag key to remove
+    #[arg(value_name = "KEY")]
+    pub tag_keys: Vec<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum KmsBackupCommands {
+    /// Display non-secret KMS backup readiness and status
+    Status(KmsAliasArgs),
+
+    /// Export a KMS backup bundle on the server
+    Create(KmsBackupCreateArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct KmsBackupCreateArgs {
+    /// Alias name of the server
+    pub alias: String,
+
+    /// Optional bundle identifier under the server backup root
+    #[arg(long, value_name = "BACKUP_ID")]
+    pub backup_id: Option<String>,
+}
+
+#[derive(Args, Debug)]
+#[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
+pub struct KmsRestoreArgs {
+    #[command(subcommand)]
+    pub command: Option<KmsRestoreCommands>,
+
+    /// Alias name of the server
+    #[arg(required = true)]
+    pub alias: Option<String>,
+
+    /// Backup bundle name under the server backup root
+    #[arg(required = true)]
+    pub bundle: Option<String>,
+
+    /// Highest snapshot generation already observed by the target
+    #[arg(long)]
+    pub observed_generation: Option<u64>,
+
+    /// Explicitly run the zero-write preflight (default when confirmation flags are omitted)
+    #[arg(
+        long,
+        conflicts_with_all = ["execute", "confirm_backup_id", "confirm_conflict_policy"]
+    )]
+    pub dry_run: bool,
+
+    /// Execute the destructive restore (requires --confirm-backup-id and --confirm-conflict-policy)
+    #[arg(long)]
+    pub execute: bool,
+
+    /// Confirm the backup identifier sealed in the bundle manifest
+    #[arg(long, value_name = "BACKUP_ID")]
+    pub confirm_backup_id: Option<String>,
+
+    /// Confirm the writing conflict policy (restore-into-empty-target)
+    #[arg(long, value_name = "POLICY")]
+    pub confirm_conflict_policy: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum KmsRestoreCommands {
+    /// Abort an interrupted KMS restore after explicit target key directory confirmation
+    Abort(KmsRestoreAbortArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct KmsRestoreAbortArgs {
+    /// Alias name of the server
+    pub alias: String,
+
+    /// Confirm the exact configured Local KMS key directory whose interrupted restore should be aborted
+    #[arg(long, value_name = "PATH")]
+    pub confirm_target_key_dir: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum KmsRekeyCommands {
+    /// Start a bulk DEK envelope rekey sweep
+    Start(KmsRekeyStartArgs),
+
+    /// Show progress of the current or most recent bulk DEK rekey sweep
+    Status(KmsAliasArgs),
+
+    /// Request cooperative cancellation of a running bulk DEK rekey sweep
+    Cancel(KmsAliasArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct KmsRekeyStartArgs {
+    /// Alias name of the server
+    pub alias: String,
+
+    /// Restrict the sweep to one or more buckets; sweeps all buckets when omitted
+    #[arg(long = "bucket", value_name = "BUCKET")]
+    pub buckets: Vec<String>,
+
+    /// Restrict the sweep to object keys matching this prefix
+    #[arg(long)]
+    pub prefix: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -228,6 +458,8 @@ struct KmsKeyListData<'a> {
     operation: &'static str,
     keys: &'a [KmsKey],
     pagination: KmsPagination<'a>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    unreadable_key_ids: &'a [String],
 }
 
 #[derive(Debug, Serialize)]
@@ -240,6 +472,8 @@ struct KmsPagination<'a> {
 struct KmsKeyStatusData<'a> {
     operation: &'static str,
     key: &'a KmsKey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    impact: Option<&'a KmsKeyImpact>,
 }
 
 #[derive(Debug, Serialize)]
@@ -255,10 +489,12 @@ struct KmsKeyDeleteData<'a> {
     key_id: &'a str,
     deletion_date: Option<&'a str>,
     immediate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    impact: Option<&'a KmsKeyImpact>,
 }
 
 #[derive(Debug, Serialize)]
-struct KmsKeyCancelDeletionData<'a> {
+struct KmsKeyMutationData<'a> {
     operation: &'static str,
     key_id: &'a str,
     key: Option<&'a KmsKey>,
@@ -271,10 +507,67 @@ struct KmsLifecycleData<'a> {
 }
 
 #[derive(Debug, Serialize)]
+struct KmsClearCacheData<'a> {
+    operation: &'static str,
+    status: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct KmsBackupStatusData<'a> {
+    operation: &'static str,
+    #[serde(flatten)]
+    status: &'a KmsBackupStatus,
+}
+
+#[derive(Debug, Serialize)]
+struct KmsBackupCreateData<'a> {
+    operation: &'static str,
+    #[serde(flatten)]
+    backup: &'a KmsBackupCreateResult,
+}
+
+#[derive(Debug, Serialize)]
+struct KmsRestoreDryRunData<'a> {
+    operation: &'static str,
+    bundle: &'a str,
+    restore_permitted: bool,
+    #[serde(flatten)]
+    result: &'a KmsRestoreDryRunResult,
+}
+
+#[derive(Debug, Serialize)]
+struct KmsRestoreData<'a> {
+    operation: &'static str,
+    bundle: &'a str,
+    #[serde(flatten)]
+    result: &'a KmsRestoreResult,
+}
+
+#[derive(Debug, Serialize)]
+struct KmsRestoreAbortData<'a> {
+    operation: &'static str,
+    #[serde(flatten)]
+    result: &'a KmsRestoreAbortResult,
+}
+
+#[derive(Debug, Serialize)]
+struct KmsRekeyData<'a> {
+    operation: &'static str,
+    #[serde(flatten)]
+    job: &'a KmsRekeyStatus,
+}
+
+#[derive(Debug, Serialize)]
 struct KmsRoundTripData<'a> {
     operation: &'static str,
     #[serde(flatten)]
     report: &'a KmsRoundTripReport,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KmsRestorePlan {
+    DryRun(KmsRestoreDryRunRequest),
+    Execute(KmsRestoreRequest),
 }
 
 const MAX_KMS_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -284,9 +577,21 @@ pub async fn execute(command: KmsCommands, formatter: &Formatter) -> ExitCode {
         KmsCommands::Status(args) => execute_status(args, formatter).await,
         KmsCommands::Configure(args) => execute_configure(args, false, formatter).await,
         KmsCommands::Reconfigure(args) => execute_configure(args, true, formatter).await,
+        KmsCommands::Reload(args) => execute_reload(args, formatter).await,
+        KmsCommands::ClearCache(args) => execute_clear_cache(args, formatter).await,
         KmsCommands::Start(args) => execute_start(args, formatter).await,
         KmsCommands::Restart(args) => execute_disruptive_control(args, true, formatter).await,
         KmsCommands::Stop(args) => execute_disruptive_control(args, false, formatter).await,
+        KmsCommands::Backup(command) => match command {
+            KmsBackupCommands::Status(args) => execute_backup_status(args, formatter).await,
+            KmsBackupCommands::Create(args) => execute_backup_create(args, formatter).await,
+        },
+        KmsCommands::Restore(args) => execute_restore(args, formatter).await,
+        KmsCommands::Rekey(command) => match command {
+            KmsRekeyCommands::Start(args) => execute_rekey_start(args, formatter).await,
+            KmsRekeyCommands::Status(args) => execute_rekey_status(args, formatter).await,
+            KmsRekeyCommands::Cancel(args) => execute_rekey_cancel(args, formatter).await,
+        },
         KmsCommands::Roundtrip(args) => execute_roundtrip(args, formatter).await,
         KmsCommands::Key(command) => match command {
             KmsKeyCommands::List(args) => execute_key_list(args, formatter).await,
@@ -296,6 +601,41 @@ pub async fn execute(command: KmsCommands, formatter: &Formatter) -> ExitCode {
             KmsKeyCommands::CancelDeletion(args) => {
                 execute_key_cancel_deletion(args, formatter).await
             }
+            KmsKeyCommands::Rotate(args) => {
+                execute_key_lifecycle_mutation(
+                    args,
+                    "key_rotate",
+                    "Rotated KMS key",
+                    "Failed to rotate KMS key",
+                    formatter,
+                )
+                .await
+            }
+            KmsKeyCommands::Enable(args) => {
+                execute_key_lifecycle_mutation(
+                    args,
+                    "key_enable",
+                    "Enabled KMS key",
+                    "Failed to enable KMS key",
+                    formatter,
+                )
+                .await
+            }
+            KmsKeyCommands::Disable(args) => {
+                execute_key_lifecycle_mutation(
+                    args,
+                    "key_disable",
+                    "Disabled KMS key",
+                    "Failed to disable KMS key",
+                    formatter,
+                )
+                .await
+            }
+            KmsKeyCommands::SetDescription(args) => {
+                execute_key_set_description(args, formatter).await
+            }
+            KmsKeyCommands::Tag(args) => execute_key_tag(args, formatter).await,
+            KmsKeyCommands::Untag(args) => execute_key_untag(args, formatter).await,
         },
     }
 }
@@ -330,7 +670,7 @@ async fn execute_roundtrip(args: KmsRoundtripArgs, formatter: &Formatter) -> Exi
                     );
                 }
             };
-            let status = match admin.kms_status().await {
+            let status = match admin.kms_service_status().await {
                 Ok(status) => status,
                 Err(error) => {
                     return emit_kms_error(
@@ -526,6 +866,54 @@ async fn execute_configure(
     }
 }
 
+async fn execute_reload(args: KmsAliasArgs, formatter: &Formatter) -> ExitCode {
+    let client = match get_admin_client(&args.alias, formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    execute_reload_with_api(&client, formatter).await
+}
+
+async fn execute_reload_with_api(api: &dyn KmsApi, formatter: &Formatter) -> ExitCode {
+    match api.kms_reload().await {
+        Ok(state) => {
+            emit_lifecycle_result("reload", &state, formatter);
+            ExitCode::Success
+        }
+        Err(error) => emit_kms_error("Failed to reload KMS", &error, false, formatter),
+    }
+}
+
+async fn execute_clear_cache(args: KmsAliasArgs, formatter: &Formatter) -> ExitCode {
+    let client = match get_admin_client(&args.alias, formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    execute_clear_cache_with_api(&client, formatter).await
+}
+
+async fn execute_clear_cache_with_api(api: &dyn KmsApi, formatter: &Formatter) -> ExitCode {
+    match api.kms_clear_cache().await {
+        Ok(KmsClearCacheResult { status }) => {
+            if formatter.is_json() {
+                formatter.json(&KmsSuccessOutput {
+                    schema_version: 3,
+                    output_type: "kms",
+                    status: "success",
+                    data: KmsClearCacheData {
+                        operation: "clear_cache",
+                        status: &status,
+                    },
+                });
+            } else {
+                formatter.println("Cleared KMS cache");
+            }
+            ExitCode::Success
+        }
+        Err(error) => emit_kms_error("Failed to clear KMS cache", &error, false, formatter),
+    }
+}
+
 async fn execute_start(args: KmsStartArgs, formatter: &Formatter) -> ExitCode {
     let client = match get_admin_client(&args.alias, formatter) {
         Ok(client) => client,
@@ -699,6 +1087,7 @@ async fn execute_key_list_with_api(
                             truncated: page.truncated,
                             continuation_token: page.next_marker.as_deref(),
                         },
+                        unreadable_key_ids: &page.unreadable_key_ids,
                     },
                 });
             } else {
@@ -715,16 +1104,17 @@ async fn execute_key_status(args: KmsKeyStatusArgs, formatter: &Formatter) -> Ex
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_key_status_with_api(args.key_id.as_deref(), &client, formatter).await
+    execute_key_status_with_api(args.key_id.as_deref(), args.impact, &client, formatter).await
 }
 
 async fn execute_key_status_with_api(
     key_id: Option<&str>,
+    include_impact: bool,
     api: &dyn KmsApi,
     formatter: &Formatter,
 ) -> ExitCode {
-    match resolve_and_describe_key(key_id, api).await {
-        Ok(key) => {
+    match resolve_and_describe_key(key_id, include_impact, api).await {
+        Ok(result) => {
             if formatter.is_json() {
                 formatter.json(&KmsSuccessOutput {
                     schema_version: 3,
@@ -732,11 +1122,12 @@ async fn execute_key_status_with_api(
                     status: "success",
                     data: KmsKeyStatusData {
                         operation: "key_status",
-                        key: &key,
+                        key: &result.key,
+                        impact: result.impact.as_ref(),
                     },
                 });
             } else {
-                print_key(&key, formatter);
+                print_key_describe(&result, formatter);
             }
             ExitCode::Success
         }
@@ -841,6 +1232,419 @@ async fn execute_key_cancel_deletion_with_api(
     }
 }
 
+async fn execute_key_lifecycle_mutation(
+    args: KmsKeyTargetArgs,
+    operation: &'static str,
+    human_prefix: &str,
+    error_context: &str,
+    formatter: &Formatter,
+) -> ExitCode {
+    let key_id = match validated_nonempty("KMS key id", &args.key_id) {
+        Ok(key_id) => key_id,
+        Err(error) => return emit_kms_error(error_context, &error, false, formatter),
+    };
+    let client = match get_admin_client(&args.alias, formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    execute_key_lifecycle_mutation_with_api(
+        key_id,
+        operation,
+        human_prefix,
+        error_context,
+        &client,
+        formatter,
+    )
+    .await
+}
+
+async fn execute_key_lifecycle_mutation_with_api(
+    key_id: &str,
+    operation: &'static str,
+    human_prefix: &str,
+    error_context: &str,
+    api: &dyn KmsApi,
+    formatter: &Formatter,
+) -> ExitCode {
+    let result = match operation {
+        "key_rotate" => api.kms_rotate_key(key_id).await,
+        "key_enable" => api.kms_enable_key(key_id).await,
+        "key_disable" => api.kms_disable_key(key_id).await,
+        _ => Err(Error::General("Unsupported KMS key operation".to_string())),
+    };
+    match result {
+        Ok(mutation) => {
+            emit_key_mutation_result(operation, human_prefix, &mutation, formatter);
+            ExitCode::Success
+        }
+        Err(error) => emit_kms_error(error_context, &error, false, formatter),
+    }
+}
+
+async fn execute_key_set_description(
+    args: KmsKeySetDescriptionArgs,
+    formatter: &Formatter,
+) -> ExitCode {
+    let request = match build_set_description_request(&args) {
+        Ok(request) => request,
+        Err(error) => {
+            return emit_kms_error(
+                "Failed to update KMS key description",
+                &error,
+                false,
+                formatter,
+            );
+        }
+    };
+    let client = match get_admin_client(&args.alias, formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    execute_key_set_description_with_api(&request, &client, formatter).await
+}
+
+async fn execute_key_set_description_with_api(
+    request: &KmsUpdateKeyDescriptionRequest,
+    api: &dyn KmsApi,
+    formatter: &Formatter,
+) -> ExitCode {
+    match api.kms_update_key_description(request).await {
+        Ok(mutation) => {
+            let prefix = if request.description.is_empty() {
+                "Cleared description for KMS key"
+            } else {
+                "Updated description for KMS key"
+            };
+            emit_key_mutation_result("key_set_description", prefix, &mutation, formatter);
+            ExitCode::Success
+        }
+        Err(error) => emit_kms_error(
+            "Failed to update KMS key description",
+            &error,
+            false,
+            formatter,
+        ),
+    }
+}
+
+async fn execute_key_tag(args: KmsKeyTagArgs, formatter: &Formatter) -> ExitCode {
+    let request = match build_tag_request(&args) {
+        Ok(request) => request,
+        Err(error) => {
+            return emit_kms_error("Failed to tag KMS key", &error, false, formatter);
+        }
+    };
+    let client = match get_admin_client(&args.alias, formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    execute_key_tag_with_api(&request, &client, formatter).await
+}
+
+async fn execute_key_tag_with_api(
+    request: &KmsTagKeyRequest,
+    api: &dyn KmsApi,
+    formatter: &Formatter,
+) -> ExitCode {
+    match api.kms_tag_key(request).await {
+        Ok(mutation) => {
+            emit_key_mutation_result("key_tag", "Updated tags for KMS key", &mutation, formatter);
+            ExitCode::Success
+        }
+        Err(error) => emit_kms_error("Failed to tag KMS key", &error, false, formatter),
+    }
+}
+
+async fn execute_key_untag(args: KmsKeyUntagArgs, formatter: &Formatter) -> ExitCode {
+    let request = match build_untag_request(&args) {
+        Ok(request) => request,
+        Err(error) => {
+            return emit_kms_error("Failed to untag KMS key", &error, false, formatter);
+        }
+    };
+    let client = match get_admin_client(&args.alias, formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    execute_key_untag_with_api(&request, &client, formatter).await
+}
+
+async fn execute_key_untag_with_api(
+    request: &KmsUntagKeyRequest,
+    api: &dyn KmsApi,
+    formatter: &Formatter,
+) -> ExitCode {
+    match api.kms_untag_key(request).await {
+        Ok(mutation) => {
+            emit_key_mutation_result(
+                "key_untag",
+                "Removed tags from KMS key",
+                &mutation,
+                formatter,
+            );
+            ExitCode::Success
+        }
+        Err(error) => emit_kms_error("Failed to untag KMS key", &error, false, formatter),
+    }
+}
+
+async fn execute_backup_status(args: KmsAliasArgs, formatter: &Formatter) -> ExitCode {
+    let client = match get_admin_client(&args.alias, formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    execute_backup_status_with_api(&client, formatter).await
+}
+
+async fn execute_backup_status_with_api(api: &dyn KmsApi, formatter: &Formatter) -> ExitCode {
+    match api.kms_backup_status().await {
+        Ok(status) => {
+            if formatter.is_json() {
+                formatter.json(&KmsSuccessOutput {
+                    schema_version: 3,
+                    output_type: "kms",
+                    status: "success",
+                    data: KmsBackupStatusData {
+                        operation: "backup_status",
+                        status: &status,
+                    },
+                });
+            } else {
+                print_backup_status(&status, formatter);
+            }
+            ExitCode::Success
+        }
+        Err(error) => emit_kms_error("Failed to get KMS backup status", &error, false, formatter),
+    }
+}
+
+async fn execute_backup_create(args: KmsBackupCreateArgs, formatter: &Formatter) -> ExitCode {
+    let request = match build_backup_create_request(&args) {
+        Ok(request) => request,
+        Err(error) => {
+            return emit_kms_error("Failed to create KMS backup", &error, false, formatter);
+        }
+    };
+    let client = match get_admin_client(&args.alias, formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    execute_backup_create_with_api(&request, &client, formatter).await
+}
+
+async fn execute_backup_create_with_api(
+    request: &KmsBackupCreateRequest,
+    api: &dyn KmsApi,
+    formatter: &Formatter,
+) -> ExitCode {
+    match api.kms_backup_create(request).await {
+        Ok(backup) => {
+            if formatter.is_json() {
+                formatter.json(&KmsSuccessOutput {
+                    schema_version: 3,
+                    output_type: "kms",
+                    status: "success",
+                    data: KmsBackupCreateData {
+                        operation: "backup_create",
+                        backup: &backup,
+                    },
+                });
+            } else {
+                print_backup_created(&backup, formatter);
+            }
+            ExitCode::Success
+        }
+        Err(error) => emit_kms_error("Failed to create KMS backup", &error, false, formatter),
+    }
+}
+
+async fn execute_restore(args: KmsRestoreArgs, formatter: &Formatter) -> ExitCode {
+    if let Some(KmsRestoreCommands::Abort(abort_args)) = args.command {
+        return execute_restore_abort(abort_args, formatter).await;
+    }
+    let alias = match args
+        .alias
+        .as_deref()
+        .ok_or_else(|| Error::InvalidPath("KMS restore requires a server alias".to_string()))
+        .and_then(|value| validated_nonempty("KMS server alias", value))
+    {
+        Ok(alias) => alias.to_string(),
+        Err(error) => {
+            return emit_kms_error("Refused to run KMS restore", &error, false, formatter);
+        }
+    };
+    let plan = match build_restore_plan(&args) {
+        Ok(plan) => plan,
+        Err(error) => {
+            return emit_kms_error("Refused to run KMS restore", &error, false, formatter);
+        }
+    };
+    let client = match get_admin_client(&alias, formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    execute_restore_plan_with_api(&plan, &client, formatter).await
+}
+
+async fn execute_restore_plan_with_api(
+    plan: &KmsRestorePlan,
+    api: &dyn KmsApi,
+    formatter: &Formatter,
+) -> ExitCode {
+    match plan {
+        KmsRestorePlan::DryRun(request) => match api.kms_restore_dry_run(request).await {
+            Ok(result) => {
+                if formatter.is_json() {
+                    formatter.json(&KmsSuccessOutput {
+                        schema_version: 3,
+                        output_type: "kms",
+                        status: "success",
+                        data: KmsRestoreDryRunData {
+                            operation: "restore_dry_run",
+                            bundle: &request.bundle,
+                            restore_permitted: result.report.restore_permitted(),
+                            result: &result,
+                        },
+                    });
+                } else {
+                    print_restore_dry_run(&request.bundle, &result, formatter);
+                }
+                ExitCode::Success
+            }
+            Err(error) => emit_kms_error(
+                "Failed to run KMS restore dry-run",
+                &error,
+                false,
+                formatter,
+            ),
+        },
+        KmsRestorePlan::Execute(request) => match api.kms_restore(request).await {
+            Ok(result) => {
+                if formatter.is_json() {
+                    formatter.json(&KmsSuccessOutput {
+                        schema_version: 3,
+                        output_type: "kms",
+                        status: "success",
+                        data: KmsRestoreData {
+                            operation: "restore",
+                            bundle: &request.bundle,
+                            result: &result,
+                        },
+                    });
+                } else {
+                    print_restore_result(&result, formatter);
+                }
+                ExitCode::Success
+            }
+            Err(error) => emit_kms_error("Failed to restore KMS backup", &error, false, formatter),
+        },
+    }
+}
+
+async fn execute_restore_abort(args: KmsRestoreAbortArgs, formatter: &Formatter) -> ExitCode {
+    let request = match build_restore_abort_request(&args) {
+        Ok(request) => request,
+        Err(error) => {
+            return emit_kms_error("Refused to abort KMS restore", &error, false, formatter);
+        }
+    };
+    let client = match get_admin_client(&args.alias, formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    execute_restore_abort_with_api(&request, &client, formatter).await
+}
+
+async fn execute_restore_abort_with_api(
+    request: &KmsRestoreAbortRequest,
+    api: &dyn KmsApi,
+    formatter: &Formatter,
+) -> ExitCode {
+    match api.kms_restore_abort(request).await {
+        Ok(result) => {
+            if formatter.is_json() {
+                formatter.json(&KmsSuccessOutput {
+                    schema_version: 3,
+                    output_type: "kms",
+                    status: "success",
+                    data: KmsRestoreAbortData {
+                        operation: "restore_abort",
+                        result: &result,
+                    },
+                });
+            } else {
+                print_restore_abort_result(&result, formatter);
+            }
+            ExitCode::Success
+        }
+        Err(error) => emit_kms_error("Failed to abort KMS restore", &error, false, formatter),
+    }
+}
+
+async fn execute_rekey_start(args: KmsRekeyStartArgs, formatter: &Formatter) -> ExitCode {
+    let request = match build_rekey_start_request(&args) {
+        Ok(request) => request,
+        Err(error) => {
+            return emit_kms_error("Failed to start KMS rekey sweep", &error, false, formatter);
+        }
+    };
+    let client = match get_admin_client(&args.alias, formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    execute_rekey_start_with_api(&request, &client, formatter).await
+}
+
+async fn execute_rekey_start_with_api(
+    request: &KmsRekeyStartRequest,
+    api: &dyn KmsApi,
+    formatter: &Formatter,
+) -> ExitCode {
+    match api.kms_rekey_start(request).await {
+        Ok(job) => {
+            emit_rekey_result("rekey_start", "start", &job, formatter);
+            ExitCode::Success
+        }
+        Err(error) => emit_kms_error("Failed to start KMS rekey sweep", &error, false, formatter),
+    }
+}
+
+async fn execute_rekey_status(args: KmsAliasArgs, formatter: &Formatter) -> ExitCode {
+    let client = match get_admin_client(&args.alias, formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    execute_rekey_status_with_api(&client, formatter).await
+}
+
+async fn execute_rekey_status_with_api(api: &dyn KmsApi, formatter: &Formatter) -> ExitCode {
+    match api.kms_rekey_status().await {
+        Ok(job) => {
+            emit_rekey_result("rekey_status", "status", &job, formatter);
+            ExitCode::Success
+        }
+        Err(error) => emit_kms_error("Failed to get KMS rekey status", &error, false, formatter),
+    }
+}
+
+async fn execute_rekey_cancel(args: KmsAliasArgs, formatter: &Formatter) -> ExitCode {
+    let client = match get_admin_client(&args.alias, formatter) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    execute_rekey_cancel_with_api(&client, formatter).await
+}
+
+async fn execute_rekey_cancel_with_api(api: &dyn KmsApi, formatter: &Formatter) -> ExitCode {
+    match api.kms_rekey_cancel().await {
+        Ok(job) => {
+            emit_rekey_result("rekey_cancel", "cancel", &job, formatter);
+            ExitCode::Success
+        }
+        Err(error) => emit_kms_error("Failed to cancel KMS rekey sweep", &error, false, formatter),
+    }
+}
+
 fn build_create_request(args: &KmsKeyCreateArgs) -> Result<KmsCreateKeyRequest> {
     let name = args
         .name
@@ -852,8 +1656,20 @@ fn build_create_request(args: &KmsKeyCreateArgs) -> Result<KmsCreateKeyRequest> 
         .as_deref()
         .map(|description| validated_text("KMS key description", description).map(str::to_string))
         .transpose()?;
+    let tags = parse_tag_entries(args.tags.iter().map(String::as_str), false)?;
+    Ok(KmsCreateKeyRequest {
+        name,
+        description,
+        tags,
+    })
+}
+
+fn parse_tag_entries<'a>(
+    entries: impl Iterator<Item = &'a str>,
+    require_nonempty: bool,
+) -> Result<BTreeMap<String, String>> {
     let mut tags = BTreeMap::new();
-    for tag in &args.tags {
+    for tag in entries {
         let (key, value) = tag
             .split_once('=')
             .ok_or_else(|| Error::InvalidPath("KMS tags must use KEY=VALUE syntax".to_string()))?;
@@ -861,18 +1677,91 @@ fn build_create_request(args: &KmsKeyCreateArgs) -> Result<KmsCreateKeyRequest> 
         let value = validated_text("KMS tag value", value)?;
         if key == "name" {
             return Err(Error::InvalidPath(
-                "The KMS tag key 'name' is reserved; use --name".to_string(),
+                "The KMS tag key 'name' is reserved and cannot be set as a metadata tag"
+                    .to_string(),
             ));
         }
         if tags.insert(key.to_string(), value.to_string()).is_some() {
             return Err(Error::InvalidPath(format!("Duplicate KMS tag key: {key}")));
         }
     }
-    Ok(KmsCreateKeyRequest {
-        name,
+    if require_nonempty && tags.is_empty() {
+        return Err(Error::InvalidPath(
+            "At least one KEY=VALUE tag is required".to_string(),
+        ));
+    }
+    Ok(tags)
+}
+
+fn build_set_description_request(
+    args: &KmsKeySetDescriptionArgs,
+) -> Result<KmsUpdateKeyDescriptionRequest> {
+    let key_id = validated_nonempty("KMS key id", &args.key_id)?;
+    let description = if args.clear {
+        String::new()
+    } else if let Some(text) = args
+        .description_flag
+        .as_deref()
+        .or(args.description.as_deref())
+    {
+        validated_text("KMS key description", text)?.to_string()
+    } else {
+        return Err(Error::InvalidPath(
+            "KMS key set-description requires a description (--description TEXT) or --clear"
+                .to_string(),
+        ));
+    };
+    let request = KmsUpdateKeyDescriptionRequest {
+        key_id: key_id.to_string(),
         description,
+    };
+    request.validate()?;
+    Ok(request)
+}
+
+fn build_tag_request(args: &KmsKeyTagArgs) -> Result<KmsTagKeyRequest> {
+    let key_id = validated_nonempty("KMS key id", &args.key_id)?;
+    let tags = parse_tag_entries(
+        args.tag_flags
+            .iter()
+            .chain(args.tags.iter())
+            .map(String::as_str),
+        true,
+    )?;
+    let request = KmsTagKeyRequest {
+        key_id: key_id.to_string(),
         tags,
-    })
+    };
+    request.validate()?;
+    Ok(request)
+}
+
+fn build_untag_request(args: &KmsKeyUntagArgs) -> Result<KmsUntagKeyRequest> {
+    let key_id = validated_nonempty("KMS key id", &args.key_id)?;
+    let mut tag_keys = Vec::new();
+    for raw_key in args.tag_key_flags.iter().chain(args.tag_keys.iter()) {
+        let key = validated_nonempty("KMS tag key", raw_key)?;
+        if key == "name" {
+            return Err(Error::InvalidPath(
+                "The KMS tag key 'name' identifies the key and cannot be removed".to_string(),
+            ));
+        }
+        if tag_keys.iter().any(|existing| existing == key) {
+            return Err(Error::InvalidPath(format!("Duplicate KMS tag key: {key}")));
+        }
+        tag_keys.push(key.to_string());
+    }
+    if tag_keys.is_empty() {
+        return Err(Error::InvalidPath(
+            "At least one KMS tag key is required".to_string(),
+        ));
+    }
+    let request = KmsUntagKeyRequest {
+        key_id: key_id.to_string(),
+        tag_keys,
+    };
+    request.validate()?;
+    Ok(request)
 }
 
 fn build_delete_request(args: &KmsKeyDeleteArgs) -> Result<KmsDeleteKeyRequest> {
@@ -882,16 +1771,151 @@ fn build_delete_request(args: &KmsKeyDeleteArgs) -> Result<KmsDeleteKeyRequest> 
             "KMS key deletion requires --yes".to_string(),
         ));
     }
-    if args.immediate && !args.confirm_immediate {
-        return Err(Error::InvalidPath(
-            "Immediate KMS key deletion requires --confirm-immediate".to_string(),
-        ));
-    }
-    Ok(KmsDeleteKeyRequest {
+    let confirm_key_id = if args.immediate {
+        if let Some(confirmed) = args.confirm_key_id.as_deref() {
+            let confirmed = validated_nonempty("Confirmed KMS key id", confirmed)?;
+            if confirmed != key_id {
+                return Err(Error::InvalidPath(
+                    "Immediate KMS key deletion requires --confirm-key-id to match the target key id"
+                        .to_string(),
+                ));
+            }
+            Some(confirmed.to_string())
+        } else if args.confirm_immediate {
+            Some(key_id.to_string())
+        } else {
+            return Err(Error::InvalidPath(
+                "Immediate KMS key deletion requires --confirm-key-id <KEY_ID> or --confirm-immediate"
+                    .to_string(),
+            ));
+        }
+    } else {
+        None
+    };
+    let request = KmsDeleteKeyRequest {
         key_id: key_id.to_string(),
         pending_window_in_days: (!args.immediate).then_some(args.pending_window_days.unwrap_or(7)),
         force_immediate: args.immediate,
-    })
+        confirm_key_id,
+    };
+    request.validate()?;
+    Ok(request)
+}
+
+fn build_backup_create_request(args: &KmsBackupCreateArgs) -> Result<KmsBackupCreateRequest> {
+    let backup_id = args
+        .backup_id
+        .as_deref()
+        .map(|id| validate_kms_bundle_name(id.trim()).map(str::to_string))
+        .transpose()?;
+    let request = KmsBackupCreateRequest { backup_id };
+    request.validate()?;
+    Ok(request)
+}
+
+fn build_restore_plan(args: &KmsRestoreArgs) -> Result<KmsRestorePlan> {
+    let raw_bundle = args
+        .bundle
+        .as_deref()
+        .ok_or_else(|| Error::InvalidPath("KMS restore requires a bundle name".to_string()))?;
+    let bundle = validate_kms_bundle_name(raw_bundle.trim())?.to_string();
+
+    let wants_execution =
+        args.execute || args.confirm_backup_id.is_some() || args.confirm_conflict_policy.is_some();
+    if args.dry_run && wants_execution {
+        return Err(Error::InvalidPath(
+            "--dry-run cannot be combined with destructive KMS restore confirmation flags"
+                .to_string(),
+        ));
+    }
+    if !wants_execution {
+        let request = KmsRestoreDryRunRequest {
+            bundle,
+            observed_generation: args.observed_generation,
+        };
+        request.validate()?;
+        return Ok(KmsRestorePlan::DryRun(request));
+    }
+
+    let confirm_backup_id = args
+        .confirm_backup_id
+        .as_deref()
+        .ok_or_else(|| {
+            Error::InvalidPath(
+                "Destructive KMS restore requires both --confirm-backup-id and --confirm-conflict-policy"
+                    .to_string(),
+            )
+        })
+        .and_then(|value| validated_nonempty("Confirmed backup id", value))?
+        .to_string();
+    let policy_raw = args.confirm_conflict_policy.as_deref().ok_or_else(|| {
+        Error::InvalidPath(
+            "Destructive KMS restore requires both --confirm-backup-id and --confirm-conflict-policy"
+                .to_string(),
+        )
+    })?;
+    let confirm_conflict_policy = parse_restore_conflict_policy(policy_raw)?;
+
+    let request = KmsRestoreRequest {
+        bundle,
+        observed_generation: args.observed_generation,
+        confirm_backup_id,
+        confirm_conflict_policy,
+    };
+    request.validate()?;
+    Ok(KmsRestorePlan::Execute(request))
+}
+
+fn parse_restore_conflict_policy(raw: &str) -> Result<KmsRestoreConflictPolicy> {
+    match raw.trim() {
+        "restore-into-empty-target" => Ok(KmsRestoreConflictPolicy::RestoreIntoEmptyTarget),
+        "fail" => Err(Error::InvalidPath(
+            "Destructive KMS restore requires a writing conflict policy (restore-into-empty-target); omit confirmation flags for a dry-run"
+                .to_string(),
+        )),
+        _ => Err(Error::InvalidPath(
+            "Invalid --confirm-conflict-policy; expected restore-into-empty-target".to_string(),
+        )),
+    }
+}
+
+fn build_restore_abort_request(args: &KmsRestoreAbortArgs) -> Result<KmsRestoreAbortRequest> {
+    let confirm_target_key_dir = args
+        .confirm_target_key_dir
+        .as_deref()
+        .ok_or_else(|| {
+            Error::InvalidPath("KMS restore abort requires --confirm-target-key-dir".to_string())
+        })
+        .and_then(|value| validated_nonempty("Confirmed target key directory", value))?
+        .to_string();
+    let request = KmsRestoreAbortRequest {
+        confirm_target_key_dir,
+    };
+    request.validate()?;
+    Ok(request)
+}
+
+fn build_rekey_start_request(args: &KmsRekeyStartArgs) -> Result<KmsRekeyStartRequest> {
+    let mut buckets = Vec::new();
+    for raw_bucket in &args.buckets {
+        let bucket = validated_nonempty("KMS rekey bucket", raw_bucket)?;
+        if bucket.contains('/') {
+            return Err(Error::InvalidPath(
+                "KMS rekey bucket must be a bucket name, not an object path".to_string(),
+            ));
+        }
+        if !buckets.iter().any(|existing| existing == bucket) {
+            buckets.push(bucket.to_string());
+        }
+    }
+    let prefix = args
+        .prefix
+        .as_deref()
+        .map(|value| validated_text("KMS rekey prefix", value).map(str::to_string))
+        .transpose()?;
+    let request = KmsRekeyStartRequest { buckets, prefix };
+    request.validate()?;
+    Ok(request)
 }
 
 fn validated_nonempty<'a>(label: &str, value: &'a str) -> Result<&'a str> {
@@ -942,19 +1966,28 @@ fn emit_key_delete_result(result: &KmsDeleteKeyResult, formatter: &Formatter) {
                 key_id: &result.key_id,
                 deletion_date: result.deletion_date.as_deref(),
                 immediate: result.immediate,
+                impact: result.impact.as_ref(),
             },
         });
-    } else if result.immediate {
-        formatter.println(&format!(
-            "Deleted KMS key {} immediately",
-            formatter.sanitize_text(&result.key_id)
-        ));
     } else {
-        formatter.println(&format!(
-            "Scheduled deletion for KMS key {} at {}",
-            formatter.sanitize_text(&result.key_id),
-            formatter.sanitize_text(result.deletion_date.as_deref().unwrap_or("server default"))
-        ));
+        if result.immediate {
+            formatter.println(&format!(
+                "Deleted KMS key {} immediately",
+                formatter.sanitize_text(&result.key_id)
+            ));
+        } else {
+            formatter.println(&format!(
+                "Scheduled deletion for KMS key {} at {}",
+                formatter.sanitize_text(&result.key_id),
+                formatter
+                    .sanitize_text(result.deletion_date.as_deref().unwrap_or("server default"))
+            ));
+        }
+        if let Some(impact) = &result.impact
+            && !impact.references.is_empty()
+        {
+            print_key_impact(impact, formatter);
+        }
     }
 }
 
@@ -964,7 +1997,7 @@ fn emit_key_cancel_deletion_result(result: &KmsCancelKeyDeletionResult, formatte
             schema_version: 3,
             output_type: "kms",
             status: "success",
-            data: KmsKeyCancelDeletionData {
+            data: KmsKeyMutationData {
                 operation: "key_cancel_deletion",
                 key_id: &result.key_id,
                 key: result.key.as_ref(),
@@ -978,11 +2011,58 @@ fn emit_key_cancel_deletion_result(result: &KmsCancelKeyDeletionResult, formatte
     }
 }
 
-async fn resolve_and_describe_key(key_id: Option<&str>, api: &dyn KmsApi) -> Result<KmsKey> {
+fn emit_key_mutation_result(
+    operation: &'static str,
+    human_prefix: &str,
+    result: &KmsKeyMutationResult,
+    formatter: &Formatter,
+) {
+    if formatter.is_json() {
+        formatter.json(&KmsSuccessOutput {
+            schema_version: 3,
+            output_type: "kms",
+            status: "success",
+            data: KmsKeyMutationData {
+                operation,
+                key_id: &result.key_id,
+                key: result.key.as_ref(),
+            },
+        });
+    } else {
+        formatter.println(&format!(
+            "{human_prefix} {}",
+            formatter.sanitize_text(&result.key_id)
+        ));
+    }
+}
+
+fn emit_rekey_result(
+    operation: &'static str,
+    human_operation: &str,
+    job: &KmsRekeyStatus,
+    formatter: &Formatter,
+) {
+    if formatter.is_json() {
+        formatter.json(&KmsSuccessOutput {
+            schema_version: 3,
+            output_type: "kms",
+            status: "success",
+            data: KmsRekeyData { operation, job },
+        });
+    } else {
+        print_rekey_status(human_operation, job, formatter);
+    }
+}
+
+async fn resolve_and_describe_key(
+    key_id: Option<&str>,
+    include_impact: bool,
+    api: &dyn KmsApi,
+) -> Result<KmsDescribeKeyResult> {
     let resolved = match key_id.map(str::trim).filter(|key_id| !key_id.is_empty()) {
-        Some(key_id) => key_id.to_string(),
+        Some(key_id) => validated_nonempty("KMS key id", key_id)?.to_string(),
         None => api
-            .kms_status()
+            .kms_service_status()
             .await?
             .config
             .and_then(|config| config.default_key_id)
@@ -993,7 +2073,8 @@ async fn resolve_and_describe_key(key_id: Option<&str>, api: &dyn KmsApi) -> Res
                 )
             })?,
     };
-    api.kms_describe_key(&resolved).await
+    api.kms_describe_key_with_impact(&resolved, include_impact)
+        .await
 }
 
 fn emit_kms_error(
@@ -1014,296 +2095,4 @@ fn emit_kms_error(
         );
     }
     emit_observability_error("kms", "admin.kms", context, error, formatter)
-}
-
-fn print_status(status: &KmsStatus, formatter: &Formatter) {
-    formatter.println(&formatter.style_name("KMS Status"));
-    formatter.println("");
-    formatter.println(&format!(
-        "State:          {}",
-        service_state_label(&status.state)
-    ));
-    formatter.println(&format!(
-        "Backend:        {}",
-        status
-            .backend
-            .as_ref()
-            .map(backend_label)
-            .unwrap_or_else(|| "not configured".to_string())
-    ));
-    formatter.println(&format!(
-        "Healthy:        {}",
-        status
-            .healthy
-            .map(|healthy| healthy.to_string())
-            .unwrap_or_else(|| "unknown".to_string())
-    ));
-    if let Some(config) = &status.config {
-        formatter.println(&format!(
-            "Default key:    {}",
-            formatter.sanitize_text(config.default_key_id.as_deref().unwrap_or("not configured"))
-        ));
-        formatter.println(&format!("Cache enabled:  {}", config.cache.enabled));
-    }
-    if let Some(message) = status.error_message.as_deref() {
-        formatter.println(&format!(
-            "Error:          {}",
-            formatter.sanitize_text(message)
-        ));
-    }
-}
-
-fn print_key_page(page: &KmsKeyPage, formatter: &Formatter) {
-    if page.keys.is_empty() {
-        formatter.println("No KMS keys found");
-        return;
-    }
-    formatter.println("KEY ID                           STATE              USAGE");
-    for key in &page.keys {
-        formatter.println(&format!(
-            "{:<32} {:<18} {}",
-            formatter.sanitize_text(&key.key_id),
-            key_state_label(&key.state),
-            key_usage_label(&key.usage)
-        ));
-    }
-    if page.truncated {
-        formatter.println(&format!(
-            "Next marker: {}",
-            formatter.sanitize_text(page.next_marker.as_deref().unwrap_or("unknown"))
-        ));
-    }
-}
-
-fn print_key(key: &KmsKey, formatter: &Formatter) {
-    formatter.println(&formatter.style_name("KMS Key"));
-    formatter.println("");
-    formatter.println(&format!(
-        "Key ID:         {}",
-        formatter.sanitize_text(&key.key_id)
-    ));
-    formatter.println(&format!("State:          {}", key_state_label(&key.state)));
-    formatter.println(&format!("Usage:          {}", key_usage_label(&key.usage)));
-    formatter.println(&format!(
-        "Algorithm:      {}",
-        formatter.sanitize_text(key.algorithm.as_deref().unwrap_or("unknown"))
-    ));
-    formatter.println(&format!(
-        "Created at:     {}",
-        formatter.sanitize_text(key.created_at.as_deref().unwrap_or("unknown"))
-    ));
-}
-
-fn service_state_label(state: &KmsServiceState) -> &'static str {
-    match state {
-        KmsServiceState::NotConfigured => "not-configured",
-        KmsServiceState::Configured => "configured",
-        KmsServiceState::Running => "running",
-        KmsServiceState::Error => "error",
-        KmsServiceState::Unknown => "unknown",
-    }
-}
-
-fn backend_label(backend: &KmsBackendKind) -> String {
-    match backend {
-        KmsBackendKind::Local => "local",
-        KmsBackendKind::VaultKv2 => "vault-kv2",
-        KmsBackendKind::VaultTransit => "vault-transit",
-        KmsBackendKind::Unknown => "unknown",
-    }
-    .to_string()
-}
-
-fn key_state_label(state: &KmsKeyState) -> &'static str {
-    match state {
-        KmsKeyState::Enabled => "enabled",
-        KmsKeyState::Active => "active",
-        KmsKeyState::Disabled => "disabled",
-        KmsKeyState::PendingDeletion => "pending-deletion",
-        KmsKeyState::PendingImport => "pending-import",
-        KmsKeyState::Unavailable => "unavailable",
-        KmsKeyState::Deleted => "deleted",
-        KmsKeyState::Unknown => "unknown",
-    }
-}
-
-fn key_usage_label(usage: &KmsKeyUsage) -> &'static str {
-    match usage {
-        KmsKeyUsage::EncryptDecrypt => "encrypt-decrypt",
-        KmsKeyUsage::SignVerify => "sign-verify",
-        KmsKeyUsage::Unknown => "unknown",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use async_trait::async_trait;
-    use rc_core::RemotePath;
-    use std::sync::Mutex;
-
-    struct FakeDiagnosticStore {
-        permission_denied: bool,
-        uploaded: Mutex<Vec<u8>>,
-        cleanup_attempts: Mutex<u32>,
-    }
-
-    #[async_trait]
-    impl KmsDiagnosticStore for FakeDiagnosticStore {
-        async fn put_kms_diagnostic_object(
-            &self,
-            _path: &RemotePath,
-            content: Zeroizing<Vec<u8>>,
-            _key_id: &str,
-        ) -> Result<()> {
-            if self.permission_denied {
-                return Err(Error::Auth("SECRET_DETAIL".to_string()));
-            }
-            *self.uploaded.lock().expect("uploaded content lock") = content.to_vec();
-            Ok(())
-        }
-
-        async fn get_kms_diagnostic_object(
-            &self,
-            _path: &RemotePath,
-            _max_bytes: usize,
-        ) -> Result<Zeroizing<Vec<u8>>> {
-            Ok(Zeroizing::new(
-                self.uploaded.lock().expect("uploaded content lock").clone(),
-            ))
-        }
-
-        async fn delete_kms_diagnostic_object(&self, _path: &RemotePath) -> Result<()> {
-            *self.cleanup_attempts.lock().expect("cleanup counter lock") += 1;
-            Ok(())
-        }
-    }
-
-    fn fake_store(permission_denied: bool) -> FakeDiagnosticStore {
-        FakeDiagnosticStore {
-            permission_denied,
-            uploaded: Mutex::new(Vec::new()),
-            cleanup_attempts: Mutex::new(0),
-        }
-    }
-
-    #[tokio::test]
-    async fn roundtrip_command_has_success_and_auth_exit_codes() {
-        let formatter = Formatter::new(crate::output::OutputConfig {
-            quiet: true,
-            ..Default::default()
-        });
-        let success = fake_store(false);
-        assert_eq!(
-            execute_roundtrip_with_store("bucket", "key-1", &success, &formatter).await,
-            ExitCode::Success
-        );
-        assert_eq!(
-            *success
-                .cleanup_attempts
-                .lock()
-                .expect("cleanup counter lock"),
-            1
-        );
-
-        let denied = fake_store(true);
-        assert_eq!(
-            execute_roundtrip_with_store("bucket", "key-1", &denied, &formatter).await,
-            ExitCode::AuthError
-        );
-        assert_eq!(
-            *denied
-                .cleanup_attempts
-                .lock()
-                .expect("cleanup counter lock"),
-            1
-        );
-    }
-
-    #[test]
-    fn roundtrip_requires_confirmation_and_resolves_default_key() {
-        let args = KmsRoundtripArgs {
-            alias: "local".to_string(),
-            bucket: "diagnostic-bucket".to_string(),
-            key_id: None,
-            yes: false,
-        };
-        validate_roundtrip_args(&args).expect_err("missing confirmation should fail");
-
-        let status = KmsStatus {
-            state: KmsServiceState::Running,
-            backend: None,
-            healthy: Some(true),
-            error_message: None,
-            config: Some(rc_core::admin::KmsConfigSummary {
-                backend: KmsBackendKind::Local,
-                default_key_id: Some("default-key".to_string()),
-                timeout_seconds: None,
-                retry_attempts: None,
-                cache: rc_core::admin::KmsCacheSummary {
-                    enabled: false,
-                    max_keys: None,
-                    ttl_seconds: None,
-                    metrics_enabled: None,
-                },
-                endpoint: None,
-                auth_method: None,
-                credentials_configured: None,
-                tls_verification_disabled: None,
-            }),
-        };
-        assert_eq!(
-            resolve_roundtrip_key_id(None, &status).expect("default key should resolve"),
-            "default-key"
-        );
-    }
-
-    #[test]
-    fn roundtrip_json_matches_v3_and_contains_no_probe_artifacts() {
-        let report = KmsRoundTripReport {
-            bucket: "diagnostic-bucket".to_string(),
-            key_id: "key-1".to_string(),
-            passed: true,
-            cleanup_passed: true,
-            timings: rc_core::admin::KmsRoundTripTimings {
-                write_ms: 1,
-                read_ms: 2,
-                cleanup_ms: 3,
-                total_ms: 6,
-            },
-        };
-        let output = KmsSuccessOutput {
-            schema_version: 3,
-            output_type: "kms",
-            status: "success",
-            data: KmsRoundTripData {
-                operation: "roundtrip",
-                report: &report,
-            },
-        };
-        let value = serde_json::to_value(output).expect("roundtrip output should serialize");
-        let schema_path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/output_v3.json");
-        let schema: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(&schema_path).unwrap_or_else(|error| {
-                panic!("failed to read {}: {error}", schema_path.display())
-            }),
-        )
-        .expect("output v3 schema should parse");
-        let validator = jsonschema::validator_for(&schema).expect("output v3 should compile");
-        let errors = validator
-            .iter_errors(&value)
-            .map(|error| error.to_string())
-            .collect::<Vec<_>>();
-        assert!(
-            errors.is_empty(),
-            "invalid v3 output: {}",
-            errors.join("\n")
-        );
-
-        let serialized = value.to_string();
-        for forbidden in ["object_name", "content", "ciphertext", "digest", "data_key"] {
-            assert!(!serialized.contains(forbidden));
-        }
-    }
 }

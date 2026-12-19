@@ -94,11 +94,21 @@ pub use inspect_archive::{
     publish_inspect_archive, validate_inspect_archive_output_directory,
 };
 pub use kms::{
-    KmsApi, KmsBackendKind, KmsCacheSummary, KmsCancelKeyDeletionResult, KmsConfigSummary,
-    KmsConfigureRequest, KmsCreateKeyRequest, KmsCreateKeyResult, KmsDeleteKeyRequest,
-    KmsDeleteKeyResult, KmsKey, KmsKeyPage, KmsKeyState, KmsKeyUsage, KmsLocalConfigureRequest,
-    KmsServiceState, KmsStatus, KmsVaultAuthMethod, KmsVaultKv2ConfigureRequest,
-    KmsVaultTransitConfigureRequest,
+    KmsApi, KmsBackendCapabilities, KmsBackendKind, KmsBackupCreateRequest, KmsBackupCreateResult,
+    KmsBackupResponsibility, KmsBackupStatus, KmsCacheSummary, KmsCancelKeyDeletionResult,
+    KmsClearCacheResult, KmsConfigComparison, KmsConfigSummary, KmsConfigureRequest,
+    KmsCreateKeyRequest, KmsCreateKeyResult, KmsDeleteKeyRequest, KmsDeleteKeyResult,
+    KmsDescribeKeyResult, KmsExternalDependencyMismatch, KmsKey, KmsKeyImpact,
+    KmsKeyMutationResult, KmsKeyPage, KmsKeyReference, KmsKeyReferenceKind, KmsKeyState,
+    KmsKeyUsage, KmsLocalConfigureRequest, KmsReferenceCompleteness, KmsReferenceCoverage,
+    KmsReferenceScope, KmsRekeyJobState, KmsRekeyStartRequest, KmsRekeyStatus,
+    KmsRestoreAbortRequest, KmsRestoreAbortResult, KmsRestoreBlocker, KmsRestoreBlockerCode,
+    KmsRestoreConflict, KmsRestoreConflictKind, KmsRestoreConflictPolicy, KmsRestoreDryRunReport,
+    KmsRestoreDryRunRequest, KmsRestoreDryRunResult, KmsRestoreRequest, KmsRestoreResult,
+    KmsSanitizedBackendReference, KmsSanitizedConfig, KmsServiceState, KmsStatus, KmsTagKeyRequest,
+    KmsUntagKeyRequest, KmsUpdateKeyDescriptionRequest, KmsVaultAuthMethod,
+    KmsVaultKv2ConfigureRequest, KmsVaultTransitConfigureRequest, MAX_KMS_BUNDLE_NAME_LEN,
+    validate_kms_bundle_name,
 };
 pub use kms_diagnostic::{
     KMS_DIAGNOSTIC_CONTENT_BYTES, KmsDiagnosticStore, KmsRoundTripError, KmsRoundTripErrorClass,

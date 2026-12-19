@@ -603,6 +603,165 @@ mod tests {
             }
             _ => panic!("Unexpected KMS restart command"),
         }
+
+        let reload = TestCli::parse_from(["rc", "kms", "reload", "local"]);
+        assert!(matches!(
+            reload.command,
+            AdminCommands::Kms(kms::KmsCommands::Reload(_))
+        ));
+
+        let clear_cache = TestCli::parse_from(["rc", "kms", "clear-cache", "local"]);
+        assert!(matches!(
+            clear_cache.command,
+            AdminCommands::Kms(kms::KmsCommands::ClearCache(_))
+        ));
+
+        let key_impact =
+            TestCli::parse_from(["rc", "kms", "key", "status", "local", "key-1", "--impact"]);
+        match key_impact.command {
+            AdminCommands::Kms(kms::KmsCommands::Key(kms::KmsKeyCommands::Status(args))) => {
+                assert_eq!(args.key_id.as_deref(), Some("key-1"));
+                assert!(args.impact);
+            }
+            _ => panic!("Unexpected KMS key status command"),
+        }
+
+        let delete_confirm_id = TestCli::parse_from([
+            "rc",
+            "kms",
+            "key",
+            "delete",
+            "local",
+            "archive/key",
+            "--immediate",
+            "--yes",
+            "--confirm-key-id",
+            "archive/key",
+        ]);
+        match delete_confirm_id.command {
+            AdminCommands::Kms(kms::KmsCommands::Key(kms::KmsKeyCommands::Delete(args))) => {
+                assert_eq!(args.confirm_key_id.as_deref(), Some("archive/key"));
+            }
+            _ => panic!("Unexpected KMS key delete command"),
+        }
+
+        for sub in ["rotate", "enable", "disable"] {
+            let parsed = TestCli::parse_from(["rc", "kms", "key", sub, "local", "key-1"]);
+            assert!(matches!(
+                parsed.command,
+                AdminCommands::Kms(kms::KmsCommands::Key(_))
+            ));
+        }
+
+        let set_desc = TestCli::parse_from([
+            "rc",
+            "kms",
+            "key",
+            "set-description",
+            "local",
+            "key-1",
+            "--description",
+            "Archive",
+        ]);
+        assert!(matches!(
+            set_desc.command,
+            AdminCommands::Kms(kms::KmsCommands::Key(kms::KmsKeyCommands::SetDescription(
+                _
+            )))
+        ));
+
+        let tag_cmd = TestCli::parse_from([
+            "rc", "kms", "key", "tag", "local", "key-1", "--tag", "env=prod",
+        ]);
+        assert!(matches!(
+            tag_cmd.command,
+            AdminCommands::Kms(kms::KmsCommands::Key(kms::KmsKeyCommands::Tag(_)))
+        ));
+
+        let untag_cmd = TestCli::parse_from([
+            "rc",
+            "kms",
+            "key",
+            "untag",
+            "local",
+            "key-1",
+            "--tag-key",
+            "env",
+        ]);
+        assert!(matches!(
+            untag_cmd.command,
+            AdminCommands::Kms(kms::KmsCommands::Key(kms::KmsKeyCommands::Untag(_)))
+        ));
+
+        let backup_status = TestCli::parse_from(["rc", "kms", "backup", "status", "local"]);
+        assert!(matches!(
+            backup_status.command,
+            AdminCommands::Kms(kms::KmsCommands::Backup(kms::KmsBackupCommands::Status(_)))
+        ));
+
+        let backup_create = TestCli::parse_from([
+            "rc",
+            "kms",
+            "backup",
+            "create",
+            "local",
+            "--backup-id",
+            "bundle-1",
+        ]);
+        assert!(matches!(
+            backup_create.command,
+            AdminCommands::Kms(kms::KmsCommands::Backup(kms::KmsBackupCommands::Create(_)))
+        ));
+
+        let restore_dry = TestCli::parse_from(["rc", "kms", "restore", "local", "bundle-1"]);
+        match restore_dry.command {
+            AdminCommands::Kms(kms::KmsCommands::Restore(args)) => {
+                assert!(args.command.is_none());
+                assert_eq!(args.alias.as_deref(), Some("local"));
+                assert_eq!(args.bundle.as_deref(), Some("bundle-1"));
+            }
+            _ => panic!("Unexpected KMS restore dry-run command"),
+        }
+
+        let restore_abort = TestCli::parse_from([
+            "rc",
+            "kms",
+            "restore",
+            "abort",
+            "local",
+            "--confirm-target-key-dir",
+            "/var/lib/kms",
+        ]);
+        match restore_abort.command {
+            AdminCommands::Kms(kms::KmsCommands::Restore(args)) => {
+                assert!(matches!(
+                    args.command,
+                    Some(kms::KmsRestoreCommands::Abort(_))
+                ));
+            }
+            _ => panic!("Unexpected KMS restore abort command"),
+        }
+
+        let rekey_start = TestCli::parse_from([
+            "rc", "kms", "rekey", "start", "local", "--bucket", "archive", "--prefix", "logs/",
+        ]);
+        assert!(matches!(
+            rekey_start.command,
+            AdminCommands::Kms(kms::KmsCommands::Rekey(kms::KmsRekeyCommands::Start(_)))
+        ));
+
+        // Security guardrails: generate-data-key is never exposed, and restore has no --yes bypass.
+        assert!(TestCli::try_parse_from(["rc", "kms", "generate-data-key", "local"]).is_err());
+        assert!(
+            TestCli::try_parse_from(["rc", "kms", "key", "generate-data-key", "local"]).is_err()
+        );
+        assert!(
+            TestCli::try_parse_from(["rc", "kms", "restore", "local", "bundle-1", "--yes"])
+                .is_err()
+        );
+        assert!(
+            TestCli::try_parse_from(["rc", "kms", "restore", "abort", "local", "--yes"]).is_err()
+        );
     }
 
     #[test]

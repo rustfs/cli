@@ -6,6 +6,7 @@
 mod delete_residue;
 mod diagnostics;
 pub use delete_residue::DeleteResidueClient;
+mod kms;
 mod recovery;
 
 use async_trait::async_trait;
@@ -33,22 +34,27 @@ use rc_core::admin::{
     INSPECT_ARCHIVE_CONTENT_TYPE, IamArchiveApi, IamArchiveImportResult, IamArchiveImportSection,
     IamArchiveInventory, IamArchiveResultEntities, IamMutationApi, IamReadApi, InspectArchiveApi,
     InspectArchiveCapabilityContract, InspectArchiveTransportRequest, KmsApi, KmsBackendKind,
-    KmsCacheSummary, KmsCancelKeyDeletionResult, KmsConfigSummary, KmsConfigureRequest,
-    KmsCreateKeyRequest, KmsCreateKeyResult, KmsDeleteKeyRequest, KmsDeleteKeyResult, KmsKey,
-    KmsKeyPage, KmsKeyState, KmsKeyUsage, KmsServiceState, KmsStatus, MAX_ACCOUNT_RESPONSE_BYTES,
-    MAX_BUCKET_METADATA_ARCHIVE_BYTES, MAX_DIAGNOSTIC_RESPONSE_BYTES, MAX_IAM_ACCESS_KEY_RESULTS,
-    MAX_IAM_ACCESS_KEYS_RESPONSE_BYTES, MAX_IAM_ARCHIVE_BYTES, MAX_IAM_IMPORT_RESPONSE_BYTES,
-    MAX_IAM_POLICY_DETACH_REQUEST_BYTES, MAX_IAM_POLICY_DETACH_RESPONSE_BYTES,
-    MAX_IAM_POLICY_ENTITIES_RESPONSE_BYTES, MAX_INSPECT_ARCHIVE_BYTES, MAX_METRICS_LINE_BYTES,
-    MAX_METRICS_RESPONSE_BYTES, MAX_METRICS_SAMPLES, MAX_OIDC_RESPONSE_BYTES,
-    MAX_REPLICATION_DIFF_RESPONSE_BYTES, MAX_REPLICATION_INSPECTION_RESPONSE_BYTES,
-    MAX_SITE_REPLICATION_ERROR_RESPONSE_BYTES, MAX_SITE_REPLICATION_REPAIR_RESPONSE_BYTES,
-    MAX_SITE_REPLICATION_REQUEST_BYTES, MAX_SITE_REPLICATION_SUCCESS_RESPONSE_BYTES,
-    ManualTransitionJobResponse, ManualTransitionRunRequest, ManualTransitionRunResponse,
-    MetricsBatch, MetricsQuery, MfaEnrollment, MfaStatus, ModuleSwitches, ObservabilityApi,
-    OidcMutationApi, OidcMutationRequest, OidcMutationResult, OidcProvider, OidcProviderList,
-    OidcReadApi, OidcValidationRequest, OidcValidationResult, PasswordChangeResult, PeerSiteSpec,
-    Policy, PolicyDetachEntity, PolicyDetachRequest, PolicyDetachResult, PolicyEntitiesQuery,
+    KmsBackupCreateRequest, KmsBackupCreateResult, KmsBackupStatus, KmsCacheSummary,
+    KmsCancelKeyDeletionResult, KmsClearCacheResult, KmsConfigSummary, KmsConfigureRequest,
+    KmsCreateKeyRequest, KmsCreateKeyResult, KmsDeleteKeyRequest, KmsDeleteKeyResult,
+    KmsDescribeKeyResult, KmsKey, KmsKeyImpact, KmsKeyMutationResult, KmsKeyPage, KmsKeyState,
+    KmsKeyUsage, KmsRekeyStartRequest, KmsRekeyStatus, KmsRestoreAbortRequest,
+    KmsRestoreAbortResult, KmsRestoreDryRunRequest, KmsRestoreDryRunResult, KmsRestoreRequest,
+    KmsRestoreResult, KmsServiceState, KmsStatus, KmsTagKeyRequest, KmsUntagKeyRequest,
+    KmsUpdateKeyDescriptionRequest, MAX_ACCOUNT_RESPONSE_BYTES, MAX_BUCKET_METADATA_ARCHIVE_BYTES,
+    MAX_DIAGNOSTIC_RESPONSE_BYTES, MAX_IAM_ACCESS_KEY_RESULTS, MAX_IAM_ACCESS_KEYS_RESPONSE_BYTES,
+    MAX_IAM_ARCHIVE_BYTES, MAX_IAM_IMPORT_RESPONSE_BYTES, MAX_IAM_POLICY_DETACH_REQUEST_BYTES,
+    MAX_IAM_POLICY_DETACH_RESPONSE_BYTES, MAX_IAM_POLICY_ENTITIES_RESPONSE_BYTES,
+    MAX_INSPECT_ARCHIVE_BYTES, MAX_METRICS_LINE_BYTES, MAX_METRICS_RESPONSE_BYTES,
+    MAX_METRICS_SAMPLES, MAX_OIDC_RESPONSE_BYTES, MAX_REPLICATION_DIFF_RESPONSE_BYTES,
+    MAX_REPLICATION_INSPECTION_RESPONSE_BYTES, MAX_SITE_REPLICATION_ERROR_RESPONSE_BYTES,
+    MAX_SITE_REPLICATION_REPAIR_RESPONSE_BYTES, MAX_SITE_REPLICATION_REQUEST_BYTES,
+    MAX_SITE_REPLICATION_SUCCESS_RESPONSE_BYTES, ManualTransitionJobResponse,
+    ManualTransitionRunRequest, ManualTransitionRunResponse, MetricsBatch, MetricsQuery,
+    MfaEnrollment, MfaStatus, ModuleSwitches, ObservabilityApi, OidcMutationApi,
+    OidcMutationRequest, OidcMutationResult, OidcProvider, OidcProviderList, OidcReadApi,
+    OidcValidationRequest, OidcValidationResult, PasswordChangeResult, PeerSiteSpec, Policy,
+    PolicyDetachEntity, PolicyDetachRequest, PolicyDetachResult, PolicyEntitiesQuery,
     PolicyEntitiesResult, PolicyEntity, PolicyInfo, PoolStatus, PoolTarget, RealtimeMetrics,
     RebalanceStartResult, RebalanceStatus, RecoveryCodes, ReplicateEditStatus, ReplicationDiff,
     ReplicationDiffApi, ReplicationInspectionApi, ReplicationMetricScope, ReplicationMetrics,
@@ -3047,6 +3053,8 @@ struct KmsListKeysResponse {
     truncated: bool,
     #[serde(default)]
     next_marker: Option<String>,
+    #[serde(default)]
+    unreadable_key_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3055,6 +3063,8 @@ struct KmsDescribeKeyResponse {
     message: String,
     #[serde(default)]
     key_metadata: Option<KmsKeyResponse>,
+    #[serde(default)]
+    impact: Option<KmsKeyImpact>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3082,6 +3092,8 @@ struct KmsDeleteKeyBody<'a> {
     pending_window_in_days: Option<u32>,
     #[serde(skip_serializing_if = "is_false")]
     force_immediate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirm_key_id: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3092,6 +3104,8 @@ struct KmsDeleteKeyResponse {
     key_id: Option<String>,
     #[serde(default)]
     deletion_date: Option<String>,
+    #[serde(default)]
+    impact: Option<KmsKeyImpact>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3190,7 +3204,9 @@ impl From<KmsConfigSummaryResponse> for KmsConfigSummary {
                     .or(response.cache_ttl_seconds),
                 metrics_enabled: cache.and_then(|summary| summary.enable_metrics),
             },
-            endpoint: string_detail("address").and_then(|address| safe_backend_endpoint(&address)),
+            endpoint: string_detail("address")
+                .or_else(|| string_detail("endpoint_url"))
+                .and_then(|address| safe_backend_endpoint(&address)),
             auth_method: string_detail("auth_method_type"),
             credentials_configured: bool_detail("has_stored_credentials"),
             tls_verification_disabled: bool_detail("skip_tls_verify"),
@@ -3223,6 +3239,8 @@ fn kms_backend_kind(value: &str) -> KmsBackendKind {
         "local" => KmsBackendKind::Local,
         "vault" | "vaultkv2" | "vault-kv2" | "vault_kv2" => KmsBackendKind::VaultKv2,
         "vaulttransit" | "vault-transit" | "vault_transit" => KmsBackendKind::VaultTransit,
+        "static" | "static-kms" | "static_kms" => KmsBackendKind::Static,
+        "aws" | "awskms" | "aws-kms" | "aws_kms" => KmsBackendKind::Aws,
         _ => KmsBackendKind::Unknown,
     }
 }
@@ -3349,6 +3367,9 @@ fn sanitize_kms_mutation_error(operation: &str, error: Error) -> Error {
                 _ => Error::Network("KMS service is unavailable".to_string()),
             }
         }
+        Error::UnsupportedFeature(_) => Error::UnsupportedFeature(format!(
+            "KMS key {operation} is not supported by the configured backend"
+        )),
         Error::Json(error) => Error::Json(error),
         Error::InvalidPath(_) | Error::Config(_) => error,
         error => kms_mutation_error(operation, &error.to_string()),
@@ -3436,18 +3457,11 @@ fn kms_lifecycle_state(operation: &str, response: KmsLifecycleResponse) -> Resul
 #[async_trait]
 impl KmsApi for AdminClient {
     async fn kms_status(&self) -> Result<KmsStatus> {
-        let response: KmsServiceStatusResponse = self
-            .request(Method::GET, "/kms/service-status", None, None)
-            .await?;
-        let (state, error_message) = kms_service_state(&response.status);
-        let backend = response.backend_type.as_deref().map(kms_backend_kind);
-        Ok(KmsStatus {
-            state,
-            backend,
-            healthy: response.healthy,
-            error_message,
-            config: response.config_summary.map(Into::into),
-        })
+        self.kms_status_with_capabilities().await
+    }
+
+    async fn kms_service_status(&self) -> Result<KmsStatus> {
+        self.kms_service_status_only().await
     }
 
     async fn kms_list_keys(&self, limit: u32, marker: Option<&str>) -> Result<KmsKeyPage> {
@@ -3466,22 +3480,34 @@ impl KmsApi for AdminClient {
             keys: response.keys.into_iter().map(Into::into).collect(),
             truncated: response.truncated,
             next_marker: response.next_marker,
+            unreadable_key_ids: response.unreadable_key_ids,
         })
     }
 
-    async fn kms_describe_key(&self, key_id: &str) -> Result<KmsKey> {
+    async fn kms_describe_key_with_impact(
+        &self,
+        key_id: &str,
+        include_impact: bool,
+    ) -> Result<KmsDescribeKeyResult> {
         if key_id.trim().is_empty() {
             return Err(Error::InvalidPath("KMS key id cannot be empty".to_string()));
         }
         let path = format!("/kms/keys/{}", urlencoding::encode(key_id));
-        let response: KmsDescribeKeyResponse = self.request(Method::GET, &path, None, None).await?;
+        let impact_query = [("impact", "true")];
+        let query = include_impact.then_some(impact_query.as_slice());
+        let response: KmsDescribeKeyResponse =
+            self.request(Method::GET, &path, query, None).await?;
         if !response.success {
             return Err(Error::General(response.message));
         }
-        response
-            .key_metadata
-            .map(Into::into)
-            .ok_or_else(|| Error::Network("KMS describe response omitted key metadata".to_string()))
+        let key = response.key_metadata.map(Into::into).ok_or_else(|| {
+            Error::Network("KMS describe response omitted key metadata".to_string())
+        })?;
+        let mut impact = response.impact;
+        if let Some(report) = &mut impact {
+            self.sanitize_kms_impact(report);
+        }
+        Ok(KmsDescribeKeyResult { key, impact })
     }
 
     async fn kms_create_key(&self, request: &KmsCreateKeyRequest) -> Result<KmsCreateKeyResult> {
@@ -3521,26 +3547,13 @@ impl KmsApi for AdminClient {
     }
 
     async fn kms_delete_key(&self, request: &KmsDeleteKeyRequest) -> Result<KmsDeleteKeyResult> {
-        if request.key_id.trim().is_empty() {
-            return Err(Error::InvalidPath("KMS key id cannot be empty".to_string()));
-        }
-        if request.force_immediate && request.pending_window_in_days.is_some() {
-            return Err(Error::InvalidPath(
-                "Immediate KMS deletion cannot include a pending window".to_string(),
-            ));
-        }
-        if request
-            .pending_window_in_days
-            .is_some_and(|days| !(7..=30).contains(&days))
-        {
-            return Err(Error::InvalidPath(
-                "KMS deletion pending window must be between 7 and 30 days".to_string(),
-            ));
-        }
+        request.validate()?;
+        let trimmed_key_id = request.key_id.trim();
         let body = serde_json::to_vec(&KmsDeleteKeyBody {
-            key_id: &request.key_id,
+            key_id: trimmed_key_id,
             pending_window_in_days: request.pending_window_in_days,
             force_immediate: request.force_immediate,
+            confirm_key_id: request.confirm_key_id.as_deref().map(str::trim),
         })
         .map_err(Error::Json)?;
         let response: KmsDeleteKeyResponse = self
@@ -3553,10 +3566,15 @@ impl KmsApi for AdminClient {
         let key_id = response.key_id.ok_or_else(|| {
             Error::Network("KMS delete response omitted the key identifier".to_string())
         })?;
+        let mut impact = response.impact;
+        if let Some(report) = &mut impact {
+            self.sanitize_kms_impact(report);
+        }
         Ok(KmsDeleteKeyResult {
             key_id,
             deletion_date: response.deletion_date,
             immediate: request.force_immediate,
+            impact,
         })
     }
 
@@ -3585,6 +3603,33 @@ impl KmsApi for AdminClient {
         Ok(KmsCancelKeyDeletionResult { key_id, key })
     }
 
+    async fn kms_rotate_key(&self, key_id: &str) -> Result<KmsKeyMutationResult> {
+        self.kms_rotate_key_impl(key_id).await
+    }
+
+    async fn kms_enable_key(&self, key_id: &str) -> Result<KmsKeyMutationResult> {
+        self.kms_enable_key_impl(key_id).await
+    }
+
+    async fn kms_disable_key(&self, key_id: &str) -> Result<KmsKeyMutationResult> {
+        self.kms_disable_key_impl(key_id).await
+    }
+
+    async fn kms_update_key_description(
+        &self,
+        request: &KmsUpdateKeyDescriptionRequest,
+    ) -> Result<KmsKeyMutationResult> {
+        self.kms_update_key_description_impl(request).await
+    }
+
+    async fn kms_tag_key(&self, request: &KmsTagKeyRequest) -> Result<KmsKeyMutationResult> {
+        self.kms_tag_key_impl(request).await
+    }
+
+    async fn kms_untag_key(&self, request: &KmsUntagKeyRequest) -> Result<KmsKeyMutationResult> {
+        self.kms_untag_key_impl(request).await
+    }
+
     async fn kms_configure(&self, request: &KmsConfigureRequest) -> Result<KmsServiceState> {
         request.validate(false)?;
         self.kms_send_configuration("configure", "/kms/configure", request)
@@ -3595,6 +3640,14 @@ impl KmsApi for AdminClient {
         request.validate(true)?;
         self.kms_send_configuration("reconfiguration", "/kms/reconfigure", request)
             .await
+    }
+
+    async fn kms_reload(&self) -> Result<KmsServiceState> {
+        self.kms_reload_impl().await
+    }
+
+    async fn kms_clear_cache(&self) -> Result<KmsClearCacheResult> {
+        self.kms_clear_cache_impl().await
     }
 
     async fn kms_start(&self, force: bool) -> Result<KmsServiceState> {
@@ -3617,9 +3670,65 @@ impl KmsApi for AdminClient {
             .map_err(|error| sanitize_kms_lifecycle_error("stop", error))?;
         kms_lifecycle_state("stop", response)
     }
+
+    async fn kms_backup_status(&self) -> Result<KmsBackupStatus> {
+        self.kms_backup_status_impl().await
+    }
+
+    async fn kms_backup_create(
+        &self,
+        request: &KmsBackupCreateRequest,
+    ) -> Result<KmsBackupCreateResult> {
+        self.kms_backup_create_impl(request).await
+    }
+
+    async fn kms_restore_dry_run(
+        &self,
+        request: &KmsRestoreDryRunRequest,
+    ) -> Result<KmsRestoreDryRunResult> {
+        self.kms_restore_dry_run_impl(request).await
+    }
+
+    async fn kms_restore(&self, request: &KmsRestoreRequest) -> Result<KmsRestoreResult> {
+        self.kms_restore_impl(request).await
+    }
+
+    async fn kms_restore_abort(
+        &self,
+        request: &KmsRestoreAbortRequest,
+    ) -> Result<KmsRestoreAbortResult> {
+        self.kms_restore_abort_impl(request).await
+    }
+
+    async fn kms_rekey_start(&self, request: &KmsRekeyStartRequest) -> Result<KmsRekeyStatus> {
+        self.kms_rekey_start_impl(request).await
+    }
+
+    async fn kms_rekey_status(&self) -> Result<KmsRekeyStatus> {
+        self.kms_rekey_status_impl().await
+    }
+
+    async fn kms_rekey_cancel(&self) -> Result<KmsRekeyStatus> {
+        self.kms_rekey_cancel_impl().await
+    }
 }
 
 impl AdminClient {
+    async fn kms_service_status_only(&self) -> Result<KmsStatus> {
+        let response: KmsServiceStatusResponse = self
+            .request(Method::GET, "/kms/service-status", None, None)
+            .await?;
+        let (state, error_message) = kms_service_state(&response.status);
+        let backend = response.backend_type.as_deref().map(kms_backend_kind);
+        Ok(KmsStatus {
+            state,
+            backend,
+            healthy: response.healthy,
+            error_message,
+            config: response.config_summary.map(Into::into),
+            capabilities: None,
+        })
+    }
     async fn kms_send_configuration(
         &self,
         operation: &str,
@@ -5971,6 +6080,7 @@ impl ReplicationInspectionApi for AdminClient {
 
 #[cfg(test)]
 mod tests {
+    mod kms_tests;
     mod recovery_tests;
     use super::*;
     use rc_core::admin::{ClientDevnullRequest, DiagnosticApi};
@@ -9413,6 +9523,7 @@ mod tests {
                 key_id: "key-123".to_string(),
                 pending_window_in_days: Some(7),
                 force_immediate: false,
+                confirm_key_id: None,
             })
             .await
             .expect("KMS deletion should be scheduled");
@@ -11336,7 +11447,9 @@ mod tests {
     #[tokio::test]
     async fn kms_status_uses_service_status_and_normalizes_safe_summary() {
         let body = r#"{"status":"Running","backend_type":"VaultKV2","healthy":true,"config_summary":{"backend_type":"VaultKV2","default_key_id":"archive-key","timeout_seconds":30,"retry_attempts":3,"enable_cache":true,"max_cached_keys":1000,"cache_ttl_seconds":3600,"cache_summary":{"max_keys":500,"ttl_seconds":900,"enable_metrics":true},"backend_summary":{"backend_type":"vault-kv2","address":"https://user:secret@vault.example/path?token=hidden#fragment","auth_method_type":"approle","has_stored_credentials":true,"skip_tls_verify":false}}}"#;
-        let (endpoint, receiver, handle) = start_admin_test_server("200 OK", body);
+        let runtime_body = r#"{"backend_type":"vault-kv2","backend_status":"healthy","cache_enabled":true,"default_key_id":"archive-key","capabilities":{"encrypt":true,"decrypt":true,"generate_data_key":true,"rotate":true,"enable_disable":true,"schedule_deletion":true,"versioning":true,"physical_delete":true,"update_key_metadata":true,"rewrap":true,"production_supported":true}}"#;
+        let (endpoint, receiver, handle) =
+            start_admin_sequence_server(vec![("200 OK", body), ("200 OK", runtime_body)]);
         let client = admin_client_for_endpoint(&endpoint);
 
         let status = client.kms_status().await.expect("KMS status should parse");
@@ -11344,6 +11457,7 @@ mod tests {
         assert_eq!(status.state, KmsServiceState::Running);
         assert_eq!(status.backend, Some(KmsBackendKind::VaultKv2));
         assert_eq!(status.healthy, Some(true));
+        assert!(status.capabilities.as_ref().expect("capabilities").rewrap);
         let config = status.config.as_ref().expect("safe config summary");
         assert_eq!(config.default_key_id.as_deref(), Some("archive-key"));
         assert_eq!(
@@ -11357,6 +11471,9 @@ mod tests {
         let request = receiver.recv().expect("captured request");
         assert_eq!(request.method, "GET");
         assert_eq!(request.target, "/rustfs/admin/v3/kms/service-status");
+        let runtime_request = receiver.recv().expect("captured runtime status request");
+        assert_eq!(runtime_request.method, "GET");
+        assert_eq!(runtime_request.target, "/rustfs/admin/v3/kms/status");
         assert!(!format!("{status:?}").contains("token"));
         handle.join().expect("server thread should finish");
     }
