@@ -102,6 +102,31 @@ fn stale_hourly_remove_reports_conflict() {
 }
 
 #[test]
+fn invalid_hourly_revision_stops_a_rule_change_before_put() {
+    let response = r#"{"version":1,"revision":"invalid/revision","rules":[]}"#;
+    let (endpoint, requests, server) = start_admin_sequence_test_server(vec![("200 OK", response)]);
+    let output = lifecycle(
+        &endpoint,
+        &["add", "local/runner-cache", "--expiry-hours", "6"],
+    );
+
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid hourly lifecycle revision"));
+    assert_eq!(
+        requests
+            .recv_timeout(Duration::from_secs(5))
+            .expect("hourly GET")
+            .method,
+        "GET"
+    );
+    server.join().expect("mock request completed");
+    assert!(
+        requests.try_recv().is_err(),
+        "invalid revision must not be written"
+    );
+}
+
+#[test]
 fn hourly_list_distinguishes_old_server_permission_and_missing_bucket() {
     for (status, body, exit_code) in [
         ("426 Upgrade Required", "", 7),
