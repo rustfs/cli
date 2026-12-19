@@ -12,7 +12,7 @@ use rustfs_nixl::{
     RDMA_BYTES_TRANSFERRED_HEADER, RDMA_REPLY_HEADER, RdmaToken,
 };
 use rustfs_rdma_client::{
-    Alias, DataTransportMode, ObjectStore, RdmaBackend, RdmaProvider, RemotePath, S3Client,
+    Alias, DataTransportMode, Error, ObjectStore, RdmaBackend, RdmaProvider, RemotePath,
 };
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
@@ -26,6 +26,8 @@ const UPLOAD: &[u8] = b"\xffupload\x00\x02";
 enum Step {
     Head,
     Get,
+    DeclineGet,
+    HttpGet,
     CreateUpload,
     UploadPart,
     CompleteUpload,
@@ -81,6 +83,18 @@ async fn respond(
                 .header("content-length", DOWNLOAD.len());
             ""
         }
+        Step::DeclineGet | Step::HttpGet => {
+            assert_eq!(req.method, Method::GET);
+            if matches!(step, Step::DeclineGet) {
+                assert_eq!(req.headers["if-match"], "\"object\"");
+                descriptor(&req.headers, DOWNLOAD.len());
+            } else {
+                for name in [NIXL_AGENT_HEADER, NIXL_METADATA_HEADER, NIXL_BUFFER_HEADER] {
+                    assert!(!req.headers.contains_key(name));
+                }
+            }
+            return Ok(Response::new(Full::new(Bytes::from_static(DOWNLOAD))));
+        }
         Step::Get => {
             assert_eq!(req.method, Method::GET);
             assert_eq!(req.headers["if-match"], "\"object\"");
@@ -133,7 +147,10 @@ async fn respond(
         .unwrap())
 }
 
-async fn with_endpoint(steps: &[Step], exercise: impl AsyncFnOnce(S3Client, RemotePath)) {
+async fn with_endpoint(
+    steps: &[Step],
+    exercise: impl AsyncFnOnce(RdmaProvider, Alias, RemotePath),
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let cert = rcgen::generate_simple_self_signed(vec![address.ip().to_string()]).unwrap();
@@ -158,11 +175,7 @@ async fn with_endpoint(steps: &[Step], exercise: impl AsyncFnOnce(S3Client, Remo
         "test-secret",
     );
     alias.ca_bundle = Some(ca.path().to_str().unwrap().to_owned());
-    let client = RdmaProvider::new(RdmaBackend::Nixl)
-        .unwrap()
-        .client(alias, DataTransportMode::Rdma)
-        .await
-        .unwrap();
+    let provider = RdmaProvider::new(RdmaBackend::Nixl).unwrap();
     let peer = NixlServer::new(&NixlConfig {
         agent_name: format!("sdk-peer-{}", address.port()),
         chunk_bytes: 4096,
@@ -188,7 +201,7 @@ async fn with_endpoint(steps: &[Step], exercise: impl AsyncFnOnce(S3Client, Remo
     tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(
             serve,
-            exercise(client, RemotePath::new("test", "bucket", KEY))
+            exercise(provider, alias, RemotePath::new("test", "bucket", KEY))
         );
     })
     .await
@@ -197,9 +210,53 @@ async fn with_endpoint(steps: &[Step], exercise: impl AsyncFnOnce(S3Client, Remo
 
 #[tokio::test]
 async fn get_object_reads_the_bytes_written_by_the_peer() {
-    with_endpoint(&[Step::Head, Step::Get], async |client, path| {
+    with_endpoint(&[Step::Head, Step::Get], async |provider, alias, path| {
+        let client = provider
+            .client(alias, DataTransportMode::Rdma)
+            .await
+            .unwrap();
         assert_eq!(client.get_object(&path).await.unwrap(), DOWNLOAD);
     })
+    .await;
+}
+
+#[tokio::test]
+async fn endpoint_upgrade_requires_a_new_provider_and_client() {
+    with_endpoint(
+        &[
+            Step::Head,
+            Step::DeclineGet,
+            Step::HttpGet,
+            Step::Head,
+            Step::Get,
+            Step::HttpGet,
+        ],
+        async |provider, alias, path| {
+            let auto = provider
+                .client(alias.clone(), DataTransportMode::Auto)
+                .await
+                .unwrap();
+            assert_eq!(auto.get_object(&path).await.unwrap(), DOWNLOAD);
+
+            // The same address now accepts RDMA. A new client still shares the cached decision.
+            let strict = provider
+                .client(alias.clone(), DataTransportMode::Rdma)
+                .await
+                .unwrap();
+            let error = strict.get_object(&path).await.unwrap_err();
+            assert!(matches!(error, Error::DataTransfer {
+                state: rc_core::DataTransferState::NotAccepted,
+                source: Some(source), ..
+            } if matches!(*source, Error::UnsupportedFeature(_))));
+            drop(provider);
+
+            let fresh = RdmaProvider::new(RdmaBackend::Nixl).unwrap();
+            let client = fresh.client(alias, DataTransportMode::Rdma).await.unwrap();
+            assert_eq!(client.get_object(&path).await.unwrap(), DOWNLOAD);
+            // The original client retains its decision even after its provider is dropped.
+            assert_eq!(auto.get_object(&path).await.unwrap(), DOWNLOAD);
+        },
+    )
     .await;
 }
 
@@ -207,7 +264,11 @@ async fn get_object_reads_the_bytes_written_by_the_peer() {
 async fn put_object_publishes_the_part_read_by_the_peer() {
     with_endpoint(
         &[Step::CreateUpload, Step::UploadPart, Step::CompleteUpload],
-        async |client, path| {
+        async |provider, alias, path| {
+            let client = provider
+                .client(alias, DataTransportMode::Rdma)
+                .await
+                .unwrap();
             let object = client
                 .put_object(&path, UPLOAD.to_vec(), None, None)
                 .await

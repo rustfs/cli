@@ -22,6 +22,12 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// A native transport factory for one backend. Reuse it across clients to share
 /// endpoint capability probes. Each client owns its registered window pools.
+///
+/// An HTTP-only decision for GET or UploadPart never expires. It applies to
+/// existing and future clients using the same endpoint string on this provider.
+/// If that endpoint gains RDMA support, create a new provider and rebuild the
+/// affected clients with it. Existing clients retain their decisions even
+/// after the provider is dropped.
 pub struct RdmaProvider {
     backend: RdmaBackend,
     endpoints: Mutex<HashMap<String, Arc<EndpointSupport>>>,
