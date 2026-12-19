@@ -43,6 +43,21 @@ rc admin kms key create <ALIAS> [--name NAME] [--description TEXT] [--tag KEY=VA
 rc admin kms key delete <ALIAS> <KEY_ID> [--pending-window-days 7..30] --yes
 rc admin kms key delete <ALIAS> <KEY_ID> --immediate --yes --confirm-immediate
 rc admin kms key cancel-deletion <ALIAS> <KEY_ID>
+rc admin kms reload <ALIAS>
+rc admin kms clear-cache <ALIAS>
+rc admin kms key status <ALIAS> [KEY_ID] --impact
+rc admin kms key delete <ALIAS> <KEY_ID> --immediate --yes --confirm-key-id <KEY_ID>
+rc admin kms key <rotate|enable|disable> <ALIAS> <KEY_ID>
+rc admin kms key set-description <ALIAS> <KEY_ID> [<DESCRIPTION>|--description TEXT|--clear]
+rc admin kms key tag <ALIAS> <KEY_ID> [--tag KEY=VALUE]... [KEY=VALUE]...
+rc admin kms key untag <ALIAS> <KEY_ID> [--tag-key KEY]... [KEY]...
+rc admin kms backup status <ALIAS>
+rc admin kms backup create <ALIAS> [--backup-id BACKUP_ID]
+rc admin kms restore <ALIAS> <BUNDLE> [--observed-generation N] [--dry-run]
+rc admin kms restore <ALIAS> <BUNDLE> [--observed-generation N] [--execute] --confirm-backup-id <BACKUP_ID> --confirm-conflict-policy restore-into-empty-target
+rc admin kms restore abort <ALIAS> --confirm-target-key-dir <PATH>
+rc admin kms rekey start <ALIAS> [--bucket BUCKET]... [--prefix PREFIX]
+rc admin kms rekey <status|cancel> <ALIAS>
 rc admin heal <status|start|stop> <ALIAS> [OPTIONS]
 rc admin pool <list|status> <ALIAS> [POOL] [OPTIONS]
 rc admin expand <start|status|stop> <ALIAS>
@@ -588,6 +603,22 @@ The KMS commands target the native RustFS beta.10 Admin API. They do not impleme
 | `rc admin kms key delete <ALIAS> <KEY_ID> [--pending-window-days 7..30] --yes` | Schedule deletion. The pending window defaults to seven days and `--yes` is mandatory. |
 | `rc admin kms key delete <ALIAS> <KEY_ID> --immediate --yes --confirm-immediate` | Permanently delete a key with two explicit non-interactive acknowledgements. Immediate deletion cannot be cancelled. |
 | `rc admin kms key cancel-deletion <ALIAS> <KEY_ID>` | Cancel a previously scheduled deletion. |
+| `rc admin kms reload <ALIAS>` | Reload persisted cluster KMS configuration without resubmitting secrets (`POST /kms/reload`). |
+| `rc admin kms clear-cache <ALIAS>` | Clear the server-side KMS metadata cache (`POST /kms/clear-cache`). |
+| `rc admin kms key status <ALIAS> [KEY_ID] --impact` | Include the configuration reference report (`GET /kms/keys/{key_id}?impact=true`) covering scanned and unscanned scopes. |
+| `rc admin kms key delete <ALIAS> <KEY_ID> --immediate --yes --confirm-key-id <KEY_ID>` | Expedite deletion of a `PendingDeletion` key while echoing `confirm_key_id` alongside `force_immediate`. |
+| `rc admin kms key rotate <ALIAS> <KEY_ID>` | Rotate a KMS key while retaining prior versions for decryption (`POST /kms/keys/rotate`). |
+| `rc admin kms key enable <ALIAS> <KEY_ID>` | Enable a disabled KMS key (`POST /kms/keys/enable`). |
+| `rc admin kms key disable <ALIAS> <KEY_ID>` | Disable an active KMS key (`POST /kms/keys/disable`). |
+| `rc admin kms key set-description <ALIAS> <KEY_ID> [<DESCRIPTION>\|--description TEXT\|--clear]` | Replace or clear a KMS key description (`POST /kms/keys/update-description`). |
+| `rc admin kms key tag <ALIAS> <KEY_ID> [--tag KEY=VALUE]... [KEY=VALUE]...` | Add or overwrite non-reserved key metadata tags (`POST /kms/keys/tag`). |
+| `rc admin kms key untag <ALIAS> <KEY_ID> [--tag-key KEY]... [KEY]...` | Remove non-reserved key metadata tag keys (`POST /kms/keys/untag`). |
+| `rc admin kms backup status <ALIAS>` | Show non-secret KMS backup subsystem readiness (`GET /kms/backup`). |
+| `rc admin kms backup create <ALIAS> [--backup-id BACKUP_ID]` | Export a server-side KMS backup bundle (`POST /kms/backup`); reports metadata and digest only, never KEK material. |
+| `rc admin kms restore <ALIAS> <BUNDLE> [--observed-generation N]` | Run a zero-write restore preflight (`POST /kms/restore/dry-run`) by default. Executing `POST /kms/restore` requires both `--confirm-backup-id` and `--confirm-conflict-policy`. |
+| `rc admin kms restore abort <ALIAS> --confirm-target-key-dir <PATH>` | Roll back an interrupted Local KMS restore (`POST /kms/restore/abort`) after explicit target directory confirmation. |
+| `rc admin kms rekey start <ALIAS> [--bucket BUCKET]... [--prefix PREFIX]` | Start a cluster-scoped bulk DEK envelope rekey sweep (`POST /kms/keys/rekey`). |
+| `rc admin kms rekey <status\|cancel> <ALIAS>` | Inspect progress or request cooperative cancellation of a bulk DEK rekey sweep (`GET /kms/keys/rekey/status`, `POST /kms/keys/rekey/cancel`). |
 
 An unconfigured KMS service is a successful status result with `state=not-configured`; it is not treated as a network failure. Permission failures return the authentication exit code. Missing status or list routes return `unsupported_feature`, while a missing explicitly requested key returns `not_found`.
 
@@ -604,6 +635,10 @@ The v3 lifecycle success operations are `configure`, `reconfigure`, `start`, `re
 `kms roundtrip` refuses to run without `--yes`. It generates exactly 4 KiB of random test content internally, writes one randomly named temporary object with explicit SSE-KMS headers, reads and compares the decrypted bytes without creating or reporting a digest, and always attempts permanent deletion even when write, read, or verification fails. The read is bounded to 4 KiB. Application-owned plaintext buffers are zeroized; the temporary object name, plaintext, ciphertext, digest, and generated key material never appear in debug, human, JSON, or error output. A successful v3 result reports only `bucket`, `key_id`, `passed`, `cleanup_passed`, and write/read/cleanup/total milliseconds. Cleanup failure is a distinct error, and a primary failure explicitly reports when cleanup also failed.
 
 `kms key status` describes native RustFS key lifecycle metadata. It does not claim compatibility with the `mc admin kms key status` encryption/decryption probe. The round-trip diagnostic uses only the S3 object API and does not call an Admin API key-generation route. RustFS beta.10 has no direct decrypt-test Admin API or KMS-specific metrics route/selector contract, so `rc` does not offer KMS-specific metrics and intentionally does not expose the legacy `generate-data-key` response because that response contains plaintext data-key material.
+
+When KMS is running, `rc admin kms status` also queries `GET /kms/status` and surfaces the optional backend `capabilities` matrix (`encrypt`, `decrypt`, `generate_data_key`, `rotate`, `enable_disable`, `schedule_deletion`, `versioning`, `physical_delete`, `update_key_metadata`, `rewrap`, `production_supported`); older servers that omit `capabilities` or `GET /kms/status` remain compatible. Status and configuration summaries recognize `local`, `vault-kv2`, `vault-transit`, `static`, and `aws` backends. `kms key list` surfaces any `unreadable_key_ids` reported by the server instead of silently dropping damaged records, and `kms key status --impact` reports `completeness`, `coverage` (`scanned` vs `not_scanned`), and `references` without claiming an unscanned key is unused.
+
+`kms backup`, `kms restore`, and `kms rekey` report identifiers, counters, and sanitized backend coordinates only (stripping any URL credentials, queries, or fragments). `kms restore` defaults to `POST /kms/restore/dry-run` and intentionally offers no `--yes` flag: destructive execution requires both `--confirm-backup-id` and `--confirm-conflict-policy restore-into-empty-target`, and `kms restore abort` requires `--confirm-target-key-dir`. Backend capability refusals (`501`) return `unsupported_feature`, precondition or active-service conflicts (`409`/`412`) return `conflict`, and querying `rekey status` or `rekey cancel` when no sweep has run returns `not_found`.
 
 ## OIDC Administration
 

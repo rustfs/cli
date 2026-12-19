@@ -37,6 +37,27 @@ const RUNNING_STATUS: &str = r#"{
   }
 }"#;
 
+const RUNTIME_STATUS_WITH_CAPABILITIES: &str = r#"{
+  "backend_type":"vault-kv2",
+  "backend_status":"healthy",
+  "cache_enabled":true,
+  "default_key_id":"archive/key",
+  "capabilities":{
+    "encrypt":true,
+    "decrypt":true,
+    "generate_data_key":true,
+    "rotate":true,
+    "enable_disable":true,
+    "schedule_deletion":true,
+    "versioning":true,
+    "physical_delete":true,
+    "update_key_metadata":true,
+    "rewrap":true,
+    "production_supported":true
+  },
+  "secret_token":"MUST_NOT_APPEAR"
+}"#;
+
 const KEY_LIST: &str = r#"{
   "success":true,
   "message":"keys listed successfully",
@@ -98,8 +119,10 @@ fn assert_valid_v3(value: &Value) {
 #[test]
 fn kms_status_json_is_typed_and_redacts_unrecognized_secret_fields() {
     let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) =
-        start_admin_response_test_server("200 OK", "application/json", RUNNING_STATUS.to_string());
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("200 OK", RUNNING_STATUS),
+        ("200 OK", RUNTIME_STATUS_WITH_CAPABILITIES),
+    ]);
 
     let output = Command::new(rc_binary())
         .args(["--json", "admin", "kms", "status", "myalias"])
@@ -120,13 +143,20 @@ fn kms_status_json_is_typed_and_redacts_unrecognized_secret_fields() {
     assert_eq!(value["data"]["operation"], "status");
     assert_eq!(value["data"]["state"], "running");
     assert_eq!(value["data"]["config"]["default_key_id"], "archive/key");
+    assert_eq!(value["data"]["capabilities"]["rewrap"], true);
+    assert_eq!(value["data"]["capabilities"]["production_supported"], true);
     assert_valid_v3(&value);
 
     let request = receiver
         .recv_timeout(Duration::from_secs(5))
-        .expect("captured request");
+        .expect("captured service-status request");
     assert_eq!(request.method, "GET");
     assert_eq!(request.target, "/rustfs/admin/v3/kms/service-status");
+    let runtime_request = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("captured status capabilities request");
+    assert_eq!(runtime_request.method, "GET");
+    assert_eq!(runtime_request.target, "/rustfs/admin/v3/kms/status");
     handle.join().expect("admin test server finished");
 }
 
@@ -528,8 +558,35 @@ fn kms_key_delete_schedules_and_immediately_deletes_only_with_explicit_confirmat
     let request_body: Value =
         serde_json::from_slice(&request.body).expect("delete request body should be JSON");
     assert_eq!(request_body["force_immediate"], true);
+    assert_eq!(request_body["confirm_key_id"], "key-123");
     assert!(request_body.get("pending_window_in_days").is_none());
     handle.join().expect("admin test server finished");
+
+    let mismatched = Command::new(rc_binary())
+        .args([
+            "--json",
+            "admin",
+            "kms",
+            "key",
+            "delete",
+            "myalias",
+            "key-123",
+            "--immediate",
+            "--yes",
+            "--confirm-key-id",
+            "wrong-key",
+        ])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env(
+            "RC_HOST_myalias",
+            "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:9",
+        )
+        .output()
+        .expect("run rc command");
+    assert_eq!(mismatched.status.code(), Some(2));
+    let mismatch_err: Value =
+        serde_json::from_slice(&mismatched.stderr).expect("stderr should be JSON");
+    assert_valid_v3(&mismatch_err);
 }
 
 #[test]
@@ -622,5 +679,391 @@ fn kms_key_cancel_deletion_posts_key_id_and_maps_unavailable_and_malformed() {
         assert_eq!(value["error"]["type"], expected_type);
         assert_valid_v3(&value);
         handle.join().expect("admin test server finished");
+    }
+}
+
+#[test]
+fn kms_aws_capabilities_unreadable_keys_and_impact_satisfy_contract() {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+    let aws_service = r#"{
+      "status":"Running",
+      "backend_type":"AWS",
+      "healthy":true,
+      "config_summary":{
+        "backend_type":"AWS",
+        "default_key_id":"arn:aws:kms:us-east-1:123456789012:key/1",
+        "timeout_seconds":30,
+        "retry_attempts":3,
+        "enable_cache":true,
+        "backend_summary":{"backend_type":"aws","region":"us-east-1"}
+      }
+    }"#;
+    let aws_runtime = r#"{
+      "backend_type":"aws",
+      "backend_status":"healthy",
+      "cache_enabled":true,
+      "capabilities":{
+        "encrypt":true,
+        "decrypt":true,
+        "generate_data_key":true,
+        "rotate":false,
+        "enable_disable":true,
+        "schedule_deletion":true,
+        "versioning":false,
+        "physical_delete":false,
+        "update_key_metadata":true,
+        "rewrap":false,
+        "production_supported":true
+      }
+    }"#;
+    let (endpoint, _receiver, handle) =
+        start_admin_sequence_test_server(vec![("200 OK", aws_service), ("200 OK", aws_runtime)]);
+    let human = Command::new(rc_binary())
+        .args(["admin", "kms", "status", "myalias"])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .output()
+        .expect("run rc command");
+    assert!(human.status.success());
+    let text = String::from_utf8(human.stdout).expect("UTF-8 stdout");
+    assert!(text.contains("Backend:        aws"));
+    assert!(text.contains("Capabilities:"));
+    assert!(text.contains("Rewrap:             false"));
+    handle.join().expect("server finished");
+
+    // Unreadable keys are surfaced in both human and JSON output instead of silently dropped.
+    let damaged_list = r#"{
+      "success":true,
+      "message":"keys listed",
+      "keys":[],
+      "truncated":false,
+      "next_marker":null,
+      "unreadable_key_ids":["corrupt-key-a"]
+    }"#;
+    let (endpoint, _receiver, handle) =
+        start_admin_sequence_test_server(vec![("200 OK", damaged_list), ("200 OK", damaged_list)]);
+    let list_human = Command::new(rc_binary())
+        .args(["admin", "kms", "key", "list", "myalias"])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .output()
+        .expect("run rc command");
+    assert!(list_human.status.success());
+    let list_stdout = String::from_utf8(list_human.stdout).expect("UTF-8 stdout");
+    assert!(list_stdout.contains("corrupt-key-a"));
+    assert!(list_stdout.contains("unreadable"));
+    assert!(!list_stdout.contains("No KMS keys found"));
+
+    let list_json = Command::new(rc_binary())
+        .args(["--json", "admin", "kms", "key", "list", "myalias"])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .output()
+        .expect("run rc command");
+    assert!(list_json.status.success());
+    let parsed_list: Value = serde_json::from_slice(&list_json.stdout).expect("JSON stdout");
+    assert_eq!(
+        parsed_list["data"]["unreadable_key_ids"][0],
+        "corrupt-key-a"
+    );
+    assert_valid_v3(&parsed_list);
+    handle.join().expect("server finished");
+
+    // Key status --impact requests ?impact=true and validates against v3 schema.
+    let impact_body = r#"{
+      "success":true,
+      "message":"described",
+      "key_metadata":{"key_id":"key-1","key_state":"Enabled","key_usage":"EncryptDecrypt","tags":{}},
+      "impact":{
+        "key_id":"key-1",
+        "completeness":"exact",
+        "coverage":{"scanned":["bucket-default-encryption","service-default-key"],"not_scanned":["object-envelopes","in-progress-multipart-uploads"]},
+        "references":[{"kind":"bucket-default-encryption","id":"archive","detail":"bucket default SSE-KMS"}]
+      }
+    }"#;
+    let (endpoint, receiver, handle) =
+        start_admin_response_test_server("200 OK", "application/json", impact_body.to_string());
+    let impact_out = Command::new(rc_binary())
+        .args([
+            "--json", "admin", "kms", "key", "status", "myalias", "key-1", "--impact",
+        ])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .output()
+        .expect("run rc command");
+    assert!(impact_out.status.success());
+    let impact_json: Value = serde_json::from_slice(&impact_out.stdout).expect("JSON stdout");
+    assert_eq!(impact_json["data"]["impact"]["completeness"], "exact");
+    assert_valid_v3(&impact_json);
+    let captured = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("impact request");
+    assert_eq!(
+        captured.target,
+        "/rustfs/admin/v3/kms/keys/key-1?impact=true"
+    );
+    handle.join().expect("server finished");
+}
+
+#[test]
+fn kms_lifecycle_metadata_reload_clear_cache_backup_restore_and_rekey_satisfy_v3() {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+    let key_mutation = r#"{"success":true,"message":"ok","key_id":"key-1","key_metadata":{"key_id":"key-1","key_state":"Enabled","key_usage":"EncryptDecrypt","tags":{"env":"prod"}}}"#;
+    let reload_body = r#"{"success":true,"message":"reloaded","status":"Running"}"#;
+    let clear_body = r#"{"status":"success","message":"cleared"}"#;
+    let backup_status_body = r#"{
+      "service_status":"Running",
+      "backend":"local",
+      "responsibility":"full-material",
+      "export_supported":true,
+      "deployment_identity":"dep-1",
+      "backup_root":"/backups",
+      "backup_kek_configured":true,
+      "backup_kek_id":"kek-1",
+      "backup_kek_version":1,
+      "target_key_dir":"/var/lib/kms"
+    }"#;
+    let backup_create_body = r#"{
+      "backup_id":"bundle-1",
+      "snapshot_generation":7,
+      "deployment_identity":"dep-1",
+      "artifact_count":3,
+      "manifest_digest":"sha256:abc",
+      "backup_kek_id":"kek-1",
+      "backup_kek_version":1,
+      "sanitized_config_included":true
+    }"#;
+    let dry_run_body = r#"{
+      "report":{
+        "backup_id":"bundle-1",
+        "target_deployment_identity":"dep-1",
+        "blockers":[],
+        "conflicts":[],
+        "external_mismatches":[]
+      },
+      "config_comparison":null
+    }"#;
+    let restore_body = r#"{
+      "backup_id":"bundle-1",
+      "snapshot_generation":7,
+      "restored_key_ids":["key-1"],
+      "salt_restored":true,
+      "resumed":false
+    }"#;
+    let abort_body = r#"{"target_key_dir":"/var/lib/kms","aborted":true}"#;
+    let rekey_body = r#"{
+      "job_id":"job-1",
+      "state":"running",
+      "buckets":["archive"],
+      "current_bucket":"archive",
+      "scanned":4,
+      "rewrapped":2,
+      "already_current":2,
+      "not_applicable":0,
+      "failed":0
+    }"#;
+
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("200 OK", key_mutation),
+        ("200 OK", key_mutation),
+        ("200 OK", key_mutation),
+        ("200 OK", key_mutation),
+        ("200 OK", key_mutation),
+        ("200 OK", key_mutation),
+        ("200 OK", reload_body),
+        ("200 OK", clear_body),
+        ("200 OK", backup_status_body),
+        ("200 OK", backup_create_body),
+        ("200 OK", dry_run_body),
+        ("200 OK", restore_body),
+        ("200 OK", abort_body),
+        ("200 OK", rekey_body),
+        ("200 OK", rekey_body),
+        ("200 OK", rekey_body),
+    ]);
+
+    let commands: Vec<(&[&str], &str, &str)> = vec![
+        (
+            &["admin", "kms", "key", "rotate", "myalias", "key-1"],
+            "key_rotate",
+            "/rustfs/admin/v3/kms/keys/rotate",
+        ),
+        (
+            &["admin", "kms", "key", "enable", "myalias", "key-1"],
+            "key_enable",
+            "/rustfs/admin/v3/kms/keys/enable",
+        ),
+        (
+            &["admin", "kms", "key", "disable", "myalias", "key-1"],
+            "key_disable",
+            "/rustfs/admin/v3/kms/keys/disable",
+        ),
+        (
+            &[
+                "admin",
+                "kms",
+                "key",
+                "set-description",
+                "myalias",
+                "key-1",
+                "--description",
+                "Archive",
+            ],
+            "key_set_description",
+            "/rustfs/admin/v3/kms/keys/update-description",
+        ),
+        (
+            &[
+                "admin", "kms", "key", "tag", "myalias", "key-1", "--tag", "env=prod",
+            ],
+            "key_tag",
+            "/rustfs/admin/v3/kms/keys/tag",
+        ),
+        (
+            &[
+                "admin",
+                "kms",
+                "key",
+                "untag",
+                "myalias",
+                "key-1",
+                "--tag-key",
+                "env",
+            ],
+            "key_untag",
+            "/rustfs/admin/v3/kms/keys/untag",
+        ),
+        (
+            &["admin", "kms", "reload", "myalias"],
+            "reload",
+            "/rustfs/admin/v3/kms/reload",
+        ),
+        (
+            &["admin", "kms", "clear-cache", "myalias"],
+            "clear_cache",
+            "/rustfs/admin/v3/kms/clear-cache",
+        ),
+        (
+            &["admin", "kms", "backup", "status", "myalias"],
+            "backup_status",
+            "/rustfs/admin/v3/kms/backup",
+        ),
+        (
+            &[
+                "admin",
+                "kms",
+                "backup",
+                "create",
+                "myalias",
+                "--backup-id",
+                "bundle-1",
+            ],
+            "backup_create",
+            "/rustfs/admin/v3/kms/backup",
+        ),
+        (
+            &["admin", "kms", "restore", "myalias", "bundle-1"],
+            "restore_dry_run",
+            "/rustfs/admin/v3/kms/restore/dry-run",
+        ),
+        (
+            &[
+                "admin",
+                "kms",
+                "restore",
+                "myalias",
+                "bundle-1",
+                "--confirm-backup-id",
+                "bundle-1",
+                "--confirm-conflict-policy",
+                "restore-into-empty-target",
+            ],
+            "restore",
+            "/rustfs/admin/v3/kms/restore",
+        ),
+        (
+            &[
+                "admin",
+                "kms",
+                "restore",
+                "abort",
+                "myalias",
+                "--confirm-target-key-dir",
+                "/var/lib/kms",
+            ],
+            "restore_abort",
+            "/rustfs/admin/v3/kms/restore/abort",
+        ),
+        (
+            &[
+                "admin", "kms", "rekey", "start", "myalias", "--bucket", "archive",
+            ],
+            "rekey_start",
+            "/rustfs/admin/v3/kms/keys/rekey",
+        ),
+        (
+            &["admin", "kms", "rekey", "status", "myalias"],
+            "rekey_status",
+            "/rustfs/admin/v3/kms/keys/rekey/status",
+        ),
+        (
+            &["admin", "kms", "rekey", "cancel", "myalias"],
+            "rekey_cancel",
+            "/rustfs/admin/v3/kms/keys/rekey/cancel",
+        ),
+    ];
+
+    for (args, expected_operation, expected_target) in commands {
+        let output = Command::new(rc_binary())
+            .arg("--json")
+            .args(args)
+            .env("RC_CONFIG_DIR", config_dir.path())
+            .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .output()
+            .expect("run rc command");
+        assert!(
+            output.status.success(),
+            "command {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: Value = serde_json::from_slice(&output.stdout).expect("JSON stdout");
+        assert_eq!(value["data"]["operation"], expected_operation);
+        assert_valid_v3(&value);
+        let captured = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("captured request");
+        assert_eq!(captured.target, expected_target);
+    }
+    handle.join().expect("server finished");
+
+    // Safety gates: restore rejects --yes and partial confirmation; restore abort rejects missing --confirm-target-key-dir.
+    for bad_args in [
+        vec!["admin", "kms", "restore", "myalias", "bundle-1", "--yes"],
+        vec![
+            "--json",
+            "admin",
+            "kms",
+            "restore",
+            "myalias",
+            "bundle-1",
+            "--confirm-backup-id",
+            "bundle-1",
+        ],
+        vec!["--json", "admin", "kms", "restore", "abort", "myalias"],
+    ] {
+        let refused = Command::new(rc_binary())
+            .args(&bad_args)
+            .env("RC_CONFIG_DIR", config_dir.path())
+            .env(
+                "RC_HOST_myalias",
+                "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:9",
+            )
+            .output()
+            .expect("run rc command");
+        assert_eq!(
+            refused.status.code(),
+            Some(2),
+            "args {bad_args:?} must exit 2"
+        );
     }
 }
