@@ -1564,11 +1564,11 @@ fn build_replication_configuration_xml(config: &ReplicationConfiguration) -> Str
     xml.push_str(S3_REPLICATION_XML_NAMESPACE);
     xml.push_str(r#"">"#);
 
-    if !config.role.is_empty() {
-        xml.push_str("<Role>");
-        xml.push_str(&xml_escape(&config.role));
-        xml.push_str("</Role>");
-    }
+    // The schema requires the Role element even when its value is empty, which
+    // is what the console stores for role-less replication configurations.
+    xml.push_str("<Role>");
+    xml.push_str(&xml_escape(&config.role));
+    xml.push_str("</Role>");
 
     for rule in &config.rules {
         xml.push_str("<Rule>");
@@ -8696,9 +8696,32 @@ mod tests {
         };
 
         let xml = build_replication_configuration_xml(&config);
+        assert!(xml.contains("<Role></Role>"));
         assert!(xml.contains("<Filter><And><Prefix>logs/</Prefix>"));
         assert!(xml.contains("<Tag><Key>env</Key><Value>prod</Value></Tag>"));
         assert!(xml.contains("<Tag><Key>team</Key><Value>core</Value></Tag>"));
+    }
+
+    #[test]
+    fn build_replication_configuration_xml_keeps_empty_role_from_server_response() {
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ReplicationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Role></Role>
+  <Rule>
+    <ID>rule-1</ID>
+    <Priority>1</Priority>
+    <Filter><Prefix>logs/</Prefix></Filter>
+    <Status>Enabled</Status>
+    <Destination><Bucket>arn:rustfs:replication:us-east-1:123:dest</Bucket></Destination>
+    <DeleteMarkerReplication><Status>Disabled</Status></DeleteMarkerReplication>
+  </Rule>
+</ReplicationConfiguration>"#;
+
+        let mut config = parse_replication_configuration_xml(body).expect("parse replication xml");
+        config.rules[0].status = rc_core::ReplicationRuleStatus::Disabled;
+        let xml = build_replication_configuration_xml(&config);
+        assert!(xml.contains("<Role></Role>"));
+        assert!(xml.contains("<Status>Disabled</Status>"));
     }
 
     #[test]
