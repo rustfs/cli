@@ -582,7 +582,15 @@ part size to stay within the limit and reject objects that cannot fit the
 part-size bounds before creating an upload. Resume layouts that exceed the
 current limit must be restarted; existing upload parts are never rechunked.
 
-Configuration file is located at `~/.config/rc/config.toml`:
+The configuration file is `config.toml` inside the user configuration directory:
+
+| Platform | Default path |
+|----------|--------------|
+| Linux | `$XDG_CONFIG_HOME/rc/config.toml`, or `~/.config/rc/config.toml` when `XDG_CONFIG_HOME` is unset |
+| macOS | `~/Library/Application Support/rc/config.toml` |
+| Windows | `%APPDATA%\rc\config.toml` |
+
+Set `RC_CONFIG_DIR` to override the configuration directory; for example, `RC_CONFIG_DIR=/etc/rc` reads `/etc/rc/config.toml`.
 
 ```toml
 schema_version = 1
