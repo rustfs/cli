@@ -31,9 +31,26 @@ struct ActivePool {
     narrow_from: Option<usize>,
 }
 
+impl ActivePool {
+    fn lookup(&self, size: usize, requested: usize) -> (usize, Option<Arc<Pool>>) {
+        let capacity = if self.narrow_from.is_some_and(|limit| size >= limit) {
+            WINDOWS_PER_POOL
+        } else {
+            requested
+        };
+        let compatible = self
+            .pool
+            .as_ref()
+            .filter(|pool| pool.size >= size && *pool.lost.borrow() < pool.capacity)
+            .cloned();
+        (capacity, compatible)
+    }
+}
+
 pub(crate) struct Pools {
     backend: RdmaBackend,
-    active: AsyncMutex<ActivePool>,
+    active: Arc<AsyncMutex<ActivePool>>,
+    registration: Arc<AsyncMutex<()>>,
     ordinary_windows: Arc<Semaphore>,
 }
 
@@ -47,7 +64,8 @@ impl Pools {
     pub(crate) fn new(backend: RdmaBackend) -> Self {
         Self {
             backend,
-            active: AsyncMutex::default(),
+            active: Arc::default(),
+            registration: Arc::default(),
             ordinary_windows: Arc::new(Semaphore::new(WINDOWS_PER_POOL)),
         }
     }
@@ -75,7 +93,7 @@ impl Pools {
         required: u64,
         capacity: usize,
         mut wait: Duration,
-        open: fn(RdmaBackend, usize, usize, Budget) -> Result<Arc<Pool>>,
+        open: impl Fn(RdmaBackend, usize, usize, Budget) -> Result<Arc<Pool>> + Clone + Send + 'static,
     ) -> Result<Window> {
         let size = window_size(required);
         let ordinary = if self.backend == RdmaBackend::Nixl && capacity == WINDOWS_PER_POOL {
@@ -90,60 +108,68 @@ impl Pools {
             None
         };
         loop {
-            let pool = {
-                let mut active = self.active.lock().await;
-                let capacity = if active.narrow_from.is_some_and(|limit| size >= limit) {
-                    WINDOWS_PER_POOL
-                } else {
-                    capacity
-                };
-                let compatible = active
-                    .pool
-                    .as_ref()
-                    .filter(|pool| pool.size >= size && *pool.lost.borrow() < pool.capacity)
-                    .cloned();
-                if let Some(pool) = compatible.as_ref().filter(|pool| pool.capacity >= capacity) {
-                    pool.clone()
-                } else if let Ok(permit) = AGENTS.try_acquire() {
-                    let backend = self.backend;
-                    let (opened, wide_failed) = tokio::task::spawn_blocking(move || {
-                        let budget = Arc::new(permit);
-                        match open(backend, size, capacity, budget.clone()) {
-                            Err(wide) if capacity > WINDOWS_PER_POOL => {
-                                let narrow = match compatible {
-                                    Some(pool) => Ok(pool),
-                                    None => open(backend, size, WINDOWS_PER_POOL, budget).map_err(|narrow| {
-                                        Error::General(format!("Could not register four RDMA windows ({wide}) or two ({narrow})"))
-                                    }),
-                                };
-                                (narrow, true)
-                            }
-                            result => (result, false),
-                        }
-                    })
-                    .await
-                    .map_err(|_| Error::General("RDMA registration was interrupted".into()))?;
-                    if wide_failed {
-                        active.narrow_from =
-                            Some(active.narrow_from.map_or(size, |limit| limit.min(size)));
-                    }
-                    let pool = opened?;
-                    active.pool = Some(pool.clone());
-                    pool
-                } else if let Some(pool) = compatible {
-                    // A wider read registration is optional when the process already owns eight.
-                    pool.clone()
-                } else {
-                    return Err(Error::General(
-                        "RDMA registered memory budget exhausted".into(),
-                    ));
-                }
+            let (needed, compatible) = self.active.lock().await.lookup(size, capacity);
+            let pool = match compatible {
+                Some(pool) if pool.capacity >= needed => pool,
+                _ => self.register_pool(size, capacity, open.clone()).await?,
             };
             if let Some(mut window) = pool.reserve(wait).await? {
                 window._ordinary = ordinary;
                 return Ok(window);
             }
         }
+    }
+
+    async fn register_pool(
+        &self,
+        size: usize,
+        requested: usize,
+        open: impl Fn(RdmaBackend, usize, usize, Budget) -> Result<Arc<Pool>> + Send + 'static,
+    ) -> Result<Arc<Pool>> {
+        // Only registrations queue here. Compatible traffic keeps using the active pool.
+        let registration = self.registration.clone().lock_owned().await;
+        let (capacity, compatible) = self.active.lock().await.lookup(size, requested);
+        if let Some(pool) = compatible.as_ref().filter(|pool| pool.capacity >= capacity) {
+            return Ok(pool.clone());
+        }
+        let Ok(permit) = AGENTS.try_acquire() else {
+            return compatible
+                .ok_or_else(|| Error::General("RDMA registered memory budget exhausted".into()));
+        };
+
+        let backend = self.backend;
+        let active = self.active.clone();
+        tokio::task::spawn_blocking(move || {
+            // A cancelled waiter cannot stop native registration. Publish its result
+            // before allowing another caller to register the same windows.
+            let _registration = registration;
+            let budget = Arc::new(permit);
+            let (opened, wide_failed) = match open(backend, size, capacity, budget.clone()) {
+                Err(wide) if capacity > WINDOWS_PER_POOL => {
+                    let narrow = match compatible {
+                        Some(pool) => Ok(pool),
+                        None => open(backend, size, WINDOWS_PER_POOL, budget).map_err(|narrow| {
+                            Error::General(format!(
+                                "Could not register four RDMA windows ({wide}) or two ({narrow})"
+                            ))
+                        }),
+                    };
+                    (narrow, true)
+                }
+                result => (result, false),
+            };
+            let mut state = active.blocking_lock();
+            if wide_failed {
+                state.narrow_from = Some(state.narrow_from.map_or(size, |limit| limit.min(size)));
+            }
+            let pool = opened?;
+            let previous = state.pool.replace(pool.clone());
+            drop(state);
+            drop(previous);
+            Ok(pool)
+        })
+        .await
+        .map_err(|_| Error::General("RDMA registration was interrupted".into()))?
     }
 }
 
@@ -359,6 +385,77 @@ mod tests {
         assert!(smaller.is_err());
         assert_eq!(*OPENS.lock().unwrap(), [4, 2, 2, 2, 4, 2]);
         assert!(pools.active.lock().await.pool.is_none());
+    }
+
+    #[cfg(feature = "nixl")]
+    #[tokio::test]
+    async fn ordinary_requests_progress_during_a_parked_upgrade() {
+        let _guard = NATIVE_TEST_LOCK.lock().await;
+        let size = 4 << 20;
+        for (fail, cancel) in [(false, false), (true, false), (false, true)] {
+            let pools = Arc::new(Pools::new(RdmaBackend::Nixl));
+            let original = pools.reserve(size).await.unwrap().pool.clone();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let gate = Arc::new(Mutex::new(Some((started, resume))));
+            let worker = pools.clone();
+            let upgrade = tokio::spawn(async move {
+                worker
+                    .reserve_with_capacity(
+                        size,
+                        4,
+                        WINDOW_WAIT,
+                        move |backend, bytes, count, budget| {
+                            assert_eq!(count, 4);
+                            let (started, resume) =
+                                gate.lock().unwrap().take().expect("single upgrade");
+                            started.send(()).unwrap();
+                            resume.recv_timeout(WINDOW_WAIT).unwrap();
+                            if fail {
+                                return Err(Error::General("simulated registration limit".into()));
+                            }
+                            Pool::open(backend, bytes, count, budget)
+                        },
+                    )
+                    .await
+            });
+            ready.await.unwrap();
+            let upgrade = if cancel {
+                upgrade.abort();
+                assert!(matches!(upgrade.await, Err(error) if error.is_cancelled()));
+                None
+            } else {
+                Some(upgrade)
+            };
+            let (upload, range) = tokio::time::timeout(Duration::from_secs(5), async {
+                let upload = pools.reserve(size).await.unwrap();
+                let range = pools.reserve_read(size, size * 2).await.unwrap();
+                (upload, range)
+            })
+            .await
+            .expect("idle windows must remain usable before registration resumes");
+            assert!(Arc::ptr_eq(&original, &upload.pool));
+            assert!(Arc::ptr_eq(&original, &range.pool));
+            drop((upload, range));
+
+            // A second full GET must wait for this registration even if its caller cancelled.
+            let next = pools.reserve_with_capacity(size, 4, WINDOW_WAIT, |_, _, _, _| {
+                panic!("duplicate registration")
+            });
+            tokio::pin!(next);
+            tokio::select! {
+                biased;
+                _ = &mut next => panic!("upgrade is still parked"),
+                _ = std::future::ready(()) => {}
+            }
+            release.send(()).unwrap();
+            let next = next.await.unwrap();
+            if let Some(first) = upgrade {
+                assert!(Arc::ptr_eq(&first.await.unwrap().unwrap().pool, &next.pool));
+            }
+            assert_eq!(next.pool.capacity, if fail { 2 } else { 4 });
+            assert_eq!(Arc::ptr_eq(&original, &next.pool), fail);
+        }
     }
 
     #[cfg(feature = "nixl")]
