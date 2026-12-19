@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "S3 SDK adapter for rustfs-cli"
 keywords = ["s3", "aws", "storage", "object-storage"]
 categories = ["filesystem", "api-bindings"]
@@ -21,7 +20,7 @@ aws-config.workspace = true
 aws-credential-types.workspace = true
 aws-smithy-types.workspace = true
 aws-smithy-runtime-api.workspace = true
-aws-smithy-checksums = "0.65.1"
+aws-smithy-checksums = "0.65.2"
 
 # Async
 tokio.workspace = true
@@ -30,7 +29,6 @@ async-trait.workspace = true
 
 # Error handling
 thiserror.workspace = true
-anyhow.workspace = true
 
 # Logging
 tracing.workspace = true
@@ -44,6 +42,7 @@ zeroize.workspace = true
 
 # HTTP client for Admin API
 reqwest.workspace = true
+webpki-root-certs.workspace = true
 aws-sigv4.workspace = true
 http.workspace = true
 http-body.workspace = true

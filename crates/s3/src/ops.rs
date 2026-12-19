@@ -93,6 +93,8 @@ struct DataUsageInfo {
     #[serde(default)]
     usage_snapshot_admin_projection: bool,
     #[serde(default)]
+    observed_buckets: HashMap<String, serde_json::Value>,
+    #[serde(default)]
     initial_scan_progress: HashMap<String, serde_json::Value>,
     #[serde(default)]
     unmeasured_buckets: Vec<String>,
@@ -150,6 +152,9 @@ impl RustfsTimestamp {
                 secs_since_epoch,
                 nanos_since_epoch,
             } => {
+                if nanos_since_epoch >= 1_000_000_000 {
+                    return None;
+                }
                 let seconds = i64::try_from(secs_since_epoch).ok()?;
                 let nanoseconds = i128::from(seconds)
                     .checked_mul(1_000_000_000)?
@@ -236,6 +241,7 @@ fn snapshot_report(response: DataUsageInfo) -> Result<UsageReport> {
     buckets.sort_by(|left, right| left.name.cmp(&right.name));
 
     let mut report = UsageReport {
+        observed_statistics: Default::default(),
         initial_statistics: Default::default(),
         bucket_snapshot_at,
         unmeasured_buckets: Vec::new(),
@@ -256,8 +262,26 @@ fn snapshot_report(response: DataUsageInfo) -> Result<UsageReport> {
         failures: Vec::new(),
     };
     if response.snapshot_view {
-        for (name, value) in response.initial_scan_progress {
+        for (name, value) in response.observed_buckets {
             if name.is_empty() || completed_names.contains(&name) {
+                continue;
+            }
+            unmeasured.insert(name.clone());
+            let Ok(observed) = serde_json::from_value::<ObservedBucket>(value) else {
+                continue;
+            };
+            let Some(timestamp) = observed.completed_at.into_timestamp() else {
+                continue;
+            };
+            unmeasured.remove(&name);
+            report.observed_statistics.insert(name.clone(), timestamp);
+            report.push_bucket(estimated_bucket(name, observed.objects, observed.size));
+        }
+        for (name, value) in response.initial_scan_progress {
+            if name.is_empty()
+                || completed_names.contains(&name)
+                || report.observed_statistics.contains_key(&name)
+            {
                 continue;
             }
             // A named scan remains pending when its numeric progress is invalid.
@@ -285,17 +309,11 @@ fn snapshot_report(response: DataUsageInfo) -> Result<UsageReport> {
             };
             report.initial_statistics.insert(name.clone(), timestamp);
             unmeasured.remove(&name);
-            report.push_bucket(UsageBucket {
-                name,
-                total_bytes: size,
-                object_count: objects,
-                version_count: None,
-                delete_marker_count: None,
-                incomplete_upload_count: None,
-                incomplete_upload_bytes: None,
-            });
+            report.push_bucket(estimated_bucket(name, objects, size));
         }
-        report.partial = !report.initial_statistics.is_empty() || !unmeasured.is_empty();
+        report.partial = !report.observed_statistics.is_empty()
+            || !report.initial_statistics.is_empty()
+            || !unmeasured.is_empty();
         if !report.initial_statistics.is_empty() {
             report.version_count = None;
             report.delete_marker_count = None;
@@ -306,6 +324,25 @@ fn snapshot_report(response: DataUsageInfo) -> Result<UsageReport> {
     report.unmeasured_buckets.sort();
     report.partial |= !report.unmeasured_buckets.is_empty();
     Ok(report)
+}
+
+fn estimated_bucket(name: String, objects: u64, size: u64) -> UsageBucket {
+    UsageBucket {
+        name,
+        total_bytes: size,
+        object_count: objects,
+        version_count: None,
+        delete_marker_count: None,
+        incomplete_upload_count: None,
+        incomplete_upload_bytes: None,
+    }
+}
+
+#[derive(Deserialize)]
+struct ObservedBucket {
+    objects: u64,
+    size: u64,
+    completed_at: RustfsTimestamp,
 }
 
 #[derive(Deserialize)]
@@ -621,6 +658,73 @@ mod tests {
     use rc_core::Alias;
 
     use super::*;
+
+    #[test]
+    fn observations_fill_unmeasured_rows_without_changing_certified_totals() {
+        let report = snapshot_report(
+            serde_json::from_value(serde_json::json!({
+                "snapshot_view": true,
+                "buckets_usage": {"cold": {"objects_count": 2, "size": 19}},
+                "unmeasured_buckets": ["hot", "empty-progress"],
+                "observed_buckets": {
+                    "hot": {"objects": 5, "size": 72, "completed_at": "2026-12-01T09:00:00Z"},
+                    "cold": {"objects": 10, "size": 99, "completed_at": "2026-12-01T09:00:00Z"},
+                    "empty-progress": {"objects": 0, "completed_at": "invalid"}
+                },
+                "initial_scan_progress": {"hot": {"stage":"scanning","updated_at":1000,
+                    "objects":1,"size":7,"sources_observed":1,"sources_total":1}}
+            }))
+            .expect("snapshot payload"),
+        )
+        .expect("valid response");
+        let hot = report
+            .buckets
+            .iter()
+            .find(|bucket| bucket.name == "hot")
+            .expect("hot observation");
+        assert_eq!((hot.object_count, hot.total_bytes), (5, 72));
+        assert_eq!((hot.version_count, hot.delete_marker_count), (None, None));
+        assert_eq!((report.object_count, report.total_bytes), (2, 19));
+        assert!(report.partial);
+        assert!(report.initial_statistics.is_empty());
+        assert_eq!(report.unmeasured_buckets, ["empty-progress"]);
+        let json = serde_json::to_value(report).expect("serialize usage provenance");
+        assert_eq!(
+            json["observed_statistics"],
+            serde_json::json!({"hot":"2026-12-01T09:00:00Z"})
+        );
+    }
+
+    #[test]
+    fn observations_require_a_strict_view_and_a_valid_measurement_time() {
+        for strict in [false, true] {
+            let payload = serde_json::json!({
+                "snapshot_view": strict,
+                "observed_buckets": {
+                    "empty": {"objects":0, "size":0, "completed_at":{"secs_since_epoch":30,"nanos_since_epoch":0}},
+                    "in-progress": {"objects":9, "size":99, "completed_at":{"secs_since_epoch":30,"nanos_since_epoch":1_000_000_000}}
+                },
+                "initial_scan_progress":{"in-progress":{"stage":"scanning","updated_at":1000,
+                    "objects":1,"size":7,"sources_observed":1,"sources_total":1}}
+            });
+            let report = snapshot_report(serde_json::from_value(payload).unwrap()).unwrap();
+            if strict {
+                assert_eq!(
+                    report.observed_statistics.keys().collect::<Vec<_>>(),
+                    ["empty"]
+                );
+                assert_eq!(
+                    report.initial_statistics.keys().collect::<Vec<_>>(),
+                    ["in-progress"]
+                );
+                assert_eq!(report.buckets.len(), 2);
+                assert_eq!((report.object_count, report.total_bytes), (1, 7));
+            } else {
+                assert!(report.observed_statistics.is_empty());
+                assert!(report.buckets.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn initial_snapshot_rows_are_explicit_partial_and_complete_rows_win() {

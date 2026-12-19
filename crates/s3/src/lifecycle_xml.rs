@@ -221,13 +221,12 @@ fn validate_lifecycle_root(body: &str) -> Result<()> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
-                let root = element.local_name();
-                if root.as_ref() == b"LifecycleConfiguration" {
+                let root = element.local_name().into_inner();
+                if root == "LifecycleConfiguration" {
                     return Ok(());
                 }
                 return Err(Error::General(format!(
-                    "unexpected lifecycle root '{}', expected 'LifecycleConfiguration'",
-                    String::from_utf8_lossy(root.as_ref())
+                    "unexpected lifecycle root '{root}', expected 'LifecycleConfiguration'"
                 )));
             }
             Ok(Event::Eof) => {

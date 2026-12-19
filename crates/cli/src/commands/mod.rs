@@ -1157,8 +1157,8 @@ mod tests {
                 bucket::BucketCommands::Lifecycle(ilm::IlmArgs {
                     command: ilm::IlmCommands::Rule(ilm::rule::RuleCommands::List(arg)),
                 }) => {
-                    assert_eq!(arg.path, "local/my-bucket");
-                    assert!(!arg.force);
+                    assert_eq!(arg.bucket.path, "local/my-bucket");
+                    assert!(!arg.bucket.force);
                 }
                 other => panic!(
                     "expected bucket lifecycle rule list command, got {:?}",

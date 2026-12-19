@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Core library for rustfs-cli S3 CLI client"
 keywords = ["s3", "storage", "object-storage"]
 categories = ["filesystem"]
@@ -24,7 +23,6 @@ toml.workspace = true
 
 # Error handling
 thiserror.workspace = true
-anyhow.workspace = true
 
 # Logging
 tracing.workspace = true
@@ -42,7 +40,6 @@ zeroize.workspace = true
 getrandom.workspace = true
 aes-gcm.workspace = true
 rsa.workspace = true
-rand.workspace = true
 tar.workspace = true
 sha2.workspace = true
 hex.workspace = true

@@ -246,6 +246,19 @@ impl ReqwestConnector {
     }
 }
 
+pub(crate) fn with_bundled_tls_roots(
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::ClientBuilder> {
+    // Reqwest uses the system verifier. Add the Mozilla roots retained by
+    // the previous client so trust does not depend solely on the host store.
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|cert| reqwest::Certificate::from_der(cert))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| Error::Network(format!("Failed to load bundled TLS roots: {e}")))?;
+    Ok(builder.tls_certs_merge(roots))
+}
+
 async fn build_reqwest_client(
     insecure: bool,
     ca_bundle: Option<&str>,
@@ -256,8 +269,8 @@ async fn build_reqwest_client(
     // NOTE: When `insecure = true`, `danger_accept_invalid_certs` disables all TLS
     // certificate verification. Any CA bundle provided will still be added to the
     // trust store but is rendered ineffective for this connection.
-    let mut builder = reqwest::Client::builder()
-        .danger_accept_invalid_certs(insecure)
+    let mut builder = with_bundled_tls_roots(reqwest::Client::builder())?
+        .tls_danger_accept_invalid_certs(insecure)
         .redirect(reqwest::redirect::Policy::none());
 
     if let Some(timeout) = timeout {
@@ -272,7 +285,7 @@ async fn build_reqwest_client(
         })?;
         let cert = reqwest::Certificate::from_pem(&pem)
             .map_err(|e| Error::Network(format!("Invalid CA bundle '{bundle_path}': {e}")))?;
-        builder = builder.add_root_certificate(cert);
+        builder = builder.tls_certs_merge([cert]);
     }
 
     if let (Some(cert_path), Some(key_path)) = (client_cert, client_key) {
@@ -288,7 +301,7 @@ async fn build_reqwest_client(
         identity_pem.extend_from_slice(&key_pem);
         let identity = reqwest::Identity::from_pem(&identity_pem)
             .map_err(|e| Error::Network(format!("Invalid client certificate/key identity: {e}")))?;
-        builder = builder.use_rustls_tls().identity(identity);
+        builder = builder.identity(identity);
     }
 
     let client = builder

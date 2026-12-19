@@ -151,8 +151,8 @@ pub use site::{
 pub use tier::{
     ManualTransitionJobResponse, ManualTransitionQueueSnapshot, ManualTransitionRunReport,
     ManualTransitionRunRequest, ManualTransitionRunResponse, TierAliyun, TierAzure, TierConfig,
-    TierCreds, TierGCS, TierHuaweicloud, TierMinIO, TierR2, TierRustFS, TierS3, TierTencent,
-    TierType,
+    TierCreds, TierGCS, TierHuaweicloud, TierMinIO, TierMutationStatus, TierR2, TierRustFS, TierS3,
+    TierTencent, TierType,
 };
 pub use types::{
     AccessKeyDetails, AccessKeyInfo, BucketQuota, CreateServiceAccountRequest, Group, GroupStatus,
@@ -332,8 +332,8 @@ pub trait AdminApi: Send + Sync {
     /// List all configured storage tiers
     async fn list_tiers(&self) -> Result<Vec<TierConfig>>;
 
-    /// Get tier statistics
-    async fn tier_stats(&self) -> Result<serde_json::Value>;
+    /// Get tier statistics (optionally filtered by tier name)
+    async fn tier_stats(&self, tier: Option<&str>) -> Result<serde_json::Value>;
 
     /// Add a new storage tier
     async fn add_tier(&self, config: TierConfig) -> Result<()>;
@@ -343,6 +343,20 @@ pub trait AdminApi: Send + Sync {
 
     /// Remove a storage tier
     async fn remove_tier(&self, name: &str, force: bool) -> Result<()>;
+
+    /// Query the active tier mutation or a specific mutation, including retained terminal status.
+    async fn tier_mutation_status(
+        &self,
+        name: &str,
+        mutation_id: Option<&str>,
+    ) -> Result<TierMutationStatus>;
+
+    /// Request cancellation of a specific tier mutation by its non-nil UUID.
+    async fn cancel_tier_mutation(
+        &self,
+        name: &str,
+        mutation_id: &str,
+    ) -> Result<TierMutationStatus>;
 
     /// Run bounded manual lifecycle transition evaluation for a bucket scope.
     async fn run_manual_transition(

@@ -17,6 +17,7 @@ use aws_sigv4::http_request::{
 use aws_sigv4::sign::v4;
 use bytes::Bytes;
 use futures::StreamExt;
+use rc_core::admin::recovery::validate_recovery_uuid;
 use rc_core::admin::{
     AccessKeyInfo, AccessKeyKind, AccessKeyProvider, AccessKeyRecord, AccountApi, AccountInfo,
     AccountMfaApi, AdminApi, BackgroundHealCoverage, BucketMetadataApi, BucketMetadataArchive,
@@ -57,11 +58,16 @@ use rc_core::admin::{
     SiteReplicationRepairApi, SiteReplicationRepairCapabilityContract,
     SiteReplicationRepairOperationStatus, SiteReplicationRepairPreflight,
     SiteReplicationRepairRequest, SiteReplicationResyncOperation, SiteReplicationResyncStatus,
-    SiteStatusOptions, StorageInfo, UpdateGroupMembersRequest, UpdateServiceAccountRequest, User,
-    UserCredentialApi, UserMfaStatus, UserStatus,
+    SiteStatusOptions, StorageInfo, TierMutationStatus, UpdateGroupMembersRequest,
+    UpdateServiceAccountRequest, User, UserCredentialApi, UserMfaStatus, UserStatus,
+};
+use rc_core::lifecycle::{
+    HOURLY_LIFECYCLE_VERSION, HourlyLifecycleConfiguration, HourlyLifecycleRule,
 };
 use rc_core::{Alias, Error, Result};
-use reqwest::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{
+    CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, IF_MATCH,
+};
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -283,10 +289,8 @@ impl AdminClient {
     }
 
     fn with_builder(alias: &Alias, builder: reqwest::ClientBuilder) -> Result<Self> {
-        let mut builder = builder
-            .danger_accept_invalid_certs(alias.insecure)
-            .tls_built_in_native_certs(true)
-            .tls_built_in_webpki_certs(true)
+        let mut builder = crate::client::with_bundled_tls_roots(builder)?
+            .tls_danger_accept_invalid_certs(alias.insecure)
             .redirect(reqwest::redirect::Policy::none());
 
         if let Some(timeout) = &alias.timeout {
@@ -311,9 +315,7 @@ impl AdminClient {
                     "Invalid CA bundle '{bundle_path}': no certificates found"
                 )));
             }
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
-            }
+            builder = builder.tls_certs_merge(certs);
             Some(pem)
         } else {
             None
@@ -336,7 +338,7 @@ impl AdminClient {
             let identity = reqwest::Identity::from_pem(&identity_pem).map_err(|e| {
                 Error::Network(format!("Invalid client certificate/key identity: {e}"))
             })?;
-            builder = builder.use_rustls_tls().identity(identity);
+            builder = builder.identity(identity);
             Some((cert_pem, key_pem))
         } else {
             None
@@ -376,6 +378,87 @@ impl AdminClient {
 
     fn admin_v4_url(&self, path: &str) -> String {
         format!("{}/rustfs/admin/v4{}", self.endpoint, path)
+    }
+
+    /// Read a bucket's hourly rules and revision, including an empty configuration.
+    pub async fn get_hourly_lifecycle(&self, bucket: &str) -> Result<HourlyLifecycleConfiguration> {
+        self.hourly_lifecycle_request(Method::GET, bucket, &[], None)
+            .await
+    }
+
+    /// Replace hourly rules if the read revision still matches the server.
+    pub async fn put_hourly_lifecycle(
+        &self,
+        bucket: &str,
+        revision: &str,
+        rules: &[HourlyLifecycleRule],
+    ) -> Result<()> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "version": HOURLY_LIFECYCLE_VERSION,
+            "rules": rules,
+        }))?;
+        self.hourly_lifecycle_request(Method::PUT, bucket, &body, Some(revision))
+            .await?;
+        Ok(())
+    }
+
+    async fn hourly_lifecycle_request(
+        &self,
+        method: Method,
+        bucket: &str,
+        body: &[u8],
+        revision: Option<&str>,
+    ) -> Result<HourlyLifecycleConfiguration> {
+        let url = self.admin_v4_url(&format!(
+            "/buckets/{}/lifecycle/hourly",
+            urlencoding::encode(bucket),
+        ));
+        let mut headers = self.request_headers(body)?;
+        if let Some(revision) = revision {
+            let condition = HeaderValue::from_str(&format!("\"{revision}\""))
+                .map_err(|_| Error::General("Invalid hourly lifecycle revision".into()))?;
+            headers.insert(IF_MATCH, condition);
+        }
+        let headers = self.sign_request(&method, &url, &headers, body).await?;
+        let mut request = self.http_client.request(method, &url).headers(headers);
+        if !body.is_empty() {
+            request = request.body(body.to_vec());
+        }
+
+        let response = request
+            .send()
+            .await
+            .map_err(|error| Error::Network(format!("Hourly lifecycle request failed: {error}")))?;
+        let status = response.status();
+        let body =
+            read_bounded_response_body(response, 1024 * 1024, "Hourly lifecycle response").await?;
+        if !status.is_success() {
+            return Err(match status {
+                StatusCode::UPGRADE_REQUIRED if body.is_empty() => Error::UnsupportedFeature(
+                    "Hourly lifecycle requires a newer RustFS server".into(),
+                ),
+                StatusCode::PRECONDITION_FAILED => Error::Conflict(
+                    "Hourly lifecycle rules changed. Read the latest rules and retry".into(),
+                ),
+                _ => self.map_error(status, &String::from_utf8_lossy(&body)),
+            });
+        }
+        let config: HourlyLifecycleConfiguration = serde_json::from_slice(&body)?;
+        if config.version != HOURLY_LIFECYCLE_VERSION {
+            return Err(Error::UnsupportedFeature(format!(
+                "Hourly lifecycle format version {}",
+                config.version
+            )));
+        }
+        if config.revision.is_empty()
+            || !config
+                .revision
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(Error::General("Invalid hourly lifecycle revision".into()));
+        }
+        Ok(config)
     }
 
     pub(crate) const fn http_client(&self) -> &Client {
@@ -504,6 +587,34 @@ impl AdminClient {
     ) -> Result<T> {
         self.request_url(method, self.admin_url(path), query, body)
             .await
+    }
+
+    async fn tier_mutation_request(
+        &self,
+        method: Method,
+        tier: &str,
+        mutation_id: Option<&str>,
+    ) -> Result<TierMutationStatus> {
+        let encoded_tier = urlencoding::encode(tier);
+        let path = if let Some(id) = mutation_id {
+            validate_recovery_uuid(id)?;
+            format!("/tier/{encoded_tier}/mutations/{id}")
+        } else {
+            format!("/tier/{encoded_tier}/mutation")
+        };
+        let status: TierMutationStatus = self
+            .request_bounded_json_url(method, self.admin_url(&path))
+            .await?;
+        validate_recovery_uuid(&status.mutation_id)
+            .map_err(|_| Error::General("server returned an invalid tier mutation ID".into()))?;
+        if status.tier != tier
+            || mutation_id.is_some_and(|id| !status.mutation_id.eq_ignore_ascii_case(id))
+        {
+            return Err(Error::General(
+                "server returned status for a different tier mutation".into(),
+            ));
+        }
+        Ok(status)
     }
 
     async fn request_v4<T: for<'de> Deserialize<'de>>(
@@ -2261,7 +2372,7 @@ fn rustfs_heal_body(request: &HealStartRequest) -> Result<Vec<u8>> {
 }
 
 fn rustfs_heal_start_body(request: &HealStartRequest) -> Result<Vec<u8>> {
-    let recursive = request
+    let root = request
         .bucket
         .as_deref()
         .is_none_or(|bucket| bucket.is_empty())
@@ -2269,6 +2380,7 @@ fn rustfs_heal_start_body(request: &HealStartRequest) -> Result<Vec<u8>> {
             .prefix
             .as_deref()
             .is_none_or(|prefix| prefix.is_empty());
+    let recursive = root || request.recursive;
     serde_json::to_vec(&RustfsHealOptions::from_request(request, recursive)).map_err(Error::Json)
 }
 
@@ -5441,8 +5553,15 @@ impl AdminApi for AdminClient {
         self.request(Method::GET, "/tier", None, None).await
     }
 
-    async fn tier_stats(&self) -> Result<serde_json::Value> {
-        self.request(Method::GET, "/tier-stats", None, None).await
+    async fn tier_stats(&self, tier: Option<&str>) -> Result<serde_json::Value> {
+        let query = tier.map(|name| [("tier", name)]);
+        self.request(
+            Method::GET,
+            "/tier-stats",
+            query.as_ref().map(|q| q.as_slice()),
+            None,
+        )
+        .await
     }
 
     async fn add_tier(&self, config: rc_core::admin::TierConfig) -> Result<()> {
@@ -5468,6 +5587,24 @@ impl AdminApi for AdminClient {
             self.request_no_response(Method::DELETE, &path, None, None)
                 .await
         }
+    }
+
+    async fn tier_mutation_status(
+        &self,
+        name: &str,
+        mutation_id: Option<&str>,
+    ) -> Result<TierMutationStatus> {
+        self.tier_mutation_request(Method::GET, name, mutation_id)
+            .await
+    }
+
+    async fn cancel_tier_mutation(
+        &self,
+        name: &str,
+        mutation_id: &str,
+    ) -> Result<TierMutationStatus> {
+        self.tier_mutation_request(Method::DELETE, name, Some(mutation_id))
+            .await
     }
 
     async fn run_manual_transition(
@@ -6261,7 +6398,8 @@ mod tests {
             "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
             hex::encode(Sha256::digest(canonical_request.as_bytes()))
         );
-        let key = v4::generate_signing_key("secret", midnight.into(), "us-east-1", "s3");
+        let midnight = SystemTime::try_from(midnight).expect("convert fixed timestamp");
+        let key = v4::generate_signing_key("secret", midnight, "us-east-1", "s3");
         let signature = v4::calculate_signature(key, to_sign.as_bytes());
         assert_eq!(
             headers["authorization"],
@@ -8379,6 +8517,7 @@ mod tests {
             remove: true,
             recreate: true,
             dry_run: true,
+            ..Default::default()
         };
 
         client
@@ -8418,6 +8557,7 @@ mod tests {
             remove: true,
             recreate: true,
             dry_run: true,
+            ..Default::default()
         };
 
         let status = client

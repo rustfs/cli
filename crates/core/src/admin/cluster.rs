@@ -489,9 +489,13 @@ pub struct HealStartRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket: Option<String>,
 
-    /// Object prefix to heal
+    /// Exact object key, or an object prefix for a recursive heal
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
+
+    /// Heal every key beginning with the specified prefix
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive: bool,
 
     /// Scan mode
     #[serde(default)]
@@ -1109,6 +1113,7 @@ mod tests {
         let req = HealStartRequest::default();
         assert!(req.bucket.is_none());
         assert!(req.prefix.is_none());
+        assert!(!req.recursive);
         assert_eq!(req.scan_mode, HealScanMode::Normal);
         assert!(!req.remove);
         assert!(!req.dry_run);

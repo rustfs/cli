@@ -48,6 +48,37 @@ impl AdminClient {
             .map_err(|_| Error::General("invalid recovery response format".into()))
     }
 
+    async fn mrf_page(
+        &self,
+        active: bool,
+        cursor: Option<&str>,
+        limit: u16,
+    ) -> Result<MrfObservation> {
+        if !(1..=256).contains(&limit) {
+            return Err(Error::InvalidPath("MRF page limit must be 1..256".into()));
+        }
+        let limit = limit.to_string();
+        let mut query = vec![("limit", limit.as_str())];
+        if active {
+            query.push(("view", "active"));
+        }
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor));
+        }
+        observation(
+            self.recovery_json(
+                Method::GET,
+                true,
+                &format!("{MRF_ROOT}/responsibilities"),
+                &query,
+                None,
+            )
+            .await?,
+            "list",
+            None,
+        )
+    }
+
     fn map_recovery_error(&self, status: reqwest::StatusCode, body: &str) -> Error {
         use reqwest::StatusCode;
         let code = super::parse_admin_error(body).and_then(|error| error.code);
@@ -59,16 +90,6 @@ impl AdminClient {
             StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => Error::Conflict("job, target, or bucket identity changed; inspect the saved job".into()),
             _ => Error::Network(format!("recovery request failed with HTTP {}; inspect the same responsibility or job before retrying a mutation", status.as_u16())),
         }
-    }
-}
-
-fn node_id(value: &str) -> Result<()> {
-    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Ok(())
-    } else {
-        Err(Error::InvalidPath(
-            "nodeId must come from an MRF observation".into(),
-        ))
     }
 }
 
@@ -93,7 +114,7 @@ fn observation(
         || value
             .nodes
             .iter()
-            .any(|node| node_id(&node.node_id).is_err() || !seen.insert(&node.node_id))
+            .any(|node| validate_mrf_node_id(&node.node_id).is_err() || !seen.insert(&node.node_id))
         || target.is_some_and(|(node, _)| value.nodes.len() != 1 || value.nodes[0].node_id != node)
     {
         return Err(Error::General("invalid MRF node coverage".into()));
@@ -112,9 +133,45 @@ fn observation(
             }
             (Some(MrfReply::Get { observation }), "get") => {
                 observation.contract_version == 1
+                    && observation.revision.as_deref().is_none_or(|revision| {
+                        observation.responsibility.is_some()
+                            && validate_mrf_revision(revision).is_ok()
+                    })
                     && observation.responsibility.as_ref().is_none_or(|row| {
                         target.is_some_and(|(_, id)| row.responsibility_id.eq_ignore_ascii_case(id))
                     })
+            }
+            (Some(MrfReply::Diagnostics { diagnostics }), "diagnostics") => {
+                diagnostics.contract_version == 1
+                    && validate_recovery_uuid(&diagnostics.process_epoch).is_ok()
+                    && target.is_some_and(|(_, id)| {
+                        diagnostics.responsibility_id.eq_ignore_ascii_case(id)
+                    })
+            }
+            (Some(MrfReply::Receipt { receipt }), "receipt") => {
+                receipt.contract_version == 1
+                    && validate_recovery_uuid(&receipt.request_id).is_ok()
+                    && target
+                        .is_some_and(|(_, id)| receipt.responsibility_id.eq_ignore_ascii_case(id))
+                    && receipt.action.as_ref().is_none_or(|action| {
+                        !action.data_verified
+                            && action.durable_responsibility_retained
+                            && action
+                                .responsibility_id
+                                .eq_ignore_ascii_case(&receipt.responsibility_id)
+                            && matches!(
+                                action.state.as_str(),
+                                "refreshed" | "active" | "operatorAcceptedUnverified"
+                            )
+                    })
+                    && receipt
+                        .expected_revision
+                        .as_deref()
+                        .is_none_or(|revision| validate_mrf_revision(revision).is_ok())
+                    && receipt
+                        .request_digest
+                        .as_deref()
+                        .is_none_or(|digest| validate_mrf_revision(digest).is_ok())
             }
             (Some(MrfReply::Action { action }), "action") => {
                 !action.data_verified
@@ -170,30 +227,90 @@ impl RecoveryApi for AdminClient {
     }
 
     async fn mrf_list(&self, cursor: Option<&str>, limit: u16) -> Result<MrfObservation> {
-        if !(1..=256).contains(&limit) {
-            return Err(Error::InvalidPath("MRF page limit must be 1..256".into()));
+        self.mrf_page(false, cursor, limit).await
+    }
+
+    async fn mrf_active(&self, cursor: Option<&str>, limit: u16) -> Result<MrfObservation> {
+        let page = self.mrf_page(true, cursor, limit).await?;
+        if page.nodes.iter().any(|node| {
+            matches!(&node.reply, Some(MrfReply::List { snapshot, .. })
+                if node.state == "ok" && snapshot.responsibilities.iter().any(|row| row.status != "active"))
+        }) {
+            return Err(Error::General("invalid responsibility in the active MRF page".into()));
         }
-        let limit = limit.to_string();
-        let mut query = vec![("limit", limit.as_str())];
-        if let Some(cursor) = cursor {
-            query.push(("cursor", cursor));
-        }
+        Ok(page)
+    }
+
+    async fn mrf_diagnostics(&self, node: &str, id: &str) -> Result<MrfObservation> {
+        validate_mrf_node_id(node)?;
+        validate_recovery_uuid(id)?;
         observation(
             self.recovery_json(
                 Method::GET,
                 true,
-                &format!("{MRF_ROOT}/responsibilities"),
-                &query,
+                &format!("{MRF_ROOT}/responsibilities/{node}/{id}"),
+                &[("view", "diagnostics")],
                 None,
             )
             .await?,
-            "list",
-            None,
+            "diagnostics",
+            Some((node, id)),
+        )
+    }
+
+    async fn mrf_action_receipt(
+        &self,
+        node: &str,
+        id: &str,
+        request_id: &str,
+    ) -> Result<MrfObservation> {
+        validate_mrf_node_id(node)?;
+        validate_recovery_uuid(id)?;
+        validate_recovery_uuid(request_id)?;
+        let reply = observation(
+            self.recovery_json(
+                Method::GET,
+                true,
+                &format!("{MRF_ROOT}/responsibilities/{node}/{id}"),
+                &[("view", "receipt"), ("request_id", request_id)],
+                None,
+            )
+            .await?,
+            "receipt",
+            Some((node, id)),
+        )?;
+        if reply.nodes.iter().filter(|node| node.state == "ok").any(|node| {
+            !matches!(&node.reply, Some(MrfReply::Receipt { receipt }) if receipt.request_id.eq_ignore_ascii_case(request_id))
+        }) {
+            return Err(Error::General("MRF receipt did not match the request ID".into()));
+        }
+        Ok(reply)
+    }
+
+    async fn mrf_versioned_action(&self, action: &MrfVersionedAction) -> Result<MrfObservation> {
+        validate_mrf_node_id(&action.node_id)?;
+        validate_mrf_revision(&action.expected_revision)?;
+        validate_recovery_uuid(&action.request.responsibility_id)?;
+        validate_recovery_uuid(action.request.request_id.as_deref().unwrap_or_default())?;
+        if let Some(id) = &action.request.expected_bucket_incarnation_id {
+            validate_recovery_uuid(id)?;
+        }
+        observation(
+            self.recovery_json(
+                Method::POST,
+                true,
+                &format!("{MRF_ROOT}/responsibilities/actions"),
+                &[("version", "2")],
+                Some(serde_json::to_vec(action)?),
+            )
+            .await?,
+            "action",
+            Some((&action.node_id, &action.request.responsibility_id)),
         )
     }
 
     async fn mrf_get(&self, node: &str, id: &str) -> Result<MrfObservation> {
-        node_id(node)?;
+        validate_mrf_node_id(node)?;
         validate_recovery_uuid(id)?;
         observation(
             self.recovery_json(
@@ -210,7 +327,7 @@ impl RecoveryApi for AdminClient {
     }
 
     async fn mrf_action(&self, action: &MrfAction) -> Result<MrfObservation> {
-        node_id(&action.node_id)?;
+        validate_mrf_node_id(&action.node_id)?;
         validate_recovery_uuid(&action.request.responsibility_id)?;
         if let Some(id) = &action.request.expected_bucket_incarnation_id {
             validate_recovery_uuid(id)?;

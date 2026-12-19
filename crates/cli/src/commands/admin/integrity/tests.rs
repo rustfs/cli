@@ -365,7 +365,8 @@ async fn job_completion_requires_every_item_and_a_known_evidence_source() {
             execute_with_api(
                 &IntegrityCommands::Job(JobArgs {
                     target: target(),
-                    output: Some(output.clone())
+                    output: Some(output.clone()),
+                    receipt: None,
                 }),
                 ENDPOINT,
                 &api,
@@ -382,6 +383,52 @@ async fn job_completion_requires_every_item_and_a_known_evidence_source() {
             saved["job"]["results"][0]["evidence_source"],
             serde_json::to_value(evidence).unwrap()
         );
+    }
+}
+
+#[tokio::test]
+async fn job_with_receipt_compares_durable_request_and_never_controls_job() {
+    for change in ["none", "endpoint", "incarnation", "request"] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("receipt.json");
+        let output = root.path().join("result.json");
+        let mut saved = receipt("audit");
+        let mut current = support::job("audit", "complete", "verified");
+        current.results[0].evidence_source = Some("stored_sha256".into());
+        match change {
+            "endpoint" => saved.endpoint = "http://different:9000/".into(),
+            "incarnation" => current.bucket_incarnation = ID.into(),
+            "request" => current.request.items[0].version_id = None,
+            _ => {}
+        }
+        recovery::save_receipt(recovery::prepare_receipt(&path).unwrap(), &path, &saved).unwrap();
+        let api = MockApi::default();
+        api.jobs.lock().unwrap().push_back(Ok(current));
+        assert_eq!(
+            execute_with_api(
+                &IntegrityCommands::Job(JobArgs {
+                    target: target(),
+                    output: Some(output.clone()),
+                    receipt: Some(path),
+                }),
+                ENDPOINT,
+                &api,
+                &formatter(),
+            )
+            .await,
+            if change == "none" {
+                ExitCode::Success
+            } else {
+                ExitCode::Conflict
+            },
+        );
+        let calls = api.calls.lock().unwrap();
+        if change == "endpoint" {
+            assert!(calls.is_empty());
+        } else {
+            assert_eq!(*calls, vec![Call::Job("bucket".into(), ID.into())]);
+        }
+        assert_eq!(output.exists(), change == "none");
     }
 }
 
@@ -562,7 +609,10 @@ fn selection_and_receipt_preserve_current_vs_null_and_strip_endpoint_credentials
     assert!(estimate.inventory_selected_bytes.is_none());
     assert!(estimate.minimum_stream_seconds.is_none());
     assert_eq!(
-        safe_endpoint("https://user:secret@example.test:9000/path?token=private#fragment").unwrap(),
+        recovery::safe_endpoint(
+            "https://user:secret@example.test:9000/path?token=private#fragment"
+        )
+        .unwrap(),
         "https://example.test:9000/path"
     );
 }

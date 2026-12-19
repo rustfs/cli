@@ -26,6 +26,22 @@ rc admin heal mrf accept-risk production --node-id "$NODE_ID" --responsibility-i
 
 Generate a non-nil UUID for `REQUEST_ID` and retain the exact request. A reason of 1–1024 bytes and a reference of 1–256 bytes are required. If applicable, also acknowledge `--acknowledge-unknown-source-incarnation` or `--acknowledge-bucket-incarnation-mismatch`. Acceptance remains unverified and retains the durable record. A lost acknowledgment is reported as an unknown outcome: read the same node and responsibility and reconcile the audit record using the original request ID and identical fields. The CLI does not automatically retry mutations or clear responsibilities.
 
+### Query active work, diagnose attempts, and reconcile versioned dispositions
+
+On servers with the enhanced management API, `active` shows one page of active responsibilities with its own cursor. `diagnostics` shows the exact responsibility's retained attempts and any terminal evidence. The optional `taskStatus` field reports the current Heal task status when the owner can still correlate an attempt with a live task. A stage can be absent after restart or age out of retention. A merged admission refers to the scheduled task, and a full or dropped admission did not create a task. Server-reported terminal evidence, active work, and independent SHA-256 results describe different events.
+
+```sh
+rc admin heal mrf active production --limit 64
+rc admin heal mrf diagnostics production --node-id "$NODE_ID" --responsibility-id "$RESPONSIBILITY_ID"
+rc admin heal mrf recheck production --node-id "$NODE_ID" --responsibility-id "$RESPONSIBILITY_ID" --expected-bucket-incarnation "$INCARNATION" --expected-revision "$REVISION" --request-id "$REQUEST_ID" --receipt mrf-reconciliation.json
+rc admin heal mrf receipt production --node-id "$NODE_ID" --responsibility-id "$RESPONSIBILITY_ID" --request-id "$REQUEST_ID"
+rc admin heal mrf reconcile production --receipt mrf-reconciliation.json
+```
+
+Read the record and obtain its revision before choosing a versioned action. Use a new nonzero request UUID after reviewing a changed record. Reuse an ID only for the same operator, revision, target, and request fields. An accepted receipt means the disposition was recorded; the content verification result is independent. If the response was lost, use the original node, responsibility and request ID to read the receipt. The CLI never switches an attempted versioned action to the legacy route. HTTP 404, 405 and 501 from an unavailable MRF operation return `unsupported` with exit code 7. A definitive rejection by the owning node returns `rejected`. A lost response or uncertain persistence returns `unknown` and requires reconciliation.
+
+Saving a reconciliation file reserves and writes a new local file before the request is sent. The file may contain object references or risk acceptance details. CLI and Console can exchange format version 1 files. The configured alias must resolve to the same endpoint and deployment path. Import only reads the server. The CLI requires the saved request to match the digest on the retained receipt before confirming a versioned disposition. For older files without a revision, the CLI checks the live generation and action state. Risk acceptance also requires a matching request ID, reason, reference and acknowledgements. A mismatch returns a conflict. A matching refresh or recheck describes the current observation only and cannot prove which request caused it.
+
 ## Select objects independently
 
 ```bash
@@ -64,13 +80,14 @@ The version 1 receipt records the endpoint without credentials, alias, full job 
 ## Resume, query, and export after a client restart
 
 ```bash
+rc admin integrity job production documents "$JOB_ID" --receipt audit-receipt.json
 rc admin integrity resume production documents "$JOB_ID" --receipt audit-receipt.json
 rc --json admin integrity job production documents "$JOB_ID" --output audit-result.json
 rc admin integrity pause production documents "$JOB_ID"
 rc admin integrity cancel production documents "$JOB_ID"
 ```
 
-Copy the receipt to a new client if needed, configure an alias for the same normalized endpoint, and use the same bucket and job ID. The alias name may change. `resume` checks the receipt's endpoint, job identity, bucket incarnation and request against the durable job before sending control. A changed endpoint, different job, or changed request is a conflict requiring review. The result export is a separate no-overwrite file; it is not a substitute for the creation receipt. Console versions supporting this contract can import the receipt or query an existing job by bucket and ID.
+Copy the receipt to a new client if needed, configure an alias for the same normalized endpoint, and use the same bucket and job ID. Use `job --receipt` to compare the creation receipt with the current server result using a read-only request before deciding whether to resume. The alias name may change. `resume` checks the receipt's endpoint, job identity, bucket incarnation and request against the durable job before sending control. A changed endpoint, different job, or changed request is a conflict requiring review. The result export is a separate no-overwrite file; it is not a substitute for the creation receipt. Console versions supporting this contract can import the receipt or query an existing job by bucket and ID.
 
 `running` is the last persisted state, not proof that a worker is currently alive. After coordinator restart, explicit resume uses the existing cluster worker lock; a busy/conflicting response is nonzero. Pause and cancel are cooperative. An acknowledgment may still show an incomplete state; inspect the job to confirm the requested terminal state. Cancellation retains targets already published. There is no automatic job recreation, polling, or business key switch.
 
@@ -96,7 +113,7 @@ Recovery commands add the `mrf_observation`, `integrity_readiness`, `integrity_i
 | Exit | Recovery meaning |
 | --- | --- |
 | 0 | The requested observation was obtained, the action was acknowledged, a paused receipt was saved, or all queried job items passed. The `type` and `status` distinguish these outcomes. |
-| 1 | Partial coverage/pagination, not observed, unknown mutation outcome, incomplete or unverified job, or local/general failure. |
+| 1 | Partial coverage/pagination, not observed, rejected versioned disposition, unknown mutation outcome, incomplete or unverified job, or local/general failure. |
 | 2 | Invalid selector, manifest, receipt or command input. |
 | 3 | Read-only network failure. Mutation ambiguity is reported as exit 1 with `unknown`. |
 | 4 | Authentication or permission failure. |

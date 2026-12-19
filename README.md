@@ -36,7 +36,7 @@ Download the appropriate `.deb` or `.rpm` package from the [Releases](https://gi
 ### Homebrew (macOS/Linux)
 
 ```bash
-brew install rustfs/tap/rc
+brew install rustfs-cli
 ```
 
 ### Scoop (Windows)
@@ -275,6 +275,19 @@ rc ilm tier remove WARM local --force
 rc ilm restore local/my-bucket/archived-file.dat --days 7
 ```
 
+On a RustFS server with hourly lifecycle support, expire current cache objects after a fixed number of hours. RustFS measures their age from the last write and removes eligible objects asynchronously.
+
+```bash
+rc bucket lifecycle rule add local/runner-cache --prefix cache/ --expiry-hours 6
+rc bucket lifecycle rule list local/runner-cache --include-hourly
+rc bucket lifecycle rule edit local/runner-cache --scope hourly --id RULE_ID --expiry-hours 12
+rc bucket lifecycle rule export local/runner-cache --scope hourly > hourly.json
+rc bucket lifecycle rule import local/runner-cache hourly.json --scope hourly
+rc bucket lifecycle rule remove local/runner-cache --scope hourly --id RULE_ID
+```
+
+Use `--scope hourly` to manage the hourly configuration. When the RustFS admin API uses a separate address, pass `--admin-endpoint` to these commands.
+
 ### Bucket Replication
 
 ```bash
@@ -346,6 +359,11 @@ rc admin heal start local --bucket mybucket --scan-mode deep
 rc admin heal status local --bucket mybucket --client-token <TOKEN_FROM_START>
 rc admin heal stop local --bucket mybucket --client-token <TOKEN_FROM_START>
 
+# Prefix manual heal (without --recursive, --prefix selects an exact object key)
+rc admin heal start local --bucket mybucket --prefix 2026/ --recursive --scan-mode deep
+rc admin heal status local --bucket mybucket --prefix 2026/ --client-token <TOKEN_FROM_START>
+rc admin heal stop local --bucket mybucket --prefix 2026/ --client-token <TOKEN_FROM_START>
+
 # Global force stop
 rc admin heal stop local
 
@@ -397,6 +415,8 @@ rc du local/photos --incomplete
 # Read the RustFS background scanner's last cluster totals
 rc du local --snapshot
 ```
+
+During sustained writes or lifecycle transitions, `rc du local/photos --snapshot` can show the latest completed scanner traversal as an estimate until the bucket has certified usage. The output includes the original observation time. JSON reports mark the result as partial and include the bucket in `data.observed_statistics`. Cluster totals exclude these estimates.
 
 For large buckets, a live scan may take many S3 requests. Existing scripts using `--fallback` still try the snapshot first. See the [operational utilities reference](docs/reference/rc/ops.md) for permissions, version counts, and partial results.
 

@@ -16,6 +16,10 @@ pub const NODE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 pub enum Call {
     Summary(Option<String>),
     List(Option<String>, u16),
+    Active(Option<String>, u16),
+    Diagnostics(String, String),
+    Receipt(String, String, String),
+    VersionedAction(Value),
     Get(String, String),
     Action(serde_json::Value),
     Readiness,
@@ -67,6 +71,29 @@ impl RecoveryApi for MockApi {
     }
     async fn mrf_action(&self, action: &MrfAction) -> Result<MrfObservation> {
         self.record(Call::Action(
+            serde_json::to_value(action).expect("action JSON"),
+        ));
+        pop(&self.observations)
+    }
+    async fn mrf_active(&self, cursor: Option<&str>, limit: u16) -> Result<MrfObservation> {
+        self.record(Call::Active(cursor.map(str::to_owned), limit));
+        pop(&self.observations)
+    }
+    async fn mrf_diagnostics(&self, node: &str, id: &str) -> Result<MrfObservation> {
+        self.record(Call::Diagnostics(node.into(), id.into()));
+        pop(&self.observations)
+    }
+    async fn mrf_action_receipt(
+        &self,
+        node: &str,
+        id: &str,
+        request_id: &str,
+    ) -> Result<MrfObservation> {
+        self.record(Call::Receipt(node.into(), id.into(), request_id.into()));
+        pop(&self.observations)
+    }
+    async fn mrf_versioned_action(&self, action: &MrfVersionedAction) -> Result<MrfObservation> {
+        self.record(Call::VersionedAction(
             serde_json::to_value(action).expect("action JSON"),
         ));
         pop(&self.observations)
