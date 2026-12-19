@@ -3,11 +3,11 @@
 mod download;
 mod upload;
 
+use crate::wire::RDMA_REPLY_HEADER;
 use async_trait::async_trait;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use rc_core::{DataTransferState, Error, ObjectInfo, RemotePath, Result};
 use rc_s3::data_transport::*;
-use rustfs_nixl::RDMA_REPLY_HEADER;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -20,17 +20,47 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-pub(crate) struct Factory {
+/// A native transport factory for one backend. Reuse it across clients to share
+/// endpoint capability probes. Each client owns its registered window pools.
+///
+/// An HTTP-only decision for GET or UploadPart never expires. It applies to
+/// existing and future clients using the same endpoint string on this provider.
+/// If that endpoint gains RDMA support, create a new provider and rebuild the
+/// affected clients with it. Existing clients retain their decisions even
+/// after the provider is dropped.
+pub struct RdmaProvider {
     backend: RdmaBackend,
     endpoints: Mutex<HashMap<String, Arc<EndpointSupport>>>,
 }
 
-impl Factory {
-    pub(crate) fn new(backend: RdmaBackend) -> Self {
-        Self {
+impl RdmaProvider {
+    /// Select a compiled backend. Registration is deferred until data transfer.
+    pub fn new(backend: RdmaBackend) -> Result<Self> {
+        let enabled = match backend {
+            RdmaBackend::Nixl => cfg!(feature = "nixl"),
+            RdmaBackend::CuObject => cfg!(feature = "cuobject"),
+        };
+        if !enabled {
+            return Err(Error::UnsupportedFeature(format!(
+                "RDMA backend {backend:?} is not enabled"
+            )));
+        }
+        Ok(Self {
             backend,
             endpoints: Mutex::default(),
+        })
+    }
+
+    /// Build an S3 client using this provider and the caller's transfer mode.
+    pub async fn client(
+        &self,
+        alias: rc_core::Alias,
+        mode: rc_core::DataTransportMode,
+    ) -> Result<rc_s3::S3Client> {
+        if self.backend == RdmaBackend::Nixl {
+            return rc_s3::S3Client::new_with_trusted_nixl_factory(alias, mode, self).await;
         }
+        rc_s3::S3Client::new_with_transport_factory(alias, mode, self).await
     }
 
     fn support(&self, endpoint: Option<&str>) -> Arc<EndpointSupport> {
@@ -109,16 +139,17 @@ impl Capability {
     }
 }
 
-impl Factory {
+impl RdmaProvider {
     fn create_transport(
         &self,
         control: Arc<dyn ControlExecutor>,
-        signer: Option<Arc<dyn NixlSigningControl>>,
+        _signer: Option<Arc<dyn NixlSigningControl>>,
     ) -> Arc<dyn ObjectDataTransport> {
         Arc::new(Transport {
             support: self.support(control.endpoint()),
             control,
-            signed_requests: signer.map(|signer| SignedRequests {
+            #[cfg(feature = "nixl")]
+            signed_requests: _signer.map(|signer| SignedRequests {
                 signer,
                 http: Default::default(),
             }),
@@ -127,13 +158,13 @@ impl Factory {
     }
 }
 
-impl ObjectDataTransportFactory for Factory {
+impl ObjectDataTransportFactory for RdmaProvider {
     fn create(&self, control: Arc<dyn ControlExecutor>) -> Result<Arc<dyn ObjectDataTransport>> {
         Ok(self.create_transport(control, None))
     }
 }
 
-impl TrustedNixlFactory for Factory {
+impl TrustedNixlFactory for RdmaProvider {
     fn create_with_signer(
         &self,
         control: Arc<dyn ControlExecutor>,
@@ -143,12 +174,14 @@ impl TrustedNixlFactory for Factory {
     }
 }
 
+#[cfg(feature = "nixl")]
 struct SignedRequests {
     signer: Arc<dyn NixlSigningControl>,
     http: tokio::sync::OnceCell<rustfs_nixl::ClientWindowHttp>,
 }
 
 struct Transport {
+    #[cfg(feature = "nixl")]
     signed_requests: Option<SignedRequests>,
     control: Arc<dyn ControlExecutor>,
     pools: Pools,
@@ -180,6 +213,7 @@ impl Transport {
         window: Window,
         len: usize,
     ) -> DataTransportResult<(ControlResponse, Exposed)> {
+        #[cfg(feature = "nixl")]
         if window.is_nixl() {
             let method = request.method.clone();
             let signed = self.signed_requests.as_ref().ok_or_else(|| {

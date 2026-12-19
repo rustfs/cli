@@ -314,13 +314,14 @@ impl Transport {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "nixl"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
 
     #[tokio::test]
     async fn direct_and_checksummed_file_ranges_preserve_offsets() {
+        let _guard = crate::pool::NATIVE_TEST_LOCK.lock().await;
         let data: Vec<_> = (0_u8..=250).cycle().take(300_005).collect();
         let source = tempfile::tempfile().unwrap();
         source.write_all_at(&data, 7).unwrap();

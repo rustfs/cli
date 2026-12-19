@@ -854,6 +854,7 @@ fn nested_subcommand_help_contract() {
             expected_tokens: &[
                 "--bucket",
                 "--prefix",
+                "--recursive",
                 "--scan-mode",
                 "--remove",
                 "--recreate",
@@ -943,8 +944,11 @@ fn nested_subcommand_help_contract() {
         },
         HelpCase {
             args: &["admin", "user", "add"],
-            usage: "Usage: rc admin user add [OPTIONS] <ALIAS> <ACCESS_KEY> <SECRET_KEY>",
+            usage: "Usage: rc admin user add [OPTIONS] <ALIAS> <ACCESS_KEY> [SECRET_KEY]",
             expected_tokens: &[
+                "--secret-from-env",
+                "--secret-file",
+                "process list",
                 "Examples:",
                 "rc admin user add local analyst analyst-secret",
             ],
@@ -1190,14 +1194,17 @@ fn nested_subcommand_help_contract() {
         },
         HelpCase {
             args: &["admin", "service-account", "create"],
-            usage: "Usage: rc admin service-account create [OPTIONS] <ALIAS> <ACCESS_KEY> <SECRET_KEY>",
+            usage: "Usage: rc admin service-account create [OPTIONS] <ALIAS> <ACCESS_KEY> [SECRET_KEY]",
             expected_tokens: &[
+                "--secret-from-env",
+                "--secret-file",
                 "--name",
                 "--description",
                 "--policy",
                 "--policy-json",
                 "--expiry",
                 "--user",
+                "process list",
             ],
         },
         HelpCase {
@@ -1205,12 +1212,15 @@ fn nested_subcommand_help_contract() {
             usage: "Usage: rc admin service-account update [OPTIONS] <ALIAS> <ACCESS_KEY>",
             expected_tokens: &[
                 "--secret-key",
+                "--secret-from-env",
+                "--secret-file",
                 "--name",
                 "--description",
                 "--policy",
                 "--policy-json",
                 "--expiry",
                 "--status",
+                "process list",
             ],
         },
         HelpCase {
@@ -1357,7 +1367,7 @@ fn nested_subcommand_help_contract() {
         HelpCase {
             args: &["ilm", "tier"],
             usage: "Usage: rc ilm tier [OPTIONS] <COMMAND>",
-            expected_tokens: &["add", "edit", "list", "info", "remove"],
+            expected_tokens: &["add", "edit", "list", "info", "remove", "status", "cancel"],
         },
         HelpCase {
             args: &["ilm", "tier", "add"],
@@ -1373,6 +1383,16 @@ fn nested_subcommand_help_contract() {
             args: &["ilm", "tier", "remove"],
             usage: "Usage: rc ilm tier remove [OPTIONS]",
             expected_tokens: &["--force"],
+        },
+        HelpCase {
+            args: &["ilm", "tier", "status"],
+            usage: "Usage: rc ilm tier status [OPTIONS] <TIER_NAME> <ALIAS>",
+            expected_tokens: &["--mutation-id"],
+        },
+        HelpCase {
+            args: &["ilm", "tier", "cancel"],
+            usage: "Usage: rc ilm tier cancel [OPTIONS]",
+            expected_tokens: &["--mutation-id", "<TIER_NAME>", "<ALIAS>"],
         },
         HelpCase {
             args: &["ilm", "restore"],

@@ -16,7 +16,7 @@ use tokio::net::TcpListener;
 
 struct Loopback(Arc<dyn ControlExecutor>);
 
-impl crate::transport::Factory {
+impl crate::transport::RdmaProvider {
     pub(crate) fn with_test_peer(
         &self,
         endpoint: Arc<dyn ControlExecutor>,

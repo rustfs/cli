@@ -14,6 +14,7 @@ impl Transport {
             .await
             .map_err(unavailable)?;
         match window.buffer() {
+            #[cfg(feature = "nixl")]
             crate::buffer::Buffer::Nixl(chunk) => {
                 let mut scratch = vec![0; len.min(crate::buffer::STREAM_CHUNK)];
                 let mut offset = 0;

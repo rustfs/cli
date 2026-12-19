@@ -13,8 +13,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # Self-hosted runner images may still bundle an older Node than current
-  # JavaScript actions require.
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 permissions:
@@ -29,7 +27,7 @@ jobs:
   # Build strategy check - determine build type and version
   build-check:
     name: Build Strategy Check
-    runs-on: sm-standard-2
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
@@ -115,17 +113,13 @@ jobs:
   verify:
     name: Release Verification
     needs: build-check
-    runs-on: sm-standard-4
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           ref: ${{ needs.build-check.outputs.source_ref }}
-      - name: Install host tools
-        uses: ./.github/actions/setup-self-hosted
-        with:
-          profile: rust-build
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
@@ -139,12 +133,10 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --locked
 
-  # cargo-deny-action is a container action. Kept as its own job so the
-  # compile/test lane can stay on sm-standard-4, which has no Docker daemon.
   release-advisories:
     name: Release Advisories
     needs: build-check
-    runs-on: dind-sm-standard-2
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Checkout repository
@@ -163,7 +155,7 @@ jobs:
   # targets are included only for workflow_dispatch, on GitHub-hosted runners.
   prepare-build-matrix:
     name: Select Build Targets
-    runs-on: sm-standard-2
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
@@ -176,7 +168,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          linux='{"os":"sm-standard-4","target":"x86_64-unknown-linux-gnu","os_name":"linux","arch":"amd64-gnu","artifact_name":"rc","cross":false,"manual_hosted":false},{"os":"dind-sm-standard-2","target":"aarch64-unknown-linux-gnu","os_name":"linux","arch":"arm64-gnu","artifact_name":"rc","cross":true,"manual_hosted":false},{"os":"sm-standard-4","target":"x86_64-unknown-linux-musl","os_name":"linux","arch":"amd64","artifact_name":"rc","cross":false,"manual_hosted":false},{"os":"dind-sm-standard-2","target":"aarch64-unknown-linux-musl","os_name":"linux","arch":"arm64","artifact_name":"rc","cross":true,"manual_hosted":false}'
+          linux='{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","os_name":"linux","arch":"amd64-gnu","artifact_name":"rc","cross":false,"manual_hosted":false},{"os":"ubuntu-latest","target":"aarch64-unknown-linux-gnu","os_name":"linux","arch":"arm64-gnu","artifact_name":"rc","cross":true,"manual_hosted":false},{"os":"ubuntu-latest","target":"x86_64-unknown-linux-musl","os_name":"linux","arch":"amd64","artifact_name":"rc","cross":false,"manual_hosted":false},{"os":"ubuntu-latest","target":"aarch64-unknown-linux-musl","os_name":"linux","arch":"arm64","artifact_name":"rc","cross":true,"manual_hosted":false}'
 
           hosted='{"os":"macos-latest","target":"x86_64-apple-darwin","os_name":"macos","arch":"amd64","artifact_name":"rc","cross":false,"manual_hosted":true},{"os":"macos-latest","target":"aarch64-apple-darwin","os_name":"macos","arch":"arm64","artifact_name":"rc","cross":false,"manual_hosted":true},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","os_name":"windows","arch":"amd64","artifact_name":"rc.exe","cross":false,"manual_hosted":true}'
 
@@ -185,7 +177,7 @@ jobs:
             echo "Including billed GitHub-hosted macOS and Windows targets because this run was dispatched manually."
           else
             include="${linux}"
-            echo "Automatic run: Linux self-hosted targets only. macOS and Windows stay on workflow_dispatch."
+            echo "Automatic run: Linux targets only. macOS and Windows stay on workflow_dispatch."
           fi
 
           {
@@ -208,19 +200,12 @@ jobs:
       - name: Flag billed GitHub-hosted runner
         if: matrix.manual_hosted == true
         shell: bash
-        run: echo "::warning title=GitHub-hosted runner::Manual dispatch only. This ${{ matrix.os_name }} target uses billed ${{ matrix.os }} because the org has no self-hosted macOS or Windows runners. Tag pushes do not build it."
+        run: echo "::warning title=GitHub-hosted runner::Manual dispatch only. This ${{ matrix.os_name }} target uses billed ${{ matrix.os }}. Tag pushes do not build it."
 
       - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           ref: ${{ needs.build-check.outputs.source_ref }}
-
-      - name: Install host tools
-        if: runner.os == 'Linux'
-        uses: ./.github/actions/setup-self-hosted
-        with:
-          # shasum is used when packaging Unix release archives.
-          profile: rust-build archive-tools
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
@@ -251,9 +236,6 @@ jobs:
 
       - name: Build (cross)
         if: matrix.cross
-        env:
-          # The DinD daemon cannot bind-mount the runner's Rust toolchain.
-          CROSS_REMOTE: "true"
         run: cross build --release --locked --target ${{ matrix.target }}
 
       # Package and prepare artifacts
@@ -323,14 +305,6 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
 
-      # GitHub-hosted images ship AWS CLI v2. The apt awscli package is v1 and
-      # does not honor the checksum settings these uploads rely on.
-      - name: Install AWS CLI
-        if: needs.build-check.outputs.is_release == 'true' && runner.os == 'Linux'
-        uses: ./.github/actions/setup-self-hosted
-        with:
-          profile: awscli
-
       # Upload to Cloudflare R2
       - name: Upload to Cloudflare R2
         if: needs.build-check.outputs.is_release == 'true'
@@ -374,18 +348,13 @@ jobs:
   completions:
     name: Generate Shell Completions
     needs: [build-check, verify, release-advisories]
-    runs-on: sm-standard-4
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           ref: ${{ needs.build-check.outputs.source_ref }}
-
-      - name: Install host tools
-        uses: ./.github/actions/setup-self-hosted
-        with:
-          profile: rust-build
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
@@ -416,7 +385,7 @@ jobs:
   upload-release-assets:
     name: Upload Release Assets
     needs: [ build-check, verify, release-advisories, build, completions ]
-    runs-on: sm-standard-2
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     if: needs.build-check.outputs.is_release == 'true'
     permissions:
@@ -427,10 +396,6 @@ jobs:
         with:
           ref: ${{ needs.build-check.outputs.source_ref }}
           persist-credentials: false
-      - name: Install AWS CLI
-        uses: ./.github/actions/setup-self-hosted
-        with:
-          profile: awscli
       - name: Download all artifacts
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
@@ -551,7 +516,7 @@ jobs:
   publish-crates:
     name: Publish to crates.io
     needs: [build-check, verify, release-advisories, build]
-    runs-on: sm-standard-4
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     if: needs.build-check.outputs.is_release == 'true' && needs.build-check.outputs.has_token == 'true'
     env:
@@ -561,11 +526,6 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           ref: ${{ needs.build-check.outputs.source_ref }}
-
-      - name: Install host tools
-        uses: ./.github/actions/setup-self-hosted
-        with:
-          profile: rust-build
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable

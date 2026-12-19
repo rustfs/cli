@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -36,7 +35,6 @@ quick-xml.workspace = true
 
 # Error handling
 thiserror.workspace = true
-anyhow.workspace = true
 
 # Logging
 tracing.workspace = true
@@ -76,4 +74,4 @@ h2 = "0.4"
 rcgen = "0.14"
 # Exercise protocol retries without enabling HTTP/2 in production builds.
 reqwest = { workspace = true, features = ["http2"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }

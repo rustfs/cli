@@ -70,6 +70,84 @@ fn status_outputs(response: &'static str, token: bool) -> (Value, String, String
 }
 
 #[test]
+fn heal_start_recurses_only_when_requested_for_a_prefix() {
+    for recursive in [false, true] {
+        let config_dir = tempfile::tempdir().expect("create isolated config");
+        let (endpoint, receiver, handle) = start_admin_test_server(
+            r#"{"clientToken":"heal-token","clientAddress":"127.0.0.1:9000","startTime":"2026-06-25T10:00:00Z"}"#,
+        );
+        let mut command = Command::new(rc_binary());
+        command.args([
+            "--no-color",
+            "admin",
+            "heal",
+            "start",
+            "myalias",
+            "--bucket",
+            "logs",
+            "--prefix",
+            "2026/april/",
+        ]);
+        if recursive {
+            command.arg("--recursive");
+        }
+        let output = command
+            .env("RC_CONFIG_DIR", config_dir.path())
+            .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .output()
+            .expect("run heal start");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let request = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("capture heal start request");
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/rustfs/admin/v3/heal/logs/2026%2Fapril%2F");
+        let options: Value = serde_json::from_slice(&request.body).expect("decode heal start body");
+        assert_eq!(options["recursive"], recursive);
+        handle.join().expect("heal start server finished");
+    }
+}
+
+#[test]
+fn heal_start_requires_a_nonempty_bucket_and_prefix_for_recursion() {
+    let config_dir = tempfile::tempdir().expect("create isolated config");
+    for target in [
+        &["--bucket", "logs"][..],
+        &["--prefix", "2026/"][..],
+        &["--bucket", "logs", "--prefix", ""][..],
+        &["--bucket", "", "--prefix", "2026/"][..],
+    ] {
+        let output = Command::new(rc_binary())
+            .args([
+                "--no-color",
+                "admin",
+                "heal",
+                "start",
+                "myalias",
+                "--recursive",
+            ])
+            .args(target)
+            .env("RC_CONFIG_DIR", config_dir.path())
+            .env_remove("RC_HOST_myalias")
+            .output()
+            .expect("run heal start with an incomplete recursive target");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--recursive requires a non-empty --bucket and --prefix"),
+            "recursive start must reject {target:?} before resolving the alias: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn degraded_status_preserves_partial_coverage_in_json_and_text() {
     let (json, text, warning) = status_outputs(
         r#"{"state":"degraded","clusterStatusComplete":false,"coverage":{"expected":4,"responded":3,"unknown":1,"reasons":["peer_status_unavailable"]}}"#,

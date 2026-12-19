@@ -6,7 +6,7 @@ use std::fs;
 use std::process::Command;
 use std::time::Duration;
 
-use admin_support::{rc_binary, rc_host_alias, start_admin_test_server};
+use admin_support::{rc_binary, rc_host_alias, run_with_stdin, start_admin_test_server};
 
 #[test]
 fn service_account_create_accepts_inline_policy_json() {
@@ -232,6 +232,193 @@ fn service_account_update_dispatches_to_update_endpoint() {
         request.target,
         "/rustfs/admin/v3/update-service-account?accessKey=service-key"
     );
+    handle.join().expect("admin test server finished");
+}
+
+#[test]
+fn service_account_create_reads_secret_from_environment() {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+    let (endpoint, receiver, handle) = start_admin_test_server(
+        r#"{"credentials":{"accessKey":"service-key","secretKey":"service-secret"}}"#,
+    );
+
+    let output = Command::new(rc_binary())
+        .args([
+            "--json",
+            "admin",
+            "service-account",
+            "create",
+            "myalias",
+            "service-key",
+            "--secret-from-env",
+            "SERVICE_ACCOUNT_SECRET",
+        ])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("SERVICE_ACCOUNT_SECRET", "create-env-secret")
+        .output()
+        .expect("run rc command");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let request = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("captured admin request");
+    assert_eq!(request.method, "PUT");
+    assert_eq!(request.target, "/rustfs/admin/v3/add-service-accounts");
+    let body: serde_json::Value =
+        serde_json::from_slice(&request.body).expect("create body should be JSON");
+    assert_eq!(body["accessKey"], "service-key");
+    assert_eq!(body["secretKey"], "create-env-secret");
+    handle.join().expect("admin test server finished");
+}
+
+#[test]
+fn service_account_create_reads_secret_from_stdin_file() {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+    let (endpoint, receiver, handle) = start_admin_test_server(
+        r#"{"credentials":{"accessKey":"service-key","secretKey":"service-secret"}}"#,
+    );
+    let mut command = Command::new(rc_binary());
+    command
+        .args([
+            "--json",
+            "admin",
+            "service-account",
+            "create",
+            "myalias",
+            "service-key",
+            "--secret-file",
+            "-",
+        ])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_myalias", rc_host_alias(&endpoint));
+
+    let output = run_with_stdin(command, "create-stdin-secret\nignored-second-line\n");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let request = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("captured admin request");
+    let body: serde_json::Value =
+        serde_json::from_slice(&request.body).expect("create body should be JSON");
+    assert_eq!(body["accessKey"], "service-key");
+    assert_eq!(body["secretKey"], "create-stdin-secret");
+    handle.join().expect("admin test server finished");
+}
+
+#[test]
+fn service_account_create_requires_a_secret_source_without_a_terminal() {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+
+    let output = Command::new(rc_binary())
+        .args([
+            "--json",
+            "admin",
+            "service-account",
+            "create",
+            "myalias",
+            "service-key",
+        ])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_myalias", rc_host_alias("http://127.0.0.1:1"))
+        .output()
+        .expect("run rc command");
+
+    assert_eq!(output.status.code(), Some(2), "expected UsageError");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--secret-from-env"), "stderr: {stderr}");
+    assert!(stderr.contains("--secret-file"), "stderr: {stderr}");
+}
+
+#[test]
+fn service_account_update_reads_secret_from_environment() {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+    let (endpoint, receiver, handle) = start_admin_test_server("");
+
+    let output = Command::new(rc_binary())
+        .args([
+            "--json",
+            "admin",
+            "service-account",
+            "update",
+            "myalias",
+            "service-key",
+            "--secret-from-env",
+            "SERVICE_ACCOUNT_UPDATE_SECRET",
+        ])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("SERVICE_ACCOUNT_UPDATE_SECRET", "update-env-secret")
+        .output()
+        .expect("run rc command");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let request = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("captured admin request");
+    assert_eq!(request.method, "POST");
+    assert_eq!(
+        request.target,
+        "/rustfs/admin/v3/update-service-account?accessKey=service-key"
+    );
+    let body: serde_json::Value =
+        serde_json::from_slice(&request.body).expect("update body should be JSON");
+    assert_eq!(body["newSecretKey"], "update-env-secret");
+    handle.join().expect("admin test server finished");
+}
+
+#[test]
+fn service_account_update_reads_secret_from_file() {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+    let secret_dir = tempfile::tempdir().expect("create secret dir");
+    let secret_path = secret_dir.path().join("secret.txt");
+    fs::write(&secret_path, "update-file-secret\n").expect("write secret file");
+    let (endpoint, receiver, handle) = start_admin_test_server("");
+
+    let output = Command::new(rc_binary())
+        .args([
+            "--json",
+            "admin",
+            "service-account",
+            "update",
+            "myalias",
+            "service-key",
+            "--secret-file",
+            secret_path.to_str().expect("UTF-8 secret path"),
+        ])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .output()
+        .expect("run rc command");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let request = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("captured admin request");
+    let body: serde_json::Value =
+        serde_json::from_slice(&request.body).expect("update body should be JSON");
+    assert_eq!(body["newSecretKey"], "update-file-secret");
+    assert_eq!(body.as_object().expect("request object").len(), 1);
     handle.join().expect("admin test server finished");
 }
 

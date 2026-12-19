@@ -903,3 +903,16 @@ Global options shown in command syntax use the same meaning everywhere:
 | `--no-progress` | Disable progress bars. |
 | `-q, --quiet` | Suppress non-error output. |
 | `--debug` | Enable debug logging. |
+
+## Secret input for users and service accounts
+
+`rc admin user add`, `rc admin service-account create`, and `rc admin service-account update` accept secret keys without placing them on the command line:
+
+```bash
+rc admin user add local analyst --secret-from-env ANALYST_SECRET
+rc admin user add local analyst --secret-file ./analyst-secret.txt
+rc admin service-account create local SA_ACCESS_KEY --secret-from-env SA_SECRET
+rc admin service-account update local SA_ACCESS_KEY --secret-file -
+```
+
+The positional `SECRET_KEY` on `user add` and `service-account create`, and `--secret-key` on `service-account update`, remain supported for compatibility but expose the secret to other local users in the process list and save it in shell history. Prefer `--secret-from-env <NAME>`, `--secret-file <PATH>`, or `--secret-file -` (the first line of stdin). Secret sources are mutually exclusive, and `--secret-file` reads the first line with the same shape and bounds as password files.

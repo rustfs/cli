@@ -40,7 +40,7 @@ pub enum RegisteredControlResponse {
     RejectedBeforeDma(Error),
 }
 
-/// Request and signing material for the trusted NIXL adapter installed by the executable.
+/// Request and signing material for the explicitly selected trusted NIXL adapter.
 /// The adapter signs after adding the registered descriptor and owns the HTTP exchange.
 pub struct NixlSigningRequest {
     pub request: reqwest::RequestBuilder,
@@ -55,7 +55,7 @@ pub trait NixlSigningControl: Send + Sync {
     async fn prepare(&self, request: ControlRequest) -> Result<NixlSigningRequest>;
 }
 
-/// A trusted executable integration that needs to sign registered descriptors inside its SDK.
+/// A trusted NIXL integration that needs to sign registered descriptors inside its SDK.
 pub trait TrustedNixlFactory: Send + Sync {
     fn create_with_signer(
         &self,

@@ -16,6 +16,15 @@ checksum verification and receipt handling.
 The common launcher preserves command dispatch, output, exit codes, and the
 existing worker-thread configuration.
 
+The separate native workspace contains the reusable `rustfs-rdma-client`
+library. It implements the provider ports from `rc-s3`; only the launcher
+depends on `rustfs-cli`. Applications use `RdmaProvider::client` with an
+explicit alias and transfer mode. This constructor bypasses the CLI provider
+registry and CLI request headers. Reusing a provider shares endpoint capability
+probes across its clients. Each client creates its window pools on demand.
+The library keeps registered buffers, token ownership and wire fields private.
+Cargo features select the NIXL and NVIDIA native dependencies independently.
+
 The NIXL backend supplies agent metadata and a registered buffer description.
 The NVIDIA backend uses `rustfs-cuobject-client` for registered windows and transfer tokens. Its dependency `rustfs-cuobject-client-sys` builds the C++ bridge and links the NVIDIA client SDK. The window can be reused after
 a verified receipt or proof that DMA never started. An uncertain transfer retains both resources
@@ -25,7 +34,7 @@ returns the status and headers, including duplicates. For NIXL, the S3 client
 prepares a request bound to the alias endpoint, credentials and TLS policy.
 The NIXL SDK adds the window descriptor, signs and sends the request, and
 checks the peer's receipt and byte count before returning the window.
-Only the executable’s explicitly installed, trusted NIXL adapter receives alias signing material. Ordinary providers receive the `ControlExecutor` interface.
+The CLI and independent SDK clients grant alias signing material only to the explicitly selected trusted NIXL adapter. Ordinary providers receive the `ControlExecutor` interface.
 
 External control requires an authenticated principal and verified HTTPS. Object
 paths and query values use the S3 encoding rules, with canonical path

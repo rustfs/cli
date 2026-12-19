@@ -1,9 +1,10 @@
-//! RustFS S3-over-NIXL request and response fields.
+//! RustFS S3-over-RDMA request and response fields.
 
 use http::{HeaderMap, Method, StatusCode};
 use rc_core::{Error, RemotePath, Result};
 use rc_s3::data_transport::ControlRequest;
-use rustfs_nixl::{RDMA_BYTES_TRANSFERRED_HEADER, RDMA_REPLY_HEADER};
+pub(crate) const RDMA_REPLY_HEADER: &str = "x-amz-rdma-reply";
+const RDMA_BYTES_TRANSFERRED_HEADER: &str = "x-amz-rdma-bytes-transferred";
 
 pub(crate) fn request(
     method: Method,
@@ -74,5 +75,5 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "nixl"))]
 mod native_test;

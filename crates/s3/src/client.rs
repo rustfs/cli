@@ -246,6 +246,19 @@ impl ReqwestConnector {
     }
 }
 
+pub(crate) fn with_bundled_tls_roots(
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::ClientBuilder> {
+    // Reqwest uses the system verifier. Add the Mozilla roots retained by
+    // the previous client so trust does not depend solely on the host store.
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|cert| reqwest::Certificate::from_der(cert))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| Error::Network(format!("Failed to load bundled TLS roots: {e}")))?;
+    Ok(builder.tls_certs_merge(roots))
+}
+
 async fn build_reqwest_client(
     insecure: bool,
     ca_bundle: Option<&str>,
@@ -269,8 +282,8 @@ async fn configured_reqwest_builder(
     // NOTE: When `insecure = true`, `danger_accept_invalid_certs` disables all TLS
     // certificate verification. Any CA bundle provided will still be added to the
     // trust store but is rendered ineffective for this connection.
-    let mut builder = reqwest::Client::builder()
-        .danger_accept_invalid_certs(insecure)
+    let mut builder = with_bundled_tls_roots(reqwest::Client::builder())?
+        .tls_danger_accept_invalid_certs(insecure)
         .redirect(reqwest::redirect::Policy::none());
 
     if let Some(timeout) = timeout {
@@ -285,7 +298,7 @@ async fn configured_reqwest_builder(
         })?;
         let cert = reqwest::Certificate::from_pem(&pem)
             .map_err(|e| Error::Network(format!("Invalid CA bundle '{bundle_path}': {e}")))?;
-        builder = builder.add_root_certificate(cert);
+        builder = builder.tls_certs_merge([cert]);
     }
 
     if let (Some(cert_path), Some(key_path)) = (client_cert, client_key) {
@@ -301,7 +314,7 @@ async fn configured_reqwest_builder(
         identity_pem.extend_from_slice(&key_pem);
         let identity = reqwest::Identity::from_pem(&identity_pem)
             .map_err(|e| Error::Network(format!("Invalid client certificate/key identity: {e}")))?;
-        builder = builder.use_rustls_tls().identity(identity);
+        builder = builder.identity(identity);
     }
 
     Ok(builder)
@@ -1561,11 +1574,11 @@ fn build_replication_configuration_xml(config: &ReplicationConfiguration) -> Str
     xml.push_str(S3_REPLICATION_XML_NAMESPACE);
     xml.push_str(r#"">"#);
 
-    if !config.role.is_empty() {
-        xml.push_str("<Role>");
-        xml.push_str(&xml_escape(&config.role));
-        xml.push_str("</Role>");
-    }
+    // The schema requires the Role element even when its value is empty, which
+    // is what the console stores for role-less replication configurations.
+    xml.push_str("<Role>");
+    xml.push_str(&xml_escape(&config.role));
+    xml.push_str("</Role>");
 
     for rule in &config.rules {
         xml.push_str("<Rule>");
@@ -1813,10 +1826,68 @@ impl Intercept for CustomHeaderInterceptor {
     }
 }
 
+enum TransportFactory<'a> {
+    Provider(&'a dyn data_transport::ObjectDataTransportFactory),
+    TrustedNixl(&'a dyn data_transport::TrustedNixlFactory),
+}
+
 impl S3Client {
     /// Create a new S3 client from an alias configuration
     pub async fn new(alias: Alias) -> Result<Self> {
-        let request_headers = global_request_headers();
+        let mode = rc_core::global_data_transport_mode();
+        let factory = data_transport::installed_factory();
+        Self::build(
+            alias,
+            global_request_headers(),
+            mode,
+            factory.as_ref().map(|f| match f {
+                data_transport::InstalledFactory::Provider(provider) => {
+                    TransportFactory::Provider(provider.as_ref())
+                }
+                data_transport::InstalledFactory::TrustedNixl(provider) => {
+                    TransportFactory::TrustedNixl(provider.as_ref())
+                }
+            }),
+        )
+        .await
+    }
+
+    /// Create a client with an explicit transport policy, independent of CLI defaults.
+    pub async fn new_with_transport_factory(
+        alias: Alias,
+        mode: rc_core::DataTransportMode,
+        factory: &dyn data_transport::ObjectDataTransportFactory,
+    ) -> Result<Self> {
+        Self::build(
+            alias,
+            Vec::new(),
+            mode,
+            Some(TransportFactory::Provider(factory)),
+        )
+        .await
+    }
+
+    /// Build an independent client with a trusted provider that can access alias signing material.
+    pub async fn new_with_trusted_nixl_factory(
+        alias: Alias,
+        mode: rc_core::DataTransportMode,
+        factory: &dyn data_transport::TrustedNixlFactory,
+    ) -> Result<Self> {
+        Self::build(
+            alias,
+            Vec::new(),
+            mode,
+            Some(TransportFactory::TrustedNixl(factory)),
+        )
+        .await
+    }
+
+    async fn build(
+        alias: Alias,
+        request_headers: Vec<RequestHeader>,
+        mode: rc_core::DataTransportMode,
+        factory: Option<TransportFactory<'_>>,
+    ) -> Result<Self> {
         for header in &request_headers {
             header.validate_transport_name()?;
         }
@@ -1910,16 +1981,16 @@ impl S3Client {
             alias,
             session_token,
             request_headers,
-            data_transport_mode: rc_core::global_data_transport_mode(),
+            data_transport_mode: mode,
             data_transport: None,
         };
         if client.data_transport_mode != rc_core::DataTransportMode::Http
-            && let Some(factory) = data_transport::installed_factory()
+            && let Some(factory) = factory
         {
             let control = Arc::new(client.clone());
             client.data_transport = Some(match factory {
-                data_transport::InstalledFactory::Provider(factory) => factory.create(control)?,
-                data_transport::InstalledFactory::TrustedNixl(factory) => factory
+                TransportFactory::Provider(factory) => factory.create(control)?,
+                TransportFactory::TrustedNixl(factory) => factory
                     .create_with_signer(control.clone(), Arc::new(AliasSigningControl(control)))?,
             });
         }
@@ -7840,7 +7911,7 @@ impl S3Client {
     }
 }
 
-// Only the executable's explicitly trusted factory receives this alias-bound capability.
+// Only an explicitly trusted NIXL factory receives this alias-bound capability.
 struct AliasSigningControl(Arc<S3Client>);
 
 #[async_trait]
@@ -8748,9 +8819,32 @@ mod tests {
         };
 
         let xml = build_replication_configuration_xml(&config);
+        assert!(xml.contains("<Role></Role>"));
         assert!(xml.contains("<Filter><And><Prefix>logs/</Prefix>"));
         assert!(xml.contains("<Tag><Key>env</Key><Value>prod</Value></Tag>"));
         assert!(xml.contains("<Tag><Key>team</Key><Value>core</Value></Tag>"));
+    }
+
+    #[test]
+    fn build_replication_configuration_xml_keeps_empty_role_from_server_response() {
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ReplicationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Role></Role>
+  <Rule>
+    <ID>rule-1</ID>
+    <Priority>1</Priority>
+    <Filter><Prefix>logs/</Prefix></Filter>
+    <Status>Enabled</Status>
+    <Destination><Bucket>arn:rustfs:replication:us-east-1:123:dest</Bucket></Destination>
+    <DeleteMarkerReplication><Status>Disabled</Status></DeleteMarkerReplication>
+  </Rule>
+</ReplicationConfiguration>"#;
+
+        let mut config = parse_replication_configuration_xml(body).expect("parse replication xml");
+        config.rules[0].status = rc_core::ReplicationRuleStatus::Disabled;
+        let xml = build_replication_configuration_xml(&config);
+        assert!(xml.contains("<Role></Role>"));
+        assert!(xml.contains("<Status>Disabled</Status>"));
     }
 
     #[test]

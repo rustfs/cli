@@ -44,6 +44,7 @@ impl ControlExecutor for NativePeer {
 
 #[tokio::test]
 async fn rustfs_reads_and_writes_the_advertised_host_window() {
+    let _guard = crate::pool::NATIVE_TEST_LOCK.lock().await;
     let client = Pools::default();
     let endpoint = Arc::new(NativePeer(
         NixlServer::new(&NixlConfig {

@@ -12,6 +12,8 @@ pub(crate) const WINDOW: usize = rc_s3::multipart::DEFAULT_PART_SIZE as usize;
 const SMALL_WINDOW: usize = 1024 * 1024;
 const WINDOWS_PER_POOL: usize = 2;
 static AGENTS: Semaphore = Semaphore::const_new(8);
+#[cfg(test)]
+pub(crate) static NATIVE_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 // The SDK retains uncertain NIXL mappings. Both backends keep the pool budget; cuObject also retains its active token here.
 pub(super) type Budget = Arc<SemaphorePermit<'static>>;
 static QUARANTINE: Mutex<Vec<(Option<Buffer>, Budget)>> = Mutex::new(Vec::new());
@@ -215,6 +217,7 @@ impl Window {
         Ok(())
     }
 
+    #[cfg(feature = "nixl")]
     pub(crate) fn is_nixl(&self) -> bool {
         matches!(self.buffer, Some(Buffer::Nixl(_)))
     }
@@ -226,6 +229,7 @@ impl Window {
         _headers: &mut HeaderMap,
     ) -> Result<Exposed> {
         match self.buffer.take().expect("owned window") {
+            #[cfg(feature = "nixl")]
             Buffer::Nixl(idle) => {
                 let mut exposed = Exposed {
                     window: Some(self),
@@ -240,6 +244,7 @@ impl Window {
                 self.buffer = Some(Buffer::CuObject(host));
                 let exposed = Exposed {
                     window: Some(self),
+                    #[cfg(feature = "nixl")]
                     transfer: None,
                 };
                 if let Err(error) = result {
@@ -267,6 +272,7 @@ impl Drop for Window {
 
 pub(crate) struct Exposed {
     window: Option<Window>,
+    #[cfg(feature = "nixl")]
     transfer: Option<rustfs_nixl::ClientWindowTransfer>,
 }
 
@@ -275,6 +281,7 @@ impl Exposed {
         self.window.as_mut().expect("owned transfer")
     }
 
+    #[cfg(feature = "nixl")]
     pub(crate) async fn exchange_nixl(
         &mut self,
         http: &rustfs_nixl::ClientWindowHttp,
@@ -291,6 +298,7 @@ impl Exposed {
 
     pub(crate) fn finished(mut self) -> Result<Window> {
         match self.window_mut().buffer.as_mut() {
+            #[cfg(feature = "nixl")]
             Some(Buffer::Nixl(_)) => {}
             #[cfg(feature = "cuobject")]
             Some(Buffer::CuObject(host)) => host.release_token()?,
@@ -307,6 +315,7 @@ impl Exposed {
 impl Drop for Exposed {
     fn drop(&mut self) {
         if let Some(mut window) = self.window.take() {
+            #[cfg(feature = "nixl")]
             if window.is_nixl() {
                 // The SDK has returned an idle window after checking the peer's response.
                 return;
@@ -352,6 +361,7 @@ mod tests {
         assert!(pools.active.lock().await.pool.is_none());
     }
 
+    #[cfg(feature = "nixl")]
     #[tokio::test]
     #[ignore = "requires the native NIXL runtime and an active RDMA device"]
     async fn failed_wide_registration_reuses_or_creates_a_real_two_window_pool() {
@@ -421,6 +431,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "nixl")]
     #[tokio::test]
     #[ignore = "requires the native NIXL runtime and an active RDMA device"]
     async fn full_object_reads_share_one_pool_with_two_ordinary_windows() {
@@ -502,6 +513,7 @@ mod tests {
         assert!(active.upgrade().is_none());
     }
 
+    #[cfg(feature = "nixl")]
     #[tokio::test]
     #[ignore = "requires exclusive access to the native registration budget"]
     async fn quota_preserves_existing_buffers_and_quarantine_retires_all_four() {
@@ -593,6 +605,7 @@ mod tests {
         assert_eq!(window_size(u64::MAX), WINDOW);
     }
 
+    #[cfg(feature = "nixl")]
     #[tokio::test]
     async fn uncertain_windows_wake_waiters_and_cannot_be_reissued() {
         check_window_lifetime(RdmaBackend::Nixl).await;
@@ -632,6 +645,7 @@ mod tests {
         started: tokio::sync::oneshot::Sender<()>,
         release: Arc<tokio::sync::Notify>,
     ) -> Result<Window> {
+        #[cfg(feature = "nixl")]
         if exposed.transfer.is_some() {
             struct WaitingPeer(
                 Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -654,14 +668,15 @@ mod tests {
                 &mut exposed,
             )
             .await;
-        } else {
-            started.send(()).unwrap();
-            release.notified().await;
+            return exposed.finished();
         }
+        started.send(()).unwrap();
+        release.notified().await;
         exposed.finished()
     }
 
     async fn check_window_lifetime(backend: RdmaBackend) {
+        let _guard = NATIVE_TEST_LOCK.lock().await;
         let pools = Pools::new(backend);
         let first = pools.reserve(32).await.unwrap();
         let second = pools.reserve(32).await.unwrap();
@@ -739,6 +754,7 @@ mod tests {
                 .expose(&Method::GET, 32, &mut HeaderMap::new())
                 .unwrap(),
         );
+        #[cfg(feature = "nixl")]
         if backend == RdmaBackend::Nixl {
             crate::loopback::transfer(
                 Arc::new(crate::loopback::Receipt(32)),
