@@ -22,3 +22,12 @@ base64 = { version = "0.22", optional = true }
 getrandom = { version = "0.4", optional = true }
 http = "1"
 tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = "0.14"
+tempfile = "3"
+tokio = { version = "1", features = ["net"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
