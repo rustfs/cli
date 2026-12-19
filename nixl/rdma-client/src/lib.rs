@@ -18,6 +18,8 @@
 compile_error!("Enable the nixl or cuobject feature to select a native transport");
 
 mod buffer;
+#[cfg(all(test, feature = "nixl"))]
+mod loopback;
 #[cfg(feature = "cuobject")]
 mod nvidia;
 mod pool;

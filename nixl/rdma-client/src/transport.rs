@@ -57,6 +57,9 @@ impl RdmaProvider {
         alias: rc_core::Alias,
         mode: rc_core::DataTransportMode,
     ) -> Result<rc_s3::S3Client> {
+        if self.backend == RdmaBackend::Nixl {
+            return rc_s3::S3Client::new_with_trusted_nixl_factory(alias, mode, self).await;
+        }
         rc_s3::S3Client::new_with_transport_factory(alias, mode, self).await
     }
 
@@ -136,17 +139,50 @@ impl Capability {
     }
 }
 
-impl ObjectDataTransportFactory for RdmaProvider {
-    fn create(&self, control: Arc<dyn ControlExecutor>) -> Result<Arc<dyn ObjectDataTransport>> {
-        Ok(Arc::new(Transport {
+impl RdmaProvider {
+    fn create_transport(
+        &self,
+        control: Arc<dyn ControlExecutor>,
+        _signer: Option<Arc<dyn NixlSigningControl>>,
+    ) -> Arc<dyn ObjectDataTransport> {
+        Arc::new(Transport {
             support: self.support(control.endpoint()),
             control,
+            #[cfg(feature = "nixl")]
+            signed_requests: _signer.map(|signer| SignedRequests {
+                signer,
+                http: Default::default(),
+            }),
             pools: Pools::new(self.backend),
-        }))
+        })
     }
 }
 
+impl ObjectDataTransportFactory for RdmaProvider {
+    fn create(&self, control: Arc<dyn ControlExecutor>) -> Result<Arc<dyn ObjectDataTransport>> {
+        Ok(self.create_transport(control, None))
+    }
+}
+
+impl TrustedNixlFactory for RdmaProvider {
+    fn create_with_signer(
+        &self,
+        control: Arc<dyn ControlExecutor>,
+        signer: Arc<dyn NixlSigningControl>,
+    ) -> Result<Arc<dyn ObjectDataTransport>> {
+        Ok(self.create_transport(control, Some(signer)))
+    }
+}
+
+#[cfg(feature = "nixl")]
+struct SignedRequests {
+    signer: Arc<dyn NixlSigningControl>,
+    http: tokio::sync::OnceCell<rustfs_nixl::ClientWindowHttp>,
+}
+
 struct Transport {
+    #[cfg(feature = "nixl")]
+    signed_requests: Option<SignedRequests>,
     control: Arc<dyn ControlExecutor>,
     pools: Pools,
     support: Arc<EndpointSupport>,
@@ -173,9 +209,50 @@ fn unknown(source: Error) -> DataTransportError {
 impl Transport {
     async fn exchange(
         &self,
-        request: ControlRequest,
-        exposed: Exposed,
+        mut request: ControlRequest,
+        window: Window,
+        len: usize,
     ) -> DataTransportResult<(ControlResponse, Exposed)> {
+        #[cfg(feature = "nixl")]
+        if window.is_nixl() {
+            let method = request.method.clone();
+            let signed = self.signed_requests.as_ref().ok_or_else(|| {
+                unavailable(Error::UnsupportedFeature(
+                    "This executor cannot prepare native control requests".into(),
+                ))
+            })?;
+            let prepared = signed.signer.prepare(request).await.map_err(unavailable)?;
+            let http = signed
+                .http
+                .get_or_try_init(|| async {
+                    let builder = signed.signer.http_builder().await?;
+                    rustfs_nixl::ClientWindowHttp::new(builder).map_err(crate::buffer::nixl_error)
+                })
+                .await
+                .map_err(unavailable)?;
+            let mut exposed = window
+                .expose(&method, len, &mut HeaderMap::new())
+                .map_err(unavailable)?;
+            let response = exposed
+                .exchange_nixl(http, prepared)
+                .await
+                .map_err(unknown)?;
+            if response.rejected_before_dma {
+                return Err(rejected(Error::Conflict(
+                    "The S3 endpoint rejected the conditional GET before transferring data".into(),
+                )));
+            }
+            return Ok((
+                ControlResponse {
+                    status: response.status,
+                    headers: response.headers,
+                },
+                exposed,
+            ));
+        }
+        let exposed = window
+            .expose(&request.method, len, &mut request.headers)
+            .map_err(unavailable)?;
         match self.control.execute_registered(request).await {
             Ok(RegisteredControlResponse::Response(response)) => Ok((response, exposed)),
             Ok(RegisteredControlResponse::RejectedBeforeDma(error)) => {

@@ -1,13 +1,8 @@
 //! RustFS S3-over-RDMA request and response fields.
 
-#[cfg(feature = "nixl")]
-use http::HeaderValue;
 use http::{HeaderMap, Method, StatusCode};
 use rc_core::{Error, RemotePath, Result};
 use rc_s3::data_transport::ControlRequest;
-#[cfg(feature = "nixl")]
-use rustfs_nixl::{NIXL_AGENT_HEADER, NIXL_BUFFER_HEADER, NIXL_METADATA_HEADER};
-
 pub(crate) const RDMA_REPLY_HEADER: &str = "x-amz-rdma-reply";
 const RDMA_BYTES_TRANSFERRED_HEADER: &str = "x-amz-rdma-bytes-transferred";
 
@@ -23,23 +18,6 @@ pub(crate) fn request(
         query,
         headers,
     }
-}
-
-#[cfg(feature = "nixl")]
-pub(crate) fn bind(
-    headers: &mut HeaderMap,
-    agent: &HeaderValue,
-    metadata: &HeaderValue,
-    address: usize,
-    len: usize,
-) -> Result<()> {
-    let mut buffer = HeaderValue::from_str(&format!("dram:0:{address}:{len}"))
-        .map_err(|_| Error::General("Invalid NIXL buffer description".into()))?;
-    buffer.set_sensitive(true);
-    headers.insert(NIXL_AGENT_HEADER, agent.clone());
-    headers.insert(NIXL_METADATA_HEADER, metadata.clone());
-    headers.insert(NIXL_BUFFER_HEADER, buffer);
-    Ok(())
 }
 
 pub(crate) fn field<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {

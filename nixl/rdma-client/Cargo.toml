@@ -9,21 +9,23 @@ publish = false
 
 [features]
 default = ["nixl"]
-nixl = ["dep:rustfs-nixl", "dep:base64", "dep:getrandom"]
+nixl = ["dep:rustfs-nixl", "dep:getrandom"]
 cuobject = ["dep:rustfs-cuobject-client"]
 
 [dependencies]
 rustfs-cuobject-client = { path = "../cuobject-client", features = ["client"], optional = true }
 rc-core = { path = "../../crates/core" }
 rc-s3 = { path = "../../crates/s3" }
-rustfs-nixl = { git = "https://github.com/rustfs/rustfs", rev = "b86624520c99de06d9e36b971520a7071ca54b4c", features = ["sys"], optional = true }
+rustfs-nixl = { git = "https://github.com/rustfs/rustfs", rev = "d7fd69a92cb42adfcb72af3c0ff464eb8bc07586", features = ["client-http"], optional = true }
 async-trait = "0.1"
-base64 = { version = "0.22", optional = true }
 getrandom = { version = "0.4", optional = true }
 http = "1"
 tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
+reqwest = { version = "0.13", default-features = false }
+aws-credential-types = "1"
+bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
