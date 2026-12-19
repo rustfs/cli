@@ -2,17 +2,39 @@
 //!
 //! Commands for managing service accounts: list, create, update, info, remove.
 
+use std::path::PathBuf;
+
 use clap::Subcommand;
 use serde::Serialize;
 
 use super::get_admin_client;
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
+use crate::secret_input::{SecretSource, can_prompt};
 use rc_core::admin::{
     AdminApi, CreateServiceAccountRequest, ServiceAccount, UpdateServiceAccountRequest,
 };
 
 const DEFAULT_SERVICE_ACCOUNT_EXPIRY: &str = "9999-12-31T23:59:59Z";
+
+const CREATE_AFTER_HELP: &str = "\
+Examples:
+  rc admin service-account create local SA_ACCESS_KEY SA_SECRET_KEY
+  rc admin service-account create local SA_ACCESS_KEY --secret-from-env SA_SECRET
+  rc admin service-account create local SA_ACCESS_KEY --secret-file ./secret.txt
+
+Prefer --secret-from-env or --secret-file over the positional secret key:
+a secret passed as a positional argument is visible to other local users in
+the process list and is saved in shell history.";
+
+const UPDATE_AFTER_HELP: &str = "\
+Examples:
+  rc admin service-account update local SA_ACCESS_KEY --secret-from-env SA_SECRET
+  rc admin service-account update local SA_ACCESS_KEY --secret-file ./secret.txt
+
+Prefer --secret-from-env or --secret-file over --secret-key: a secret passed
+on the command line is visible to other local users in the process list and
+is saved in shell history.";
 
 /// Service account management subcommands
 #[derive(Subcommand, Debug)]
@@ -47,6 +69,7 @@ pub struct ListArgs {
 }
 
 #[derive(clap::Args, Debug)]
+#[command(after_help = CREATE_AFTER_HELP)]
 pub struct CreateArgs {
     /// Alias name of the server
     pub alias: String,
@@ -55,7 +78,26 @@ pub struct CreateArgs {
     pub access_key: String,
 
     /// Secret key for the service account
-    pub secret_key: String,
+    ///
+    /// Prefer --secret-from-env or --secret-file: a positional secret is
+    /// visible to other local users in the process list and shell history.
+    pub secret_key: Option<String>,
+
+    /// Read the service account secret key from this environment variable
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["secret_key", "secret_file"]
+    )]
+    pub secret_from_env: Option<String>,
+
+    /// Read the service account secret key from the first line of this file ("-" reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["secret_key", "secret_from_env"]
+    )]
+    pub secret_file: Option<PathBuf>,
 
     /// Optional name for the service account
     #[arg(long)]
@@ -84,6 +126,7 @@ pub struct CreateArgs {
 }
 
 #[derive(clap::Args, Debug)]
+#[command(after_help = UPDATE_AFTER_HELP)]
 pub struct UpdateArgs {
     /// Alias name of the server
     pub alias: String,
@@ -92,8 +135,28 @@ pub struct UpdateArgs {
     pub access_key: String,
 
     /// Replacement secret key
+    ///
+    /// Prefer --secret-from-env or --secret-file: a secret passed on the
+    /// command line is visible to other local users in the process list and
+    /// shell history.
     #[arg(long)]
     pub secret_key: Option<String>,
+
+    /// Read the replacement secret key from this environment variable
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["secret_key", "secret_file"]
+    )]
+    pub secret_from_env: Option<String>,
+
+    /// Read the replacement secret key from the first line of this file ("-" reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["secret_key", "secret_from_env"]
+    )]
+    pub secret_file: Option<PathBuf>,
 
     /// Replacement name for the service account
     #[arg(long)]
@@ -238,7 +301,7 @@ async fn execute_list(args: ListArgs, formatter: &Formatter) -> ExitCode {
     }
 }
 
-async fn execute_create(args: CreateArgs, formatter: &Formatter) -> ExitCode {
+async fn execute_create(mut args: CreateArgs, formatter: &Formatter) -> ExitCode {
     let policy = match resolve_policy_input(args.policy.as_deref(), args.policy_json.as_deref()) {
         Ok(policy) => policy,
         Err(error) => {
@@ -246,6 +309,12 @@ async fn execute_create(args: CreateArgs, formatter: &Formatter) -> ExitCode {
             return ExitCode::UsageError;
         }
     };
+
+    let secret = match resolve_create_secret(&mut args, formatter) {
+        Ok(secret) => secret,
+        Err(error) => return formatter.fail(ExitCode::UsageError, &error.to_string()),
+    };
+    args.secret_key = Some(secret.to_string());
 
     let client = match get_admin_client(&args.alias, formatter) {
         Ok(c) => c,
@@ -293,6 +362,22 @@ async fn execute_create(args: CreateArgs, formatter: &Formatter) -> ExitCode {
     }
 }
 
+fn resolve_create_secret(
+    args: &mut CreateArgs,
+    formatter: &Formatter,
+) -> rc_core::Result<zeroize::Zeroizing<String>> {
+    if let Some(secret) = args.secret_key.take() {
+        return Ok(zeroize::Zeroizing::new(secret));
+    }
+    let source = SecretSource::resolve(
+        args.secret_from_env.take(),
+        args.secret_file.take(),
+        can_prompt(formatter.is_json()),
+        "secret",
+    )?;
+    source.load(&format!("Secret key for {}: ", args.access_key))
+}
+
 fn build_create_service_account_request(
     args: &CreateArgs,
     policy: Option<String>,
@@ -304,7 +389,7 @@ fn build_create_service_account_request(
         name: args.name.clone().or_else(|| Some(args.access_key.clone())),
         description: args.description.clone(),
         access_key: args.access_key.clone(),
-        secret_key: args.secret_key.clone(),
+        secret_key: args.secret_key.clone().unwrap_or_default(),
         target_user: args
             .user
             .as_ref()
@@ -322,7 +407,7 @@ fn should_retry_with_default_expiry(args: &CreateArgs, error: &rc_core::Error) -
     text.contains("missing field `expiration`") || text.contains("InvalidExpiration")
 }
 
-async fn execute_update(args: UpdateArgs, formatter: &Formatter) -> ExitCode {
+async fn execute_update(mut args: UpdateArgs, formatter: &Formatter) -> ExitCode {
     let policy = match resolve_policy_input(args.policy.as_deref(), args.policy_json.as_deref()) {
         Ok(policy) => policy,
         Err(error) => {
@@ -330,6 +415,10 @@ async fn execute_update(args: UpdateArgs, formatter: &Formatter) -> ExitCode {
             return ExitCode::UsageError;
         }
     };
+
+    if let Err(error) = resolve_update_secret(&mut args) {
+        return formatter.fail(ExitCode::UsageError, &error.to_string());
+    }
 
     let request = build_update_service_account_request(&args, policy);
     if request.is_empty() {
@@ -371,6 +460,21 @@ async fn execute_update(args: UpdateArgs, formatter: &Formatter) -> ExitCode {
             ExitCode::GeneralError
         }
     }
+}
+
+fn resolve_update_secret(args: &mut UpdateArgs) -> rc_core::Result<()> {
+    if args.secret_from_env.is_none() && args.secret_file.is_none() {
+        return Ok(());
+    }
+    let source = SecretSource::resolve(
+        args.secret_from_env.take(),
+        args.secret_file.take(),
+        false,
+        "secret",
+    )?;
+    let secret = source.load("")?;
+    args.secret_key = Some(secret.to_string());
+    Ok(())
 }
 
 fn resolve_policy_input(
@@ -490,6 +594,164 @@ async fn execute_remove(args: RemoveArgs, formatter: &Formatter) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        command: ServiceAccountCommands,
+    }
+
+    #[test]
+    fn create_parses_positional_secret_for_backwards_compatibility() {
+        let cli = TestCli::parse_from([
+            "service-account",
+            "create",
+            "local",
+            "SA_ACCESS_KEY",
+            "SA_SECRET_KEY",
+        ]);
+        match cli.command {
+            ServiceAccountCommands::Create(args) => {
+                assert_eq!(args.secret_key.as_deref(), Some("SA_SECRET_KEY"));
+                assert!(args.secret_from_env.is_none());
+                assert!(args.secret_file.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_parses_secret_from_environment() {
+        let cli = TestCli::parse_from([
+            "service-account",
+            "create",
+            "local",
+            "SA_ACCESS_KEY",
+            "--secret-from-env",
+            "SA_SECRET",
+        ]);
+        match cli.command {
+            ServiceAccountCommands::Create(args) => {
+                assert_eq!(args.secret_key, None);
+                assert_eq!(args.secret_from_env.as_deref(), Some("SA_SECRET"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_parses_secret_file_stdin() {
+        let cli = TestCli::parse_from([
+            "service-account",
+            "create",
+            "local",
+            "SA_ACCESS_KEY",
+            "--secret-file",
+            "-",
+        ]);
+        match cli.command {
+            ServiceAccountCommands::Create(args) => {
+                assert_eq!(args.secret_file, Some(PathBuf::from("-")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_rejects_multiple_secret_sources() {
+        assert!(
+            TestCli::try_parse_from([
+                "service-account",
+                "create",
+                "local",
+                "SA_ACCESS_KEY",
+                "SA_SECRET_KEY",
+                "--secret-file",
+                "secret.txt",
+            ])
+            .is_err()
+        );
+        assert!(
+            TestCli::try_parse_from([
+                "service-account",
+                "create",
+                "local",
+                "SA_ACCESS_KEY",
+                "--secret-from-env",
+                "SA_SECRET",
+                "--secret-file",
+                "secret.txt",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn update_parses_secret_from_environment_and_file() {
+        match TestCli::parse_from([
+            "service-account",
+            "update",
+            "local",
+            "SA_ACCESS_KEY",
+            "--secret-from-env",
+            "SA_SECRET",
+        ])
+        .command
+        {
+            ServiceAccountCommands::Update(args) => {
+                assert_eq!(args.secret_key, None);
+                assert_eq!(args.secret_from_env.as_deref(), Some("SA_SECRET"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        match TestCli::parse_from([
+            "service-account",
+            "update",
+            "local",
+            "SA_ACCESS_KEY",
+            "--secret-file",
+            "-",
+        ])
+        .command
+        {
+            ServiceAccountCommands::Update(args) => {
+                assert_eq!(args.secret_file, Some(PathBuf::from("-")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_rejects_multiple_secret_sources() {
+        assert!(
+            TestCli::try_parse_from([
+                "service-account",
+                "update",
+                "local",
+                "SA_ACCESS_KEY",
+                "--secret-key",
+                "replacement-secret",
+                "--secret-from-env",
+                "SA_SECRET",
+            ])
+            .is_err()
+        );
+        assert!(
+            TestCli::try_parse_from([
+                "service-account",
+                "update",
+                "local",
+                "SA_ACCESS_KEY",
+                "--secret-from-env",
+                "SA_SECRET",
+                "--secret-file",
+                "secret.txt",
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn test_service_account_info_from() {
@@ -516,7 +778,9 @@ mod tests {
         let args = CreateArgs {
             alias: "local".to_string(),
             access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
-            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            secret_key: Some("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string()),
+            secret_from_env: None,
+            secret_file: None,
             name: None,
             description: None,
             policy: None,
@@ -536,7 +800,9 @@ mod tests {
         let args = CreateArgs {
             alias: "local".to_string(),
             access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
-            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            secret_key: Some("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string()),
+            secret_from_env: None,
+            secret_file: None,
             name: Some("manual-name".to_string()),
             description: Some("demo".to_string()),
             policy: None,
@@ -558,7 +824,9 @@ mod tests {
         let args = CreateArgs {
             alias: "local".to_string(),
             access_key: "SA_ACCESS_KEY".to_string(),
-            secret_key: "SA_SECRET_KEY".to_string(),
+            secret_key: Some("SA_SECRET_KEY".to_string()),
+            secret_from_env: None,
+            secret_file: None,
             name: None,
             description: None,
             policy: None,
@@ -576,7 +844,9 @@ mod tests {
         let args = CreateArgs {
             alias: "local".to_string(),
             access_key: "SA_ACCESS_KEY".to_string(),
-            secret_key: "SA_SECRET_KEY".to_string(),
+            secret_key: Some("SA_SECRET_KEY".to_string()),
+            secret_from_env: None,
+            secret_file: None,
             name: None,
             description: None,
             policy: None,
@@ -611,6 +881,8 @@ mod tests {
             alias: "local".to_string(),
             access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
             secret_key: None,
+            secret_from_env: None,
+            secret_file: None,
             name: Some("automation-key".to_string()),
             description: Some("Updated description".to_string()),
             policy: Some("policy.json".to_string()),
@@ -644,6 +916,8 @@ mod tests {
             alias: "local".to_string(),
             access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
             secret_key: None,
+            secret_from_env: None,
+            secret_file: None,
             name: None,
             description: None,
             policy: None,
@@ -661,7 +935,9 @@ mod tests {
         let args = CreateArgs {
             alias: "local".to_string(),
             access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
-            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            secret_key: Some("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string()),
+            secret_from_env: None,
+            secret_file: None,
             name: None,
             description: None,
             policy: None,
@@ -678,7 +954,9 @@ mod tests {
         let args = CreateArgs {
             alias: "local".to_string(),
             access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
-            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            secret_key: Some("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string()),
+            secret_from_env: None,
+            secret_file: None,
             name: None,
             description: None,
             policy: None,

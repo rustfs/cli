@@ -17,8 +17,12 @@ use rc_core::admin::{AdminApi, SecretValue, User, UserCredentialApi, UserStatus}
 const ADD_USER_AFTER_HELP: &str = "\
 Examples:
   rc admin user add local analyst analyst-secret
-  rc admin user add local deployer deployer-secret
-  rc admin user add production readonly-user long-secret-value";
+  rc admin user add local deployer --secret-from-env DEPLOY_SECRET
+  rc admin user add production readonly-user --secret-file ./secret.txt
+
+Prefer --secret-from-env or --secret-file over the positional secret key:
+a secret passed as a positional argument is visible to other local users in
+the process list and is saved in shell history.";
 
 /// User management subcommands
 #[derive(Subcommand, Debug)]
@@ -135,7 +139,26 @@ pub struct AddArgs {
     pub access_key: String,
 
     /// Secret key (password) for the new user
-    pub secret_key: String,
+    ///
+    /// Prefer --secret-from-env or --secret-file: a positional secret is
+    /// visible to other local users in the process list and shell history.
+    pub secret_key: Option<String>,
+
+    /// Read the new user's secret key from this environment variable
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["secret_key", "secret_file"]
+    )]
+    pub secret_from_env: Option<String>,
+
+    /// Read the new user's secret key from the first line of this file ("-" reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["secret_key", "secret_from_env"]
+    )]
+    pub secret_file: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -455,7 +478,7 @@ async fn execute_list(args: ListArgs, formatter: &Formatter) -> ExitCode {
     }
 }
 
-async fn execute_add(args: AddArgs, formatter: &Formatter) -> ExitCode {
+async fn execute_add(mut args: AddArgs, formatter: &Formatter) -> ExitCode {
     let client = match get_admin_client(&args.alias, formatter) {
         Ok(c) => c,
         Err(code) => return code,
@@ -469,7 +492,12 @@ async fn execute_add(args: AddArgs, formatter: &Formatter) -> ExitCode {
         );
     }
 
-    if args.secret_key.len() < 8 {
+    let secret = match resolve_add_secret(&mut args, formatter) {
+        Ok(secret) => secret,
+        Err(error) => return formatter.fail(ExitCode::UsageError, &error.to_string()),
+    };
+
+    if secret.len() < 8 {
         return formatter.fail_with_suggestion(
             ExitCode::UsageError,
             "Secret key must be at least 8 characters long",
@@ -477,7 +505,7 @@ async fn execute_add(args: AddArgs, formatter: &Formatter) -> ExitCode {
         );
     }
 
-    match client.create_user(&args.access_key, &args.secret_key).await {
+    match client.create_user(&args.access_key, secret.as_str()).await {
         Ok(user) => {
             if formatter.is_json() {
                 let output = UserOperationOutput {
@@ -498,6 +526,22 @@ async fn execute_add(args: AddArgs, formatter: &Formatter) -> ExitCode {
             &format!("Failed to create user: {e}"),
         ),
     }
+}
+
+fn resolve_add_secret(
+    args: &mut AddArgs,
+    formatter: &Formatter,
+) -> rc_core::Result<zeroize::Zeroizing<String>> {
+    if let Some(secret) = args.secret_key.take() {
+        return Ok(zeroize::Zeroizing::new(secret));
+    }
+    let source = SecretSource::resolve(
+        args.secret_from_env.take(),
+        args.secret_file.take(),
+        can_prompt(formatter.is_json()),
+        "secret",
+    )?;
+    source.load(&format!("Secret key for {}: ", args.access_key))
 }
 
 async fn execute_info(args: InfoArgs, formatter: &Formatter) -> ExitCode {
@@ -678,6 +722,80 @@ mod tests {
         // Without a target this would be ambiguous with the self-service
         // `account passwd`, so clap must reject it rather than guess.
         assert!(TestCli::try_parse_from(["user", "passwd", "local"]).is_err());
+    }
+
+    #[test]
+    fn add_parses_positional_secret_for_backwards_compatibility() {
+        let cli = TestCli::parse_from(["user", "add", "local", "analyst", "analyst-secret"]);
+        match cli.command {
+            UserCommands::Add(args) => {
+                assert_eq!(args.alias, "local");
+                assert_eq!(args.access_key, "analyst");
+                assert_eq!(args.secret_key.as_deref(), Some("analyst-secret"));
+                assert!(args.secret_from_env.is_none());
+                assert!(args.secret_file.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn add_parses_secret_from_environment() {
+        let cli = TestCli::parse_from([
+            "user",
+            "add",
+            "local",
+            "analyst",
+            "--secret-from-env",
+            "ANALYST_SECRET",
+        ]);
+        match cli.command {
+            UserCommands::Add(args) => {
+                assert_eq!(args.secret_key, None);
+                assert_eq!(args.secret_from_env.as_deref(), Some("ANALYST_SECRET"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn add_parses_secret_file_stdin() {
+        let cli = TestCli::parse_from(["user", "add", "local", "analyst", "--secret-file", "-"]);
+        match cli.command {
+            UserCommands::Add(args) => {
+                assert_eq!(args.secret_file, Some(PathBuf::from("-")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn add_rejects_multiple_secret_sources() {
+        assert!(
+            TestCli::try_parse_from([
+                "user",
+                "add",
+                "local",
+                "analyst",
+                "analyst-secret",
+                "--secret-from-env",
+                "ANALYST_SECRET",
+            ])
+            .is_err()
+        );
+        assert!(
+            TestCli::try_parse_from([
+                "user",
+                "add",
+                "local",
+                "analyst",
+                "--secret-from-env",
+                "ANALYST_SECRET",
+                "--secret-file",
+                "secret.txt",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

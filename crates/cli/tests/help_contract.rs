@@ -944,8 +944,11 @@ fn nested_subcommand_help_contract() {
         },
         HelpCase {
             args: &["admin", "user", "add"],
-            usage: "Usage: rc admin user add [OPTIONS] <ALIAS> <ACCESS_KEY> <SECRET_KEY>",
+            usage: "Usage: rc admin user add [OPTIONS] <ALIAS> <ACCESS_KEY> [SECRET_KEY]",
             expected_tokens: &[
+                "--secret-from-env",
+                "--secret-file",
+                "process list",
                 "Examples:",
                 "rc admin user add local analyst analyst-secret",
             ],
@@ -1191,14 +1194,17 @@ fn nested_subcommand_help_contract() {
         },
         HelpCase {
             args: &["admin", "service-account", "create"],
-            usage: "Usage: rc admin service-account create [OPTIONS] <ALIAS> <ACCESS_KEY> <SECRET_KEY>",
+            usage: "Usage: rc admin service-account create [OPTIONS] <ALIAS> <ACCESS_KEY> [SECRET_KEY]",
             expected_tokens: &[
+                "--secret-from-env",
+                "--secret-file",
                 "--name",
                 "--description",
                 "--policy",
                 "--policy-json",
                 "--expiry",
                 "--user",
+                "process list",
             ],
         },
         HelpCase {
@@ -1206,12 +1212,15 @@ fn nested_subcommand_help_contract() {
             usage: "Usage: rc admin service-account update [OPTIONS] <ALIAS> <ACCESS_KEY>",
             expected_tokens: &[
                 "--secret-key",
+                "--secret-from-env",
+                "--secret-file",
                 "--name",
                 "--description",
                 "--policy",
                 "--policy-json",
                 "--expiry",
                 "--status",
+                "process list",
             ],
         },
         HelpCase {
