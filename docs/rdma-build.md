@@ -62,10 +62,12 @@ windows. Each completed part frees a window for the next part, and S3 receives
 the completion list in part-number order. A new pool sizes each window to the
 next power of two that fits the requested part or range, with a 1 MiB minimum
 and a 64 MiB maximum. A client can reuse its existing larger pool for subsequent
-small requests. For NIXL reads covering an entire 4, 8, or 16 MiB object, the
-client can register four windows for concurrent downloads. If registration fails,
-the transport uses two windows for that size and larger sizes. Uploads and
-other NIXL reads share a limit of two ordinary windows.
+small requests. NIXL reads covering an entire 4, 8, or 16 MiB object share a
+limit of four concurrent windows per client across all three sizes. If
+registration fails, the transport uses two windows for that size and larger
+sizes. Uploads and other NIXL reads share a limit of two ordinary windows.
+When those windows are larger than the four read windows, the client keeps
+both pools so alternating requests can reuse their registrations.
 For large downloads, NIXL and cuObject issue up to two adjacent range GETs
 concurrently. Each request uses the caller's version selector and `If-Match`.
 The CLI checks each response against the version observed by HEAD and the requested range,
