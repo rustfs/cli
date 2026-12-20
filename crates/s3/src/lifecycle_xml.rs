@@ -386,6 +386,7 @@ fn append_filter_xml(
         + usize::from(object_size_greater_than.is_some())
         + usize::from(object_size_less_than.is_some());
     if predicate_count == 0 {
+        xml.push_str("<Filter/>");
         return;
     }
 
@@ -541,6 +542,18 @@ fn xml_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bucket_wide_rule_keeps_an_explicit_filter_on_write() {
+        let rule =
+            "<Rule><Status>Enabled</Status><Filter/><Expiration><Days>1</Days></Expiration></Rule>";
+        let rules = parse_lifecycle_configuration_xml(&format!(
+            "<LifecycleConfiguration>{rule}</LifecycleConfiguration>"
+        ))
+        .expect("valid bucket-wide rule");
+        let xml = build_lifecycle_configuration_xml(&rules);
+        assert!(xml.contains(rule), "{xml}");
+    }
 
     #[test]
     fn abort_only_rule_roundtrips_prefix_and_abort_action() {
