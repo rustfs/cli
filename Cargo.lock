@@ -2538,7 +2538,7 @@ dependencies = [
 
 [[package]]
 name = "rc-core"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -2571,7 +2571,7 @@ dependencies = [
 
 [[package]]
 name = "rc-s3"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2805,7 +2805,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-cli"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "async-trait",
  "clap",
