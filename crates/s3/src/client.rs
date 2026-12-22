@@ -7661,7 +7661,9 @@ impl ObjectStore for S3Client {
     ) -> Result<()> {
         let url = self.replication_url(bucket)?;
         let body = build_replication_configuration_xml(&config).into_bytes();
-        self.xml_request(Method::PUT, url, Some("application/xml"), Some(body))
+        // S3 requires an integrity check on PutBucketReplication, and strict servers
+        // reject the request without one.
+        self.xml_request_inner(Method::PUT, url, Some("application/xml"), Some(body), true)
             .await
             .map_err(|e| match e {
                 Error::Auth(_) => e,
@@ -9347,6 +9349,57 @@ mod tests {
             header_value(&request.headers, "content-md5"),
             Some(expected_md5.as_str())
         );
+        server_handle.join().expect("server thread should finish");
+    }
+
+    #[tokio::test]
+    async fn set_bucket_replication_sends_signed_content_md5_of_body() {
+        let (endpoint, request_receiver, server_handle) = start_replication_extension_test_server(
+            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec(),
+        );
+        let (client, _) = test_s3_client_with_endpoint(&endpoint, None);
+        let config = ReplicationConfiguration {
+            role: "arn:rustfs:replication:us-east-1:123:test".to_string(),
+            rules: vec![rc_core::ReplicationRule {
+                id: "rule-1".to_string(),
+                priority: 1,
+                status: rc_core::ReplicationRuleStatus::Enabled,
+                prefix: Some("logs/".to_string()),
+                tags: None,
+                destination: rc_core::ReplicationDestination {
+                    bucket_arn: "arn:rustfs:replication:us-east-1:123:dest".to_string(),
+                    storage_class: None,
+                },
+                delete_marker_replication: Some(true),
+                existing_object_replication: Some(true),
+                delete_replication: Some(true),
+            }],
+        };
+
+        ObjectStore::set_bucket_replication(&client, "bucket", config)
+            .await
+            .expect("set replication configuration");
+
+        let request = request_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server should capture replication request");
+        assert_eq!(request.method, "PUT");
+        assert_eq!(request.target, "/bucket?replication=");
+        let body = std::str::from_utf8(&request.body).expect("request body is utf8");
+        assert!(body.contains("<ReplicationConfiguration"));
+        let expected_md5 = BASE64_STANDARD.encode(Md5::digest(&request.body));
+        assert_eq!(
+            header_value(&request.headers, "content-md5"),
+            Some(expected_md5.as_str())
+        );
+        let authorization =
+            header_value(&request.headers, "authorization").expect("authorization header");
+        let signed_headers = authorization
+            .split("SignedHeaders=")
+            .nth(1)
+            .and_then(|value| value.split(',').next())
+            .expect("signed headers");
+        assert!(signed_headers.split(';').any(|name| name == "content-md5"));
         server_handle.join().expect("server thread should finish");
     }
 
