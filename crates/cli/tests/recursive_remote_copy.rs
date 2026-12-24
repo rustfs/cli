@@ -912,6 +912,280 @@ fn diff_etag_compare_ignores_the_recorded_identity_without_head() {
     );
 }
 
+/// Serve `objects` from bucket `source`, honoring the requested list prefix the
+/// way S3 does: as a plain string prefix, with no notion of a directory.
+fn prefix_aware_mock(objects: &'static [(&'static str, &'static str)]) -> S3Mock {
+    S3Mock::start(move |request| {
+        if is_list_request(request) {
+            let prefix = requested_prefix(request);
+            let limit = if request.target.contains("max-keys=1&")
+                || request.target.ends_with("max-keys=1")
+            {
+                1
+            } else {
+                objects.len()
+            };
+            let contents = objects
+                .iter()
+                .filter(|(key, _)| key.starts_with(&prefix))
+                .take(limit)
+                .map(|(key, body)| {
+                    format!(
+                        "<Contents><Key>{key}</Key><Size>{}</Size>\
+                         <ETag>&quot;{body}&quot;</ETag></Contents>",
+                        body.len()
+                    )
+                })
+                .collect::<String>();
+            return Response::xml(format!(
+                "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                 <Name>source</Name><Prefix>{prefix}</Prefix>{contents}\
+                 <IsTruncated>false</IsTruncated></ListBucketResult>"
+            ));
+        }
+        if is_copy_request(request) {
+            return copy_result();
+        }
+        if request.method == "HEAD" && request.target.starts_with("/destination/") {
+            return Response::head(1);
+        }
+        let path = request.target.split('?').next().unwrap_or_default();
+        let object = path
+            .strip_prefix("/source/")
+            .and_then(|key| objects.iter().find(|(candidate, _)| *candidate == key));
+        match (request.method.as_str(), object) {
+            ("HEAD", Some((_, body))) => Response::head_with_etag(body.len(), body),
+            ("GET", Some((_, body))) => Response {
+                status: "200 OK",
+                headers: vec![
+                    ("content-length", body.len().to_string()),
+                    ("etag", format!("\"{body}\"")),
+                ],
+                body: body.to_string(),
+            },
+            ("DELETE", Some(_)) => Response {
+                status: "204 No Content",
+                headers: vec![("content-length", "0".to_string())],
+                body: String::new(),
+            },
+            _ => missing_object(),
+        }
+    })
+}
+
+fn requested_prefix(request: &Request) -> String {
+    request
+        .target
+        .split_once('?')
+        .map(|(_, query)| query)
+        .unwrap_or_default()
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("prefix="))
+        .unwrap_or_default()
+        .replace("%2F", "/")
+}
+
+/// Object paths for one HTTP method, without the SDK's query parameters.
+fn request_paths(mock: &S3Mock, selected: impl Fn(&Request) -> bool) -> Vec<String> {
+    let mut paths = mock
+        .requests()
+        .iter()
+        .filter(|request| selected(request))
+        .map(|request| {
+            request
+                .target
+                .split('?')
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths
+}
+
+/// `logsa.txt` and `logs/a.txt` both used to map to `a.txt`, so one overwrote
+/// the other and then both sources were deleted.
+const SIBLING_PREFIX_OBJECTS: &[(&str, &str)] = &[
+    ("logs-old/keep.txt", "sibling-directory"),
+    ("logs/a.txt", "inside"),
+    ("logsa.txt", "sibling-file"),
+];
+
+#[test]
+fn recursive_move_without_trailing_slash_leaves_sibling_prefixes_alone() {
+    for source in ["test/source/logs", "test/source/logs/"] {
+        let mock = prefix_aware_mock(SIBLING_PREFIX_OBJECTS);
+        let output = run_rc(
+            &mock,
+            &["mv", "--recursive", source, "test/destination/archive"],
+        );
+
+        assert!(
+            output.status.success(),
+            "{source}\nstdout: {}\nstderr: {}\nrequests: {:#?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            mock.requests()
+        );
+        assert_eq!(
+            request_paths(&mock, is_copy_request),
+            ["/destination/archive/a.txt"],
+            "{source}"
+        );
+        assert_eq!(
+            request_paths(&mock, |request| request.method == "DELETE"),
+            ["/source/logs/a.txt"],
+            "{source}: only objects inside the prefix may be deleted"
+        );
+    }
+}
+
+#[test]
+fn recursive_move_to_local_leaves_sibling_prefixes_alone() {
+    for source in ["test/source/logs", "test/source/logs/"] {
+        let mock = prefix_aware_mock(SIBLING_PREFIX_OBJECTS);
+        let target = tempfile::tempdir().expect("create download directory");
+        let target_path = target.path().to_str().expect("UTF-8 download path");
+        let output = run_rc(&mock, &["mv", "--recursive", source, target_path]);
+
+        assert!(
+            output.status.success(),
+            "{source}\nstdout: {}\nstderr: {}\nrequests: {:#?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            mock.requests()
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.path().join("a.txt")).expect("read moved object"),
+            "inside",
+            "{source}"
+        );
+        assert_eq!(
+            std::fs::read_dir(target.path())
+                .expect("list download directory")
+                .count(),
+            1,
+            "{source}: sibling objects must not be downloaded"
+        );
+        assert_eq!(
+            request_paths(&mock, |request| request.method == "DELETE"),
+            ["/source/logs/a.txt"],
+            "{source}: only objects inside the prefix may be deleted"
+        );
+    }
+}
+
+/// S3 allows empty key segments, so `logs//a.txt` is a different object from
+/// `logs/a.txt` and must not be written over it.
+#[test]
+fn recursive_move_keeps_empty_key_segments_distinct() {
+    let mock = prefix_aware_mock(&[("logs//a.txt", "double"), ("logs/a.txt", "single")]);
+    let output = run_rc(
+        &mock,
+        &[
+            "mv",
+            "--recursive",
+            "test/source/logs/",
+            "test/destination/archive/",
+        ],
+    );
+
+    assert!(
+        output.status.success(),
+        "stderr: {}\nrequests: {:#?}",
+        String::from_utf8_lossy(&output.stderr),
+        mock.requests()
+    );
+    assert_eq!(
+        request_paths(&mock, is_copy_request),
+        ["/destination/archive//a.txt", "/destination/archive/a.txt"]
+    );
+}
+
+#[test]
+fn recursive_move_of_a_single_object_fails_without_mutation() {
+    let target = tempfile::tempdir().expect("create download directory");
+    let target_path = target.path().to_str().expect("UTF-8 download path");
+    for destination in ["test/destination/archive/", target_path] {
+        let mock = prefix_aware_mock(&[("report.json", "report")]);
+        let output = run_rc(
+            &mock,
+            &["mv", "--recursive", "test/source/report.json", destination],
+        );
+
+        assert_eq!(output.status.code(), Some(2), "{destination}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("without --recursive"),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            mock.requests()
+                .iter()
+                .all(|request| request.method != "PUT" && request.method != "DELETE"),
+            "{destination}: {:#?}",
+            mock.requests()
+        );
+    }
+}
+
+/// `datax.txt` used to replace `data/x.txt` in the comparison because both were
+/// reduced to `x.txt`, so differing trees were reported as identical.
+#[test]
+fn recursive_diff_without_trailing_slash_ignores_sibling_prefixes() {
+    let mock = prefix_aware_mock(&[
+        ("one/data/x.txt", "aaa"),
+        ("one/datax.txt", "same"),
+        ("two/data/x.txt", "bbb"),
+        ("two/datax.txt", "same"),
+    ]);
+    let output = run_rc(
+        &mock,
+        &[
+            "diff",
+            "--recursive",
+            "test/source/one/data",
+            "test/source/two/data",
+        ],
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "stdout: {stdout}");
+    assert!(
+        stdout.contains("0 same, 1 different, 0 only in first, 0 only in second"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn diff_of_single_objects_ignores_longer_sibling_keys() {
+    let mock = prefix_aware_mock(&[
+        ("one/report.json", "same"),
+        ("one/report.json.bak", "old"),
+        ("two/report.json", "same"),
+    ]);
+    let output = run_rc(
+        &mock,
+        &[
+            "diff",
+            "test/source/one/report.json",
+            "test/source/two/report.json",
+        ],
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("1 same, 0 different, 0 only in first, 0 only in second"),
+        "stdout: {stdout}"
+    );
+}
+
 #[test]
 fn single_copy_and_pipe_send_supported_storage_classes() {
     let mock = S3Mock::start(|request| {

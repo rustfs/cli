@@ -11,6 +11,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
 
+use super::cp::recursive_listing_source;
 use super::object_identity::identity_etag_from_metadata;
 use crate::exit_code::ExitCode;
 use crate::output::{Formatter, OutputConfig};
@@ -105,6 +106,19 @@ struct FileInfo {
     identity_etag: Option<String>,
     /// The object changed between LIST and the identity HEAD request.
     snapshot_conflict: bool,
+}
+
+impl FileInfo {
+    fn from_listing(item: ObjectInfo) -> Self {
+        Self {
+            key: item.key,
+            size: item.size_bytes,
+            modified: item.last_modified.map(|modified| modified.to_string()),
+            etag: item.etag,
+            identity_etag: None,
+            snapshot_conflict: false,
+        }
+    }
 }
 
 /// Execute the diff command
@@ -287,9 +301,12 @@ async fn list_objects_map(
     path: &RemotePath,
     recursive: bool,
 ) -> Result<HashMap<String, FileInfo>, rc_core::Error> {
+    // S3 prefixes are plain strings, so `data` also matches `datax.txt`. Read the
+    // path as a directory first and fall back to the single object it may name.
+    let directory = recursive_listing_source(path);
     let mut objects = HashMap::new();
     let mut continuation_token: Option<String> = None;
-    let base_prefix = &path.key;
+    let mut found_children = false;
 
     loop {
         let options = ListOptions {
@@ -299,37 +316,22 @@ async fn list_objects_map(
             ..Default::default()
         };
 
-        let result = client.list_objects(path, options).await?;
+        let result = client.list_objects(&directory, options).await?;
 
+        found_children |= !result.items.is_empty();
         for item in result.items {
             if item.is_dir {
                 continue;
             }
 
-            // Get relative key (remove base prefix)
-            let relative_key = item.key.strip_prefix(base_prefix).unwrap_or(&item.key);
-            let relative_key = relative_key.trim_start_matches('/').to_string();
-
+            let relative_key = item.key.strip_prefix(&directory.key).unwrap_or(&item.key);
             let map_key = if relative_key.is_empty() {
-                // Single object case
-                Path::new(&item.key)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| item.key.clone())
+                // The directory marker itself, for example `data/`
+                object_file_name(&item.key)
             } else {
-                relative_key
+                relative_key.to_string()
             };
-            objects.insert(
-                map_key,
-                FileInfo {
-                    key: item.key,
-                    size: item.size_bytes,
-                    modified: item.last_modified.map(|t| t.to_string()),
-                    etag: item.etag,
-                    identity_etag: None,
-                    snapshot_conflict: false,
-                },
-            );
+            objects.insert(map_key, FileInfo::from_listing(item));
         }
 
         if result.truncated {
@@ -339,7 +341,27 @@ async fn list_objects_map(
         }
     }
 
+    if !found_children && directory.key != path.key {
+        // Listings are ordered by key, so an exact match is always the first result.
+        let options = ListOptions {
+            recursive: true,
+            max_keys: Some(1),
+            ..Default::default()
+        };
+        let result = client.list_objects(path, options).await?;
+        if let Some(item) = result.items.into_iter().find(|item| item.key == path.key) {
+            objects.insert(object_file_name(&item.key), FileInfo::from_listing(item));
+        }
+    }
+
     Ok(objects)
+}
+
+fn object_file_name(key: &str) -> String {
+    Path::new(key)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| key.to_string())
 }
 
 /// Decide whether the second object already holds the first object's data.
