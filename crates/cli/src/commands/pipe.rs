@@ -3,11 +3,10 @@
 //! Reads from stdin and uploads to S3. Useful for piping output from other commands.
 
 use clap::Args;
-use rc_core::{AliasManager, ObjectEncryptionRequest, ObjectStore as _, RemotePath};
+use rc_core::{AliasManager, ObjectEncryptionRequest, RemotePath};
 use rc_s3::S3Client;
 use serde::Serialize;
 use std::fmt;
-use std::io::Read;
 use std::path::PathBuf;
 
 use crate::exit_code::ExitCode;
@@ -158,14 +157,6 @@ pub async fn execute(args: PipeArgs, output_config: OutputConfig) -> ExitCode {
         }
     };
 
-    // Read from stdin
-    let mut buffer = Vec::new();
-    if let Err(e) = std::io::stdin().read_to_end(&mut buffer) {
-        formatter.error(&format!("Failed to read from stdin: {e}"));
-        return ExitCode::GeneralError;
-    }
-
-    let size = buffer.len() as i64;
     let target = RemotePath::new(&alias_name, &bucket, &key);
     let target_display = format!("{alias_name}/{bucket}/{key}");
 
@@ -181,11 +172,22 @@ pub async fn execute(args: PipeArgs, output_config: OutputConfig) -> ExitCode {
             return formatter.fail(exit_code_for_core_error(&error), &error.to_string());
         }
     };
+    let interrupted = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
     match client
-        .put_object_with_options(&target, buffer, &options)
+        .put_object_from_reader_with_options(
+            &target,
+            &mut tokio::io::stdin(),
+            &options,
+            interrupted,
+        )
         .await
     {
         Ok(info) => {
+            let size = info.size_bytes.unwrap_or_default();
             if formatter.is_json() {
                 let output = PipeOutput {
                     status: "success",
