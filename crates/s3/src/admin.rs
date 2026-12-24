@@ -5760,18 +5760,23 @@ impl AdminApi for AdminClient {
         &self,
         bucket: &str,
         target: rc_core::replication::BucketTarget,
-        update: bool,
+        update: Option<&[rc_core::replication::RemoteTargetUpdateGroup]>,
     ) -> Result<String> {
-        let body = serde_json::to_vec(&target).map_err(Error::Json)?;
-        if update {
-            let query: &[(&str, &str)] = &[("bucket", bucket), ("update", "true")];
-            self.request(Method::PUT, "/set-remote-target", Some(query), Some(&body))
-                .await
-        } else {
-            let query: &[(&str, &str)] = &[("bucket", bucket)];
-            self.request(Method::PUT, "/set-remote-target", Some(query), Some(&body))
-                .await
+        let mut query = vec![("bucket", bucket)];
+        if let Some(groups) = update {
+            // The server reports success for an update that names no group
+            // without changing anything.
+            if groups.is_empty() {
+                return Err(Error::General(
+                    "remote target update names no field group".to_string(),
+                ));
+            }
+            query.push(("update", "true"));
+            query.extend(groups.iter().map(|group| (group.query_key(), "true")));
         }
+        let body = serde_json::to_vec(&target).map_err(Error::Json)?;
+        self.request(Method::PUT, "/set-remote-target", Some(&query), Some(&body))
+            .await
     }
 
     async fn list_remote_targets(
@@ -6445,6 +6450,49 @@ mod tests {
         let mut alias = Alias::new("test", endpoint, "", "");
         alias.anonymous = true;
         AdminClient::new(&alias).expect("anonymous admin client should build")
+    }
+
+    #[tokio::test]
+    async fn remote_target_update_names_its_field_groups() {
+        use rc_core::replication::{BucketTarget, RemoteTargetUpdateGroup as Group};
+
+        let arn = "arn:rustfs:replication::id:dest";
+        for (update, query) in [
+            (None, "bucket=source"),
+            (
+                Some([Group::Connection, Group::Sync, Group::Proxy].as_slice()),
+                "bucket=source&update=true&creds=true&sync=true&proxy=true",
+            ),
+            (
+                Some([Group::HealthCheck, Group::Bandwidth, Group::Path].as_slice()),
+                "bucket=source&update=true&healthcheck=true&bandwidth=true&path=true",
+            ),
+        ] {
+            let (endpoint, receiver, handle) =
+                start_admin_test_server("200 OK", r#""arn:rustfs:replication::id:dest""#);
+            let returned = admin_client_for_endpoint(&endpoint)
+                .set_remote_target("source", BucketTarget::default(), update)
+                .await
+                .expect("set remote target");
+            assert_eq!(returned, arn);
+            let request = receiver.recv().expect("captured request");
+            assert_eq!(request.method, "PUT");
+            assert_eq!(
+                request.target,
+                format!("/rustfs/admin/v3/set-remote-target?{query}")
+            );
+            handle.join().expect("server thread");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_target_update_without_field_groups_is_rejected() {
+        // Nothing listens here: the error has to come before any request.
+        let error = admin_client_for_endpoint("http://127.0.0.1:1")
+            .set_remote_target("source", Default::default(), Some(&[]))
+            .await
+            .expect_err("an update without field groups changes nothing");
+        assert!(error.to_string().contains("no field group"), "{error}");
     }
 
     #[tokio::test]

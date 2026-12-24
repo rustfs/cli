@@ -61,6 +61,10 @@ rc bucket replication resync status local/reports --target-arn arn:rustfs:replic
 
 Replication generally requires versioning on source and destination buckets. The target bucket is resolved through its own alias, so configure both source and destination aliases before adding rules.
 
+`replication update` changes only the target settings named on the command line. `--insecure` and `--ca-cert` make the server replace the target's whole connection settings, including the secret key, which target listings never return. `rc` takes the secret key from an alias that has the same endpoint and access key as the target, and exits with code 5 before changing anything when there is none. The server fixes a target's storage class when it creates the target, so `--storage-class` exits with code 7 unless it names the current storage class.
+
+`replication import` applies the bandwidth, sync, health check, proxy, and path values in the file to a target that already exists on the bucket. The same alias and storage class rules apply when the file changes that target's TLS settings, access key, or storage class. An import stops at the first target that fails and keeps the updates it already made to earlier targets. Files exported by `rc` 0.1.40 or earlier can record a bandwidth limit of `0` for a target that has one, so check that value before importing them.
+
 `replication diff` calls the RustFS Admin API to scan object versions that are pending or failed replication. It reports object keys, version IDs, delete-marker state, sizes, replication statuses, and last-modified timestamps. The request has no body and may be narrowed with `--prefix`.
 
 The command accepts at most 8 MiB for either a successful or error response. JSON output uses output schema v3 with the `replication` family and `diff` operation. Unknown server fields are preserved under `extensions`.

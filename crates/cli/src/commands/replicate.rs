@@ -10,13 +10,13 @@ use rc_core::admin::{
     ReplicationMetricScope, ReplicationMetrics, ReplicationMrf,
 };
 use rc_core::replication::{
-    BucketTarget, BucketTargetCredentials, ReplicationCheckPhase, ReplicationCheckPhaseState,
-    ReplicationCheckPhases, ReplicationCheckResult, ReplicationCheckStatus, ReplicationCheckTarget,
-    ReplicationConfiguration, ReplicationDestination, ReplicationResyncStartOptions,
-    ReplicationResyncStartResult, ReplicationResyncStatus, ReplicationResyncTargetStatus,
-    ReplicationRule, ReplicationRuleStatus,
+    BucketTarget, BucketTargetCredentials, RemoteTargetUpdateGroup, ReplicationCheckPhase,
+    ReplicationCheckPhaseState, ReplicationCheckPhases, ReplicationCheckResult,
+    ReplicationCheckStatus, ReplicationCheckTarget, ReplicationConfiguration,
+    ReplicationDestination, ReplicationResyncStartOptions, ReplicationResyncStartResult,
+    ReplicationResyncStatus, ReplicationResyncTargetStatus, ReplicationRule, ReplicationRuleStatus,
 };
-use rc_core::{AliasManager, Error, ObjectStore as _};
+use rc_core::{Alias, AliasManager, Error, ObjectStore as _};
 use rc_s3::{AdminClient, S3Client};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -252,7 +252,8 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub priority: Option<i32>,
 
-    /// Storage class override at destination
+    /// Storage class at destination. An existing target keeps the one it was
+    /// created with, so any other value is rejected.
     #[arg(long)]
     pub storage_class: Option<String>,
 
@@ -277,13 +278,15 @@ pub struct UpdateArgs {
     pub disable_proxy: Option<bool>,
 
     /// Skip TLS certificate verification for this bucket replication target.
-    /// Intended for development or test environments.
+    /// Intended for development or test environments. Needs an alias for the
+    /// target endpoint that uses the target's access key.
     #[arg(long)]
     pub insecure: bool,
 
     /// Read a local PEM CA certificate file and upload its content for this
     /// bucket replication target. The path is resolved on the CLI machine,
-    /// not on the RustFS server.
+    /// not on the RustFS server. Needs an alias for the target endpoint that
+    /// uses the target's access key.
     #[arg(long, value_name = "FILE")]
     pub ca_cert: Option<PathBuf>,
 
@@ -966,7 +969,7 @@ async fn execute_add(args: AddArgs, output_config: OutputConfig) -> ExitCode {
 
     // Register remote target via admin API → get ARN
     let arn = match admin_client
-        .set_remote_target(&source_bucket, target, false)
+        .set_remote_target(&source_bucket, target, None)
         .await
     {
         Ok(arn) => arn,
@@ -1133,23 +1136,32 @@ async fn execute_update(args: UpdateArgs, output_config: OutputConfig) -> ExitCo
             }
         };
 
-        apply_target_updates(&mut target, &args, &tls_settings);
-
-        let updated_arn = match admin_client
-            .set_remote_target(&source_bucket, target, true)
-            .await
+        if let Some(storage_class) = &args.storage_class
+            && let Err(code) = check_target_storage_class(&target, storage_class, &formatter)
         {
-            Ok(arn) => arn,
-            Err(error) => {
-                formatter.error(&format!("Failed to update remote target: {error}"));
-                return ExitCode::GeneralError;
-            }
-        };
+            return code;
+        }
 
-        if updated_arn != current_target_arn {
-            let mut arn_map = HashMap::new();
-            arn_map.insert(current_target_arn.clone(), updated_arn);
-            remap_replication_arns(&mut config, &arn_map);
+        let groups = apply_target_updates(&mut target, &args, &tls_settings);
+        if !groups.is_empty() {
+            let updated_arn = match update_remote_target(
+                &admin_client,
+                &source_bucket,
+                target,
+                &groups,
+                &formatter,
+            )
+            .await
+            {
+                Ok(arn) => arn,
+                Err(code) => return code,
+            };
+
+            if updated_arn != current_target_arn {
+                let mut arn_map = HashMap::new();
+                arn_map.insert(current_target_arn.clone(), updated_arn);
+                remap_replication_arns(&mut config, &arn_map);
+            }
         }
     }
 
@@ -1902,17 +1914,26 @@ async fn execute_import(args: ImportArgs, output_config: OutputConfig) -> ExitCo
             let resolved_arn = if let Some(existing_target) =
                 find_matching_remote_target(&existing_targets, &target)
             {
-                target.arn = existing_target.arn.clone();
-                match admin_client.set_remote_target(&bucket, target, true).await {
+                // Exports by older clients leave the storage class empty.
+                if !target.storage_class.is_empty()
+                    && let Err(code) = check_target_storage_class(
+                        existing_target,
+                        &target.storage_class,
+                        &formatter,
+                    )
+                {
+                    return code;
+                }
+                let groups = merge_imported_target(&mut target, existing_target);
+                match update_remote_target(&admin_client, &bucket, target, &groups, &formatter)
+                    .await
+                {
                     Ok(arn) => arn,
-                    Err(error) => {
-                        formatter.error(&format!("Failed to update remote target: {error}"));
-                        return ExitCode::GeneralError;
-                    }
+                    Err(code) => return code,
                 }
             } else {
                 target.arn.clear();
-                match admin_client.set_remote_target(&bucket, target, false).await {
+                match admin_client.set_remote_target(&bucket, target, None).await {
                     Ok(arn) => arn,
                     Err(error) => {
                         formatter.error(&format!("Failed to create remote target: {error}"));
@@ -2887,29 +2908,188 @@ fn target_level_updates_requested(args: &UpdateArgs) -> bool {
         || args.ca_cert.is_some()
 }
 
+/// Apply the requested target settings and return the field groups they belong to.
+///
+/// The storage class has no group; see [`check_target_storage_class`].
 fn apply_target_updates(
     target: &mut BucketTarget,
     args: &UpdateArgs,
     tls_settings: &ReplicationTargetTlsSettings,
-) {
-    if let Some(storage_class) = &args.storage_class {
-        target.storage_class = storage_class.clone();
-    }
+) -> Vec<RemoteTargetUpdateGroup> {
+    let mut groups = Vec::new();
     if let Some(bandwidth) = args.bandwidth {
         target.bandwidth_limit = bandwidth;
+        groups.push(RemoteTargetUpdateGroup::Bandwidth);
     }
     if let Some(sync) = args.sync {
         target.replication_sync = sync;
+        groups.push(RemoteTargetUpdateGroup::Sync);
     }
     if let Some(healthcheck_seconds) = args.healthcheck_seconds {
         target.health_check_duration = healthcheck_seconds;
+        groups.push(RemoteTargetUpdateGroup::HealthCheck);
     }
     if let Some(disable_proxy) = args.disable_proxy {
         target.disable_proxy = disable_proxy;
+        groups.push(RemoteTargetUpdateGroup::Proxy);
     }
     if args.insecure || args.ca_cert.is_some() {
         apply_replication_target_tls_settings(target, tls_settings);
+        groups.push(RemoteTargetUpdateGroup::Connection);
     }
+    groups
+}
+
+/// Prepare an imported target as an update of `existing` and return the field
+/// groups to send.
+///
+/// The file decides every plain value. The connection group is sent only when
+/// the file changes it, because it needs the secret key, which exports omit.
+fn merge_imported_target(
+    target: &mut BucketTarget,
+    existing: &BucketTarget,
+) -> Vec<RemoteTargetUpdateGroup> {
+    let mut groups = vec![
+        RemoteTargetUpdateGroup::Bandwidth,
+        RemoteTargetUpdateGroup::Sync,
+        RemoteTargetUpdateGroup::HealthCheck,
+        RemoteTargetUpdateGroup::Proxy,
+        RemoteTargetUpdateGroup::Path,
+    ];
+
+    // The connection group is replaced as a whole, so keep the stored value of
+    // each setting that the file leaves out.
+    target.arn = existing.arn.clone();
+    if target.credentials.as_ref().is_none_or(|credentials| {
+        credentials.access_key.is_empty() && credentials.secret_key.is_empty()
+    }) {
+        target.credentials = existing.credentials.clone();
+    }
+    if target.skip_tls_verify.is_none() {
+        target.skip_tls_verify = existing.skip_tls_verify;
+    }
+    if target.ca_cert_pem.is_none() {
+        target.ca_cert_pem = existing.ca_cert_pem.clone();
+    }
+
+    let has_secret_key = target
+        .credentials
+        .as_ref()
+        .is_some_and(|credentials| !credentials.secret_key.is_empty());
+    if has_secret_key
+        || target_access_key(target) != target_access_key(existing)
+        || target.skip_tls_verify.unwrap_or_default()
+            != existing.skip_tls_verify.unwrap_or_default()
+        || target.ca_cert_pem.as_deref().unwrap_or_default()
+            != existing.ca_cert_pem.as_deref().unwrap_or_default()
+    {
+        groups.push(RemoteTargetUpdateGroup::Connection);
+    }
+    groups
+}
+
+/// Fail when `storage_class` differs from the one the target was created with:
+/// the server has no field group for it and would ignore the change.
+fn check_target_storage_class(
+    target: &BucketTarget,
+    storage_class: &str,
+    formatter: &Formatter,
+) -> Result<(), ExitCode> {
+    if target.storage_class == storage_class {
+        return Ok(());
+    }
+    let current = match target.storage_class.as_str() {
+        "" => "unset",
+        current => current,
+    };
+    Err(formatter.fail_with_suggestion(
+        ExitCode::UnsupportedFeature,
+        &format!(
+            "The storage class of an existing replication target cannot be changed (current: {current}, requested: {storage_class})"
+        ),
+        "The server sets the storage class only when it creates the target. Leave it unchanged to apply the other settings.",
+    ))
+}
+
+/// Send the named field groups of `target`, adding the secret key when the
+/// connection group needs it.
+async fn update_remote_target(
+    admin_client: &AdminClient,
+    bucket: &str,
+    mut target: BucketTarget,
+    groups: &[RemoteTargetUpdateGroup],
+    formatter: &Formatter,
+) -> Result<String, ExitCode> {
+    if groups.contains(&RemoteTargetUpdateGroup::Connection) {
+        add_target_secret_key(&mut target, formatter)?;
+    }
+    admin_client
+        .set_remote_target(bucket, target, Some(groups))
+        .await
+        .map_err(|error| {
+            formatter.fail(
+                ExitCode::GeneralError,
+                &format!("Failed to update remote target: {error}"),
+            )
+        })
+}
+
+/// Take a missing secret key from the alias for the same endpoint and access
+/// key, because target listings never include it.
+///
+/// A stale alias cannot break the target: the server connects with the new
+/// credentials before it stores them.
+fn add_target_secret_key(target: &mut BucketTarget, formatter: &Formatter) -> Result<(), ExitCode> {
+    if target
+        .credentials
+        .as_ref()
+        .is_some_and(|credentials| !credentials.secret_key.is_empty())
+    {
+        return Ok(());
+    }
+
+    let aliases = AliasManager::new()
+        .and_then(|manager| manager.list())
+        .map_err(|error| {
+            formatter.fail(
+                ExitCode::GeneralError,
+                &format!("Failed to load aliases: {error}"),
+            )
+        })?;
+    let Some(alias) = find_target_alias(&aliases, target) else {
+        let scheme = if target.secure { "https" } else { "http" };
+        return Err(formatter.fail_with_suggestion(
+            ExitCode::NotFound,
+            &format!(
+                "Changing the TLS settings or credentials of a replication target requires its secret key, and no alias has the endpoint {scheme}://{} with the target's access key",
+                target.endpoint
+            ),
+            "Add an alias for the target endpoint with `rc alias set ...`, using the credentials the replication target uses, then retry.",
+        ));
+    };
+    target.credentials = Some(BucketTargetCredentials {
+        access_key: alias.access_key.clone(),
+        secret_key: alias.secret_key.clone(),
+    });
+    Ok(())
+}
+
+fn find_target_alias<'a>(aliases: &'a [Alias], target: &BucketTarget) -> Option<&'a Alias> {
+    let access_key = target_access_key(target);
+    aliases.iter().find(|alias| {
+        let (endpoint, secure) = remote_target_endpoint(&alias.endpoint, alias.insecure);
+        !alias.secret_key.is_empty()
+            && alias.access_key == access_key
+            && secure == target.secure
+            && endpoint.eq_ignore_ascii_case(&target.endpoint)
+    })
+}
+
+fn target_access_key(target: &BucketTarget) -> &str {
+    target
+        .credentials
+        .as_ref()
+        .map_or("", |credentials| credentials.access_key.as_str())
 }
 
 fn remap_replication_arns(
@@ -3548,8 +3728,9 @@ mod tests {
         };
         let tls_settings = build_replication_target_tls_settings(true, None).expect("tls settings");
 
-        apply_target_updates(&mut target, &args, &tls_settings);
+        let groups = apply_target_updates(&mut target, &args, &tls_settings);
 
+        assert_eq!(groups, [RemoteTargetUpdateGroup::Connection]);
         assert_eq!(target.skip_tls_verify, Some(true));
         assert_eq!(target.ca_cert_pem, None);
     }

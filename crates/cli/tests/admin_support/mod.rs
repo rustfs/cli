@@ -330,3 +330,36 @@ pub fn rc_host_alias(endpoint: &str) -> String {
     let (_, endpoint_authority) = endpoint.split_once("://").expect("endpoint has scheme");
     format!("http://ACCESS_KEY:SECRET_KEY@{endpoint_authority}")
 }
+
+/// Serve every request through `route` until the test process exits.
+///
+/// Requests are sent to the receiver before the response is written, so all of
+/// a command's requests are available once the command has finished.
+#[allow(dead_code)]
+pub fn start_routed_test_server(
+    route: impl Fn(&CapturedAdminRequest) -> (&'static str, String) + Send + 'static,
+) -> (String, Receiver<CapturedAdminRequest>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind routed test server");
+    let endpoint = format!("http://{}", listener.local_addr().expect("server address"));
+    let (sender, receiver) = mpsc::channel();
+
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("accept routed request");
+            let request = read_admin_request(&mut stream);
+            let (status, body) = route(&request);
+            if sender.send(request).is_err() {
+                return;
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write routed response");
+        }
+    });
+
+    (endpoint, receiver)
+}
