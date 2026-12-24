@@ -395,11 +395,14 @@ pub trait AdminApi: Send + Sync {
     // ==================== Replication Target Operations ====================
 
     /// Set a remote replication target for a bucket, returns the ARN
+    ///
+    /// `update` is `None` to create a target, or the field groups to change on
+    /// the existing target that `target.arn` names.
     async fn set_remote_target(
         &self,
         bucket: &str,
         target: crate::replication::BucketTarget,
-        update: bool,
+        update: Option<&[crate::replication::RemoteTargetUpdateGroup]>,
     ) -> Result<String>;
 
     /// List remote replication targets for a bucket

@@ -318,13 +318,14 @@ pub struct BucketTarget {
     #[serde(default)]
     pub region: String,
 
-    #[serde(alias = "bandwidth", default)]
+    // Listings use the madmin names `bandwidthlimit` and `storageclass`.
+    #[serde(alias = "bandwidth", alias = "bandwidthlimit", default)]
     pub bandwidth_limit: i64,
 
     #[serde(rename = "replicationSync", default)]
     pub replication_sync: bool,
 
-    #[serde(default)]
+    #[serde(alias = "storageclass", default)]
     pub storage_class: String,
 
     #[serde(rename = "healthCheckDuration", default)]
@@ -335,6 +336,36 @@ pub struct BucketTarget {
 
     #[serde(rename = "isOnline", default)]
     pub online: bool,
+}
+
+/// Fields of an existing remote target that the server changes together.
+///
+/// An update changes only the groups it names, whatever else its body holds.
+/// Region and storage class belong to no group: they are fixed on creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteTargetUpdateGroup {
+    /// Endpoint, target bucket, credentials and TLS settings. The server
+    /// replaces all of them, so the body must be complete, secret key included.
+    Connection,
+    Sync,
+    Proxy,
+    HealthCheck,
+    Bandwidth,
+    Path,
+}
+
+impl RemoteTargetUpdateGroup {
+    /// Query parameter that names this group in an update request.
+    pub const fn query_key(self) -> &'static str {
+        match self {
+            Self::Connection => "creds",
+            Self::Sync => "sync",
+            Self::Proxy => "proxy",
+            Self::HealthCheck => "healthcheck",
+            Self::Bandwidth => "bandwidth",
+            Self::Path => "path",
+        }
+    }
 }
 
 /// Credentials for a remote bucket target
@@ -473,6 +504,15 @@ mod tests {
         assert_eq!(target.target_bucket, "dst");
         assert!(target.online);
         assert_eq!(target.target_type, "replication");
+    }
+
+    #[test]
+    fn bucket_target_reads_madmin_listing_names() {
+        let json =
+            r#"{"endpoint":"host:9000","bandwidthlimit":209715200,"storageclass":"STANDARD"}"#;
+        let target: BucketTarget = serde_json::from_str(json).unwrap();
+        assert_eq!(target.bandwidth_limit, 209_715_200);
+        assert_eq!(target.storage_class, "STANDARD");
     }
 
     #[test]
