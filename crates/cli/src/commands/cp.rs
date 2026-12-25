@@ -2784,7 +2784,11 @@ fn normalize_remote_prefix(key: &str, policy: ObjectKeyPolicy) -> rc_core::Resul
     normalize_relative_key(key, policy)
 }
 
-fn recursive_listing_source(source: &RemotePath) -> RemotePath {
+/// Scope a recursive listing to the children of `source`.
+///
+/// S3 prefixes are plain strings, so listing `logs` also returns `logs-old/x`
+/// and `logs.txt`. Ending the prefix with `/` keeps those siblings out.
+pub(super) fn recursive_listing_source(source: &RemotePath) -> RemotePath {
     let key = if source.key.is_empty() || source.key.ends_with('/') {
         source.key.clone()
     } else {

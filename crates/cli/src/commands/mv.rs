@@ -271,12 +271,13 @@ async fn move_s3_prefix_to_local(
         }
     };
 
+    let listing_source = cp::recursive_listing_source(src);
     let mut continuation_token = None;
     let mut objects = Vec::new();
     loop {
         let result = match client
             .list_objects(
-                src,
+                &listing_source,
                 ListOptions {
                     recursive: true,
                     max_keys: Some(1000),
@@ -300,6 +301,10 @@ async fn move_s3_prefix_to_local(
         continuation_token = result.continuation_token;
     }
 
+    if objects.is_empty() && names_single_object(&client, src).await {
+        return fail_single_object_recursive_move(src, formatter);
+    }
+
     let mut cp_args = cp::CpArgs::single(src.to_string(), dst.to_string_lossy().to_string());
     cp_args.recursive = true;
     cp_args.continue_on_error = args.continue_on_error;
@@ -309,7 +314,7 @@ async fn move_s3_prefix_to_local(
     for item in objects {
         let relative = match cp::safe_download_relative_path(
             &item.key,
-            &src.key,
+            &listing_source.key,
             rc_core::ObjectKeyPolicy::for_local_destination(false),
         ) {
             Ok(relative) => relative,
@@ -368,6 +373,21 @@ async fn move_s3_prefix_to_local(
     } else {
         ExitCode::GeneralError
     }
+}
+
+/// Whether `path` is an object rather than a prefix.
+///
+/// Only consulted when a recursive listing is empty, to tell a mistyped
+/// `--recursive` apart from a prefix that has nothing to move.
+async fn names_single_object(client: &S3Client, path: &RemotePath) -> bool {
+    !path.key.is_empty() && !path.key.ends_with('/') && client.head_object(path).await.is_ok()
+}
+
+fn fail_single_object_recursive_move(source: &RemotePath, formatter: &Formatter) -> ExitCode {
+    formatter.fail(
+        ExitCode::UsageError,
+        &format!("Source '{source}' is an object, not a prefix; move it without --recursive"),
+    )
 }
 
 /// Copy one object for a move, picking the transfer that the alias pair allows.
@@ -543,7 +563,7 @@ async fn move_s3_to_s3(
         let mut continuation_token: Option<String> = None;
         let mut moved_count = 0usize;
         let mut error_count = 0usize;
-        let src_prefix = src.key.clone();
+        let listing_source = cp::recursive_listing_source(src);
         let mut objects = Vec::new();
 
         loop {
@@ -553,7 +573,7 @@ async fn move_s3_to_s3(
                 ..Default::default()
             };
 
-            let list_result = match client.list_objects(src, list_opts).await {
+            let list_result = match client.list_objects(&listing_source, list_opts).await {
                 Ok(result) => result,
                 Err(e) => {
                     formatter.error(&format!("Failed to list source objects: {e}"));
@@ -577,16 +597,16 @@ async fn move_s3_to_s3(
             };
         }
 
+        if objects.is_empty() && names_single_object(&client, src).await {
+            return fail_single_object_recursive_move(src, formatter);
+        }
+
         for item in &objects {
-            let relative = if src_prefix.is_empty() {
-                item.key.clone()
-            } else if let Some(rest) = item.key.strip_prefix(&src_prefix) {
-                rest.trim_start_matches('/').to_string()
-            } else {
+            let Some(relative) = item.key.strip_prefix(&listing_source.key) else {
                 error_count += 1;
                 formatter.error(&format!(
                     "Source listing returned key '{}' outside prefix '{}'",
-                    item.key, src_prefix
+                    item.key, listing_source.key
                 ));
                 if !args.continue_on_error {
                     return ExitCode::GeneralError;
@@ -607,7 +627,7 @@ async fn move_s3_to_s3(
             }
 
             let target_key = if dst.key.is_empty() {
-                relative.clone()
+                relative.to_string()
             } else if dst.key.ends_with('/') {
                 format!("{}{}", dst.key, relative)
             } else {
