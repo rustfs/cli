@@ -201,6 +201,7 @@ use diagnostics::{
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CapabilityCacheKey {
     endpoint: String,
+    deployment_id: String,
     region: String,
     credential_fingerprint: String,
     transport_security_fingerprint: String,
@@ -2584,7 +2585,7 @@ struct ClusterSnapshotPayload {
 }
 
 impl AdminClient {
-    fn capability_cache_key(&self) -> CapabilityCacheKey {
+    fn capability_cache_key(&self, deployment_id: &str) -> CapabilityCacheKey {
         let mut hasher = Sha256::new();
         if self.anonymous {
             hasher.update(b"anonymous");
@@ -2608,40 +2609,36 @@ impl AdminClient {
 
         CapabilityCacheKey {
             endpoint: self.endpoint.clone(),
+            deployment_id: deployment_id.to_owned(),
             region: self.region.clone(),
             credential_fingerprint: hex::encode(hasher.finalize()),
             transport_security_fingerprint: self.transport_security_fingerprint.clone(),
         }
     }
 
-    fn cached_capabilities(&self) -> Result<Option<CapabilityReport>> {
-        capability_cache()
+    fn cached_capabilities(
+        key: &CapabilityCacheKey,
+        server_version: Option<&str>,
+        refresh: bool,
+    ) -> Result<Option<CapabilityReport>> {
+        let mut cache = capability_cache()
             .lock()
-            .map(|cache| cache.get(&self.capability_cache_key()).cloned())
-            .map_err(|_| Error::General("Capability cache lock is poisoned".to_string()))
+            .map_err(|_| Error::General("Capability cache lock is poisoned".to_string()))?;
+        if let Some(report) = cache
+            .get(key)
+            .filter(|report| !refresh && report.server_version.as_deref() == server_version)
+        {
+            return Ok(Some(report.clone()));
+        }
+        cache.remove(key);
+        Ok(None)
     }
 
-    fn store_capabilities(&self, report: &CapabilityReport) -> Result<()> {
-        capability_cache()
-            .lock()
-            .map_err(|_| Error::General("Capability cache lock is poisoned".to_string()))?
-            .insert(self.capability_cache_key(), report.clone());
-        Ok(())
-    }
-
-    async fn discover_capabilities_uncached(&self) -> Result<CapabilityReport> {
-        let cluster_info = self
-            .request_bounded_json_url::<ServerInfoResponse>(Method::GET, self.admin_url("/info"))
-            .await?
-            .info;
-        let server_version = cluster_info.servers.as_ref().and_then(|servers| {
-            servers
-                .iter()
-                .map(|server| server.version.trim())
-                .find(|version| !version.is_empty())
-                .map(str::to_string)
-        });
-
+    async fn discover_capabilities_uncached(
+        &self,
+        server_version: Option<String>,
+        mut cache_key: Option<CapabilityCacheKey>,
+    ) -> Result<CapabilityReport> {
         let runtime = match self
             .request_v4::<RuntimeCapabilitiesSnapshot>(Method::GET, "/runtime/capabilities")
             .await
@@ -2670,6 +2667,7 @@ impl AdminClient {
                 catalog.extensions
             }
             Err(Error::NotFound(_)) => {
+                cache_key = None;
                 capabilities.push(version_gated_entry(
                     "admin.extensions-catalog",
                     "The extensions catalog route is not available on this server version",
@@ -2677,6 +2675,7 @@ impl AdminClient {
                 Vec::new()
             }
             Err(Error::UnsupportedFeature(reason)) => {
+                cache_key = None;
                 capabilities.push(CapabilityEntry {
                     name: "admin.extensions-catalog".to_string(),
                     availability: CapabilityAvailability::Stubbed,
@@ -2714,6 +2713,7 @@ impl AdminClient {
                 )
             }
             Err(Error::NotFound(_)) => {
+                cache_key = None;
                 capabilities.push(version_gated_entry(
                     "admin.cluster-snapshot-route",
                     "The cluster snapshot route is not available on this server version",
@@ -2725,6 +2725,7 @@ impl AdminClient {
                 }
             }
             Err(Error::UnsupportedFeature(reason)) => {
+                cache_key = None;
                 capabilities.push(CapabilityEntry {
                     name: "admin.cluster-snapshot-route".to_string(),
                     availability: CapabilityAvailability::Stubbed,
@@ -2755,7 +2756,7 @@ impl AdminClient {
         add_known_server_capabilities(server_version.as_deref(), &mut capabilities);
         capabilities.sort_by(|left, right| left.name.cmp(&right.name));
 
-        Ok(CapabilityReport {
+        let report = CapabilityReport {
             server_version,
             runtime_path: "/rustfs/admin/v4/runtime/capabilities".to_string(),
             extensions_path: "/rustfs/admin/v4/extensions/catalog".to_string(),
@@ -2763,7 +2764,14 @@ impl AdminClient {
             capabilities,
             extensions,
             cluster,
-        })
+        };
+        if let Some(key) = cache_key {
+            capability_cache()
+                .lock()
+                .map_err(|_| Error::General("Capability cache lock is poisoned".to_string()))?
+                .insert(key, report.clone());
+        }
+        Ok(report)
     }
 }
 
@@ -3836,13 +3844,32 @@ impl AdminClient {
 #[async_trait]
 impl CapabilityApi for AdminClient {
     async fn discover_capabilities(&self, refresh: bool) -> Result<CapabilityReport> {
-        if !refresh && let Some(report) = self.cached_capabilities()? {
+        // A management address can be reused for a different deployment.
+        let cluster_info = self
+            .request_bounded_json_url::<ServerInfoResponse>(Method::GET, self.admin_url("/info"))
+            .await?
+            .info;
+        let server_version = cluster_info.servers.as_ref().and_then(|servers| {
+            servers
+                .iter()
+                .map(|server| server.version.trim())
+                .find(|version| !version.is_empty())
+                .map(str::to_string)
+        });
+        let cache_key = cluster_info
+            .deployment_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| self.capability_cache_key(id));
+        if let Some(key) = cache_key.as_ref()
+            && let Some(report) =
+                Self::cached_capabilities(key, server_version.as_deref(), refresh)?
+        {
             return Ok(report);
         }
 
-        let report = self.discover_capabilities_uncached().await?;
-        self.store_capabilities(&report)?;
-        Ok(report)
+        self.discover_capabilities_uncached(server_version, cache_key)
+            .await
     }
 }
 
@@ -6863,7 +6890,7 @@ mod tests {
         );
     }
 
-    const CAPABILITY_INFO_RESPONSE: &str = r#"{"info":{"mode":"distributed","servers":[{"endpoint":"http://node1:9000","state":"online","version":"1.0.0-beta.10","drives":[]}]}}"#;
+    const CAPABILITY_INFO_RESPONSE: &str = r#"{"info":{"mode":"distributed","deploymentID":"fixture-cluster","servers":[{"endpoint":"http://node1:9000","state":"online","version":"1.0.0-beta.10","drives":[]}]}}"#;
     const UNKNOWN_CAPABILITY_INFO_RESPONSE: &str = r#"{"info":{"mode":"distributed","servers":[{"endpoint":"http://node1:9000","state":"online","version":"1.0.0-beta.11","drives":[]}]}}"#;
     const RC3_CAPABILITY_INFO_RESPONSE: &str = r#"{"info":{"mode":"distributed","servers":[{"endpoint":"http://node1:9000","state":"online","version":"1.0.0-rc.3-preview.2","drives":[]}]}}"#;
     const RUNTIME_CAPABILITIES_RESPONSE: &str = r#"{"summary":{"observability":{"state":"supported"},"userspace_profiling":{"state":"disabled","reason":"disabled by configuration"},"memory_sampling":{"state":"unsupported","reason":"not available on this platform"},"platform":{"state":"supported"},"topology":{"state":"unknown","reason":"storage is initializing"},"cluster_snapshot":{"state":"supported"}},"cluster_snapshot_path":"/rustfs/admin/v4/cluster/snapshot","cluster_snapshot_summary":{"state":"supported"},"observability":{},"workload_admission":{},"topology":null,"topology_status":{"state":"unknown"}}"#;
@@ -6879,6 +6906,7 @@ mod tests {
             ("200 OK", RUNTIME_CAPABILITIES_RESPONSE),
             ("200 OK", EXTENSIONS_RESPONSE),
             ("200 OK", CLUSTER_SNAPSHOT_RESPONSE),
+            ("200 OK", CAPABILITY_INFO_RESPONSE),
         ]);
         let client = admin_client_for_endpoint(&endpoint);
 
@@ -6962,7 +6990,7 @@ mod tests {
             }));
         }
 
-        let targets = (0..4)
+        let targets = (0..5)
             .map(|_| receiver.recv().expect("captured request").target)
             .collect::<Vec<_>>();
         assert_eq!(
@@ -6972,6 +7000,7 @@ mod tests {
                 "/rustfs/admin/v4/runtime/capabilities",
                 "/rustfs/admin/v4/extensions/catalog",
                 "/rustfs/admin/v4/cluster/snapshot",
+                "/rustfs/admin/v3/info",
             ]
         );
         handle.join().expect("server thread should finish");
@@ -7586,6 +7615,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capability_cache_reprobes_when_a_management_address_changes_clusters() {
+        const FIRST_CLUSTER: &str = r#"{"info":{"mode":"distributed","deploymentID":"cluster-a"}}"#;
+        const SECOND_CLUSTER: &str =
+            r#"{"info":{"mode":"distributed","deploymentID":"cluster-b"}}"#;
+        let (endpoint, receiver, handle) = start_admin_sequence_server(vec![
+            ("200 OK", FIRST_CLUSTER),
+            ("200 OK", RUNTIME_CAPABILITIES_RESPONSE),
+            ("200 OK", EXTENSIONS_RESPONSE),
+            ("200 OK", CLUSTER_SNAPSHOT_RESPONSE),
+            ("200 OK", SECOND_CLUSTER),
+            ("404 Not Found", "{}"),
+            ("200 OK", SECOND_CLUSTER),
+            ("200 OK", ADVERTISED_RUNTIME_CAPABILITIES_RESPONSE),
+            ("200 OK", EXTENSIONS_RESPONSE),
+            ("200 OK", CLUSTER_SNAPSHOT_RESPONSE),
+            ("200 OK", SECOND_CLUSTER),
+        ]);
+        let client = admin_client_for_endpoint(&endpoint);
+        let first = client.discover_capabilities(false).await.unwrap();
+        assert!(first.capability("admin.iam.policy-attach").is_none());
+
+        let missing = client.discover_capabilities(false).await.unwrap();
+        assert_eq!(
+            missing
+                .capability("admin.runtime-capabilities")
+                .unwrap()
+                .availability,
+            CapabilityAvailability::VersionGated
+        );
+
+        let restored = client.discover_capabilities(false).await.unwrap();
+        assert_eq!(
+            restored
+                .capability("admin.iam.policy-attach")
+                .unwrap()
+                .availability,
+            CapabilityAvailability::Available
+        );
+        assert_eq!(client.discover_capabilities(false).await.unwrap(), restored);
+
+        let targets = (0..11)
+            .map(|_| {
+                receiver
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .target
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            targets,
+            [
+                "/rustfs/admin/v3/info",
+                "/rustfs/admin/v4/runtime/capabilities",
+                "/rustfs/admin/v4/extensions/catalog",
+                "/rustfs/admin/v4/cluster/snapshot",
+                "/rustfs/admin/v3/info",
+                "/rustfs/admin/v4/runtime/capabilities",
+                "/rustfs/admin/v3/info",
+                "/rustfs/admin/v4/runtime/capabilities",
+                "/rustfs/admin/v4/extensions/catalog",
+                "/rustfs/admin/v4/cluster/snapshot",
+                "/rustfs/admin/v3/info",
+            ]
+        );
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn capability_cache_isolates_tls_contexts_and_refreshes_within_each_context() {
         let response_set = [
             ("200 OK", CAPABILITY_INFO_RESPONSE),
@@ -7593,7 +7690,9 @@ mod tests {
             ("200 OK", EXTENSIONS_RESPONSE),
             ("200 OK", CLUSTER_SNAPSHOT_RESPONSE),
         ];
-        let responses = response_set.repeat(3);
+        let mut responses = response_set.repeat(2);
+        responses.push(("200 OK", CAPABILITY_INFO_RESPONSE));
+        responses.extend(response_set);
         let (endpoint, receiver, handle) = start_admin_sequence_server(responses);
 
         let strict_client = admin_client_for_endpoint(&endpoint);
@@ -7607,8 +7706,8 @@ mod tests {
         let insecure_client = shared_endpoint_admin_client(&insecure_alias)
             .expect("insecure admin client should build");
         assert_ne!(
-            strict_client.capability_cache_key(),
-            insecure_client.capability_cache_key()
+            strict_client.capability_cache_key("fixture-cluster"),
+            insecure_client.capability_cache_key("fixture-cluster")
         );
         insecure_client
             .discover_capabilities(false)
@@ -7626,19 +7725,18 @@ mod tests {
             .await
             .expect("refresh should bypass the matching TLS context cache entry");
 
-        let targets = (0..12)
+        let targets = (0..13)
             .map(|_| receiver.recv().expect("captured request").target)
             .collect::<Vec<_>>();
-        assert_eq!(
-            targets,
-            [
-                "/rustfs/admin/v3/info",
-                "/rustfs/admin/v4/runtime/capabilities",
-                "/rustfs/admin/v4/extensions/catalog",
-                "/rustfs/admin/v4/cluster/snapshot",
-            ]
-            .repeat(3)
-        );
+        let mut expected = [
+            "/rustfs/admin/v3/info",
+            "/rustfs/admin/v4/runtime/capabilities",
+            "/rustfs/admin/v4/extensions/catalog",
+            "/rustfs/admin/v4/cluster/snapshot",
+        ]
+        .repeat(3);
+        expected.insert(8, "/rustfs/admin/v3/info");
+        assert_eq!(targets, expected);
         handle.join().expect("server thread should finish");
     }
 
@@ -8261,8 +8359,8 @@ mod tests {
         alias.region = first.region.clone();
         let second = shared_endpoint_admin_client(&alias).expect("admin client should build");
 
-        let first_key = first.capability_cache_key();
-        let second_key = second.capability_cache_key();
+        let first_key = first.capability_cache_key("fixture-cluster");
+        let second_key = second.capability_cache_key("fixture-cluster");
         assert_ne!(first_key, second_key);
         assert!(!first_key.credential_fingerprint.contains("secret"));
         assert!(
@@ -8275,9 +8373,9 @@ mod tests {
     #[tokio::test]
     async fn temporary_admin_credentials_are_signed_sensitive_and_cache_scoped() {
         let mut client = admin_client_for_endpoint("http://localhost:9000");
-        let static_key = client.capability_cache_key();
+        let static_key = client.capability_cache_key("fixture-cluster");
         client.session_token = Some("session-secret-token".into());
-        assert_ne!(static_key, client.capability_cache_key());
+        assert_ne!(static_key, client.capability_cache_key("fixture-cluster"));
         let url = client.admin_url("/list-users");
         let headers = client
             .sign_request(
