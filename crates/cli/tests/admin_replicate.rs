@@ -54,6 +54,8 @@ const RESYNC_START_RESPONSE: &str = r#"{
     "sessionToken":"MUST-NOT-PRINT"
 }"#;
 
+const RESYNC_DATA_ENDPOINT: &str = "http://local-data.example.test:9000";
+
 const REPAIR_OPERATION_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
 const REPAIR_PREFLIGHT_TOKEN: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGH012345678";
 const REPAIR_CAPABILITY_RESPONSE: &str = r#"{
@@ -207,7 +209,7 @@ fn run_resync_command(
     }
     let output = command
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(RESYNC_DATA_ENDPOINT))
         .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
@@ -2117,6 +2119,86 @@ fn replicate_resync_start_rejects_self_before_mutation() {
         .recv_timeout(Duration::from_secs(5))
         .expect("captured info request");
     handle.join().expect("admin test server finished");
+}
+
+#[test]
+fn replicate_resync_mutations_reject_local_site_on_split_endpoints() {
+    let legacy_info = r#"{
+        "enabled":true,
+        "sites":[{"endpoints":"https://LOCAL-DATA.example.test:9000/","name":"self"}]
+    }"#;
+    let named_info = r#"{
+        "enabled":true,
+        "name":"self",
+        "sites":[
+            {"endpoint":"https://registered-data.example.test","name":"self","deploymentID":"local-deployment"},
+            {"endpoint":"https://remote-data.example.test","name":"remote","deploymentID":"remote-deployment"}
+        ]
+    }"#;
+    for (operation, selector, info) in [
+        ("start", "self", legacy_info),
+        ("cancel", "local-deployment", named_info),
+    ] {
+        let config_dir = tempfile::tempdir().expect("create config dir");
+        let (endpoint, receiver, handle) = start_admin_test_server(info);
+        let output = Command::new(rc_binary())
+            .args([
+                "--json",
+                "admin",
+                "replicate",
+                "resync",
+                operation,
+                "myalias",
+                "--site",
+                selector,
+                "--yes",
+            ])
+            .env("RC_CONFIG_DIR", config_dir.path())
+            .env("RC_HOST_myalias", rc_host_alias(RESYNC_DATA_ENDPOINT))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
+            .output()
+            .expect("run rc command");
+
+        assert_eq!(output.status.code(), Some(6));
+        let stderr = String::from_utf8(output.stderr).expect("stderr should be UTF-8");
+        assert!(stderr.contains("Cannot resync a site replication peer to itself"));
+        let request = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("captured info request");
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, "/rustfs/admin/v3/site-replication/info");
+        handle.join().expect("admin test server finished");
+    }
+}
+
+#[test]
+fn replicate_resync_status_leaves_local_selection_to_the_server() {
+    let local_info = r#"{
+        "enabled":true,
+        "name":"secondary",
+        "sites":[{"endpoint":"http://local-data.example.test:9000","name":"secondary","deploymentID":"local-deployment"}]
+    }"#;
+    let (output, requests) = run_resync_command(
+        "status",
+        local_info,
+        "200 OK",
+        r#"{"op":"start","id":"resync-123","status":"success"}"#,
+        false,
+    );
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        requests[1].target,
+        "/rustfs/admin/v3/site-replication/resync/op?operation=status"
+    );
+    let body: serde_json::Value =
+        serde_json::from_slice(&requests[1].body).expect("resync request JSON");
+    assert_eq!(body["deploymentID"], "local-deployment");
+    assert_eq!(body["endpoint"], RESYNC_DATA_ENDPOINT);
 }
 
 #[test]

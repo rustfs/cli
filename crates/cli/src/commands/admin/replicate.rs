@@ -602,7 +602,7 @@ async fn execute_resync_request(
             "Site selector must not be empty".to_string(),
         );
     }
-    let (client, local_endpoint) = match load_admin_client_with_endpoint(alias_name) {
+    let (client, local_data_endpoint) = match load_admin_client_with_data_endpoint(alias_name) {
         Ok(context) => context,
         Err(error) => {
             return emit_admin_error(formatter, &error, operation_name, false);
@@ -623,7 +623,7 @@ async fn execute_resync_request(
     let endpoint = match selected
         .endpoint()
         .filter(|endpoint| !endpoint.trim().is_empty())
-        .map(validate_site_endpoint)
+        .map(parse_site_endpoint)
         .transpose()
     {
         Ok(Some(endpoint)) => endpoint,
@@ -637,7 +637,7 @@ async fn execute_resync_request(
             );
         }
     };
-    if mutation && validate_site_endpoint(&local_endpoint).is_ok_and(|local| local == endpoint) {
+    if mutation && is_local_resync_peer(&info, selected, &endpoint, &local_data_endpoint) {
         return emit_admin_message_error(
             formatter,
             ExitCode::Conflict,
@@ -651,7 +651,7 @@ async fn execute_resync_request(
     // endpoint may be stored as `endpoints`; inserting the singular field lets
     // current servers consume it while all opaque fields remain intact.
     let mut peer = selected.clone();
-    peer.set_endpoint(endpoint);
+    peer.set_endpoint(endpoint.origin().ascii_serialization());
     let resource = selected
         .deployment_id()
         .filter(|deployment_id| !deployment_id.trim().is_empty())
@@ -664,6 +664,37 @@ async fn execute_resync_request(
             emit_admin_error(formatter, &error, operation_name, mutation_attempted)
         }
     }
+}
+
+fn is_local_resync_peer(
+    info: &SiteReplicationInfo,
+    peer: &SiteReplicationPeer,
+    endpoint: &url::Url,
+    local_data_endpoint: &str,
+) -> bool {
+    if parse_site_endpoint(local_data_endpoint).is_ok_and(|local| {
+        local.host() == endpoint.host()
+            && local.port_or_known_default() == endpoint.port_or_known_default()
+    }) {
+        return true;
+    }
+
+    let Some(deployment_id) = peer.deployment_id().filter(|id| !id.trim().is_empty()) else {
+        return false;
+    };
+    if info.name.trim().is_empty() {
+        return false;
+    }
+    // Replication info reports the serving site's name separately from the peer
+    // list. A unique name identifies its deployment even behind another data URL.
+    let mut local_sites = info
+        .sites
+        .iter()
+        .filter(|site| site.name() == Some(info.name.as_str()));
+    local_sites
+        .next()
+        .is_some_and(|site| site.deployment_id() == Some(deployment_id))
+        && local_sites.next().is_none()
 }
 
 async fn execute_repair(args: RepairArgs, formatter: &Formatter) -> ExitCode {
@@ -959,15 +990,20 @@ fn load_admin_client(alias_name: &str) -> Result<AdminClient, Error> {
     AdminClient::new(&alias)
 }
 
-fn load_admin_client_with_endpoint(alias_name: &str) -> Result<(AdminClient, String), Error> {
+fn load_admin_client_with_data_endpoint(alias_name: &str) -> Result<(AdminClient, String), Error> {
     let alias_manager = AliasManager::new()?;
     let alias = alias_manager.get(normalize_admin_alias(alias_name))?;
     let client = AdminClient::new(&alias)?;
-    let endpoint = client.endpoint().to_string();
-    Ok((client, endpoint))
+    Ok((client, alias.endpoint))
 }
 
 fn validate_site_endpoint(endpoint: &str) -> Result<String, Error> {
+    Ok(parse_site_endpoint(endpoint)?
+        .origin()
+        .ascii_serialization())
+}
+
+fn parse_site_endpoint(endpoint: &str) -> Result<url::Url, Error> {
     let url = url::Url::parse(endpoint)
         .map_err(|_| Error::InvalidPath("Site endpoint must be a valid URL".to_string()))?;
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
@@ -985,7 +1021,7 @@ fn validate_site_endpoint(endpoint: &str) -> Result<String, Error> {
             "Site endpoint must be an origin without a path, query, or fragment".to_string(),
         ));
     }
-    Ok(url.origin().ascii_serialization())
+    Ok(url)
 }
 
 fn validate_site_name(name: &str) -> Result<String, Error> {
