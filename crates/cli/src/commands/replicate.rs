@@ -29,6 +29,7 @@ use crate::output::{Formatter, OutputConfig};
 const DEFAULT_REMOTE_TARGET_PATH: &str = "auto";
 const DEFAULT_REMOTE_TARGET_API: &str = "s3v4";
 const DEFAULT_REPLICATION_STORAGE_CLASS: &str = "STANDARD";
+const DEFAULT_HEALTH_CHECK_SECONDS: u64 = 60;
 const REPLICATE_AFTER_HELP: &str = "\
 Examples:
   rc bucket replication list local/my-bucket
@@ -191,13 +192,14 @@ pub struct AddArgs {
     #[arg(long, default_value = "1")]
     pub priority: i32,
 
-    /// Storage class override at destination
+    /// Storage class at destination. An existing target keeps the one it was
+    /// created with, so any other value is rejected.
     #[arg(long)]
     pub storage_class: Option<String>,
 
-    /// Bandwidth limit in bytes/sec (0 = unlimited)
-    #[arg(long, default_value = "0")]
-    pub bandwidth: i64,
+    /// Bandwidth limit in bytes/sec (0 = unlimited). A new target defaults to 0
+    #[arg(long)]
+    pub bandwidth: Option<i64>,
 
     /// Enable synchronous replication
     #[arg(long)]
@@ -211,9 +213,9 @@ pub struct AddArgs {
     #[arg(long)]
     pub id: Option<String>,
 
-    /// Health check interval in seconds
-    #[arg(long, value_name = "SECONDS", default_value = "60")]
-    pub healthcheck_seconds: u64,
+    /// Health check interval in seconds. A new target defaults to 60
+    #[arg(long, value_name = "SECONDS")]
+    pub healthcheck_seconds: Option<u64>,
 
     /// Disable replication proxy
     #[arg(long)]
@@ -958,28 +960,22 @@ async fn execute_add(args: AddArgs, output_config: OutputConfig) -> ExitCode {
         api: DEFAULT_REMOTE_TARGET_API.to_string(),
         target_type: "replication".to_string(),
         region: target_alias_info.region.clone(),
-        bandwidth_limit: args.bandwidth,
+        bandwidth_limit: args.bandwidth.unwrap_or_default(),
         replication_sync: args.sync,
         storage_class: storage_class.clone(),
-        health_check_duration: args.healthcheck_seconds,
+        health_check_duration: args
+            .healthcheck_seconds
+            .unwrap_or(DEFAULT_HEALTH_CHECK_SECONDS),
         disable_proxy: args.disable_proxy,
         ..Default::default()
     };
     apply_replication_target_tls_settings(&mut target, &tls_settings);
 
-    // Register remote target via admin API → get ARN
-    let arn = match admin_client
-        .set_remote_target(&source_bucket, target, None)
-        .await
-    {
-        Ok(arn) => arn,
-        Err(error) => {
-            return formatter.fail(
-                ExitCode::GeneralError,
-                &format!("Failed to set remote target: {error}"),
-            );
-        }
-    };
+    let (arn, undo) =
+        match add_remote_target(&admin_client, &source_bucket, target, &args, &formatter).await {
+            Ok(added) => added,
+            Err(code) => return code,
+        };
 
     // Parse replication flags
     let (delete_replication, delete_marker_replication, existing_object_replication) =
@@ -1006,27 +1002,7 @@ async fn execute_add(args: AddArgs, output_config: OutputConfig) -> ExitCode {
         delete_replication: Some(delete_replication),
     };
 
-    // Get existing config or create new
-    let mut config = match s3_client.get_bucket_replication(&source_bucket).await {
-        Ok(Some(config)) => config,
-        Ok(None) => ReplicationConfiguration {
-            role: String::new(),
-            rules: Vec::new(),
-        },
-        Err(error) => {
-            return formatter.fail(
-                ExitCode::GeneralError,
-                &format!("Failed to get replication config: {error}"),
-            );
-        }
-    };
-
-    append_replication_rule(&mut config, new_rule);
-
-    match s3_client
-        .set_bucket_replication(&source_bucket, config)
-        .await
-    {
+    match store_added_rule(&s3_client, &source_bucket, new_rule).await {
         Ok(()) => {
             if formatter.is_json() {
                 formatter.json(&ReplicateOperationOutput {
@@ -1042,11 +1018,172 @@ async fn execute_add(args: AddArgs, output_config: OutputConfig) -> ExitCode {
             }
             ExitCode::Success
         }
-        Err(error) => formatter.fail(
-            ExitCode::GeneralError,
-            &format!("Failed to set replication config: {error}"),
-        ),
+        Err(error) => match undo.run(&admin_client, &source_bucket).await {
+            Ok(()) => formatter.fail(ExitCode::GeneralError, &error),
+            Err(undo_error) => formatter.fail_with_suggestion(
+                ExitCode::GeneralError,
+                &format!("{error}; {undo_error}"),
+                "Fix the first error and run the command again. It reuses the remote target.",
+            ),
+        },
     }
+}
+
+/// Append `rule` to the bucket's replication config.
+///
+/// The config is read right before it is written, not before the slower target
+/// request, to leave concurrent writers little time to be overwritten.
+async fn store_added_rule(
+    s3_client: &S3Client,
+    bucket: &str,
+    rule: ReplicationRule,
+) -> Result<(), String> {
+    let mut config = s3_client
+        .get_bucket_replication(bucket)
+        .await
+        .map_err(|error| format!("Failed to get replication config: {error}"))?
+        .unwrap_or_else(|| ReplicationConfiguration {
+            role: String::new(),
+            rules: Vec::new(),
+        });
+    append_replication_rule(&mut config, rule);
+    s3_client
+        .set_bucket_replication(bucket, config)
+        .await
+        .map_err(|error| format!("Failed to set replication config: {error}"))
+}
+
+/// How to take back what `replication add` did to the remote target.
+enum RemoteTargetUndo {
+    /// The target is new: remove the ARN.
+    Remove(String),
+    /// The target existed: put back these field groups, if any, of the stored
+    /// target.
+    Restore(Box<BucketTarget>, Vec<RemoteTargetUpdateGroup>),
+}
+
+impl RemoteTargetUndo {
+    /// Return an error that says what was left behind.
+    async fn run(self, admin_client: &AdminClient, bucket: &str) -> Result<(), String> {
+        match self {
+            // The server refuses to remove a target that a rule uses, so this
+            // is safe even when the rule was stored and only the answer was lost.
+            Self::Remove(arn) => admin_client
+                .remove_remote_target(bucket, &arn)
+                .await
+                .map_err(|error| {
+                    format!("the new remote target '{arn}' could not be removed: {error}")
+                }),
+            Self::Restore(_, groups) if groups.is_empty() => Ok(()),
+            Self::Restore(stored, groups) => {
+                let arn = stored.arn.clone();
+                admin_client
+                    .set_remote_target(bucket, *stored, Some(&groups))
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| {
+                        format!(
+                            "the previous settings of remote target '{arn}' could not be restored: {error}"
+                        )
+                    })
+            }
+        }
+    }
+}
+
+/// Create the remote target, or apply the requested settings to the one that
+/// the bucket already has for this destination.
+///
+/// The server answers a create request for a known destination with the stored
+/// ARN and ignores the other fields, so only a listing taken before the request
+/// tells the two cases apart.
+async fn add_remote_target(
+    admin_client: &AdminClient,
+    bucket: &str,
+    requested: BucketTarget,
+    args: &AddArgs,
+    formatter: &Formatter,
+) -> Result<(String, RemoteTargetUndo), ExitCode> {
+    let targets = admin_client
+        .list_remote_targets(bucket)
+        .await
+        .map_err(|error| {
+            formatter.fail(
+                ExitCode::GeneralError,
+                &format!("Failed to list remote targets: {error}"),
+            )
+        })?;
+    let arn = admin_client
+        .set_remote_target(bucket, requested.clone(), None)
+        .await
+        .map_err(|error| {
+            formatter.fail(
+                ExitCode::GeneralError,
+                &format!("Failed to set remote target: {error}"),
+            )
+        })?;
+    let Some(mut stored) = targets.into_iter().find(|target| target.arn == arn) else {
+        return Ok((arn.clone(), RemoteTargetUndo::Remove(arn)));
+    };
+
+    if let Some(storage_class) = &args.storage_class {
+        check_target_storage_class(&stored, storage_class, formatter)?;
+    }
+    let mut updated = stored.clone();
+    let groups = apply_added_target_settings(&mut updated, &requested, args);
+    if groups.contains(&RemoteTargetUpdateGroup::Connection) {
+        // Listings omit the secret key, which restoring the group needs too.
+        stored.credentials = requested.credentials;
+    }
+    if !groups.is_empty() {
+        update_remote_target(admin_client, bucket, updated, &groups, formatter).await?;
+    }
+    Ok((arn, RemoteTargetUndo::Restore(Box::new(stored), groups)))
+}
+
+/// Copy the settings named on the command line, and the scheme of the
+/// destination alias, that `target` does not have yet. Return the field groups
+/// they belong to.
+fn apply_added_target_settings(
+    target: &mut BucketTarget,
+    requested: &BucketTarget,
+    args: &AddArgs,
+) -> Vec<RemoteTargetUpdateGroup> {
+    let mut groups = Vec::new();
+    if args.bandwidth.is_some() && target.bandwidth_limit != requested.bandwidth_limit {
+        target.bandwidth_limit = requested.bandwidth_limit;
+        groups.push(RemoteTargetUpdateGroup::Bandwidth);
+    }
+    if args.sync && !target.replication_sync {
+        target.replication_sync = true;
+        groups.push(RemoteTargetUpdateGroup::Sync);
+    }
+    // Listings report the interval in nanoseconds.
+    let seconds = requested.health_check_duration;
+    if args.healthcheck_seconds.is_some()
+        && ![seconds, seconds.saturating_mul(1_000_000_000)].contains(&target.health_check_duration)
+    {
+        target.health_check_duration = seconds;
+        groups.push(RemoteTargetUpdateGroup::HealthCheck);
+    }
+    if args.disable_proxy && !target.disable_proxy {
+        target.disable_proxy = true;
+        groups.push(RemoteTargetUpdateGroup::Proxy);
+    }
+    // The server matches a stored target without comparing the scheme, so the
+    // alias can have another one. The old TLS settings do not apply to it.
+    let names_tls_settings = args.insecure || args.ca_cert.is_some();
+    if target.secure != requested.secure
+        || (names_tls_settings && !has_same_tls_settings(target, requested))
+    {
+        target.endpoint = requested.endpoint.clone();
+        target.secure = requested.secure;
+        target.credentials = requested.credentials.clone();
+        target.skip_tls_verify = requested.skip_tls_verify;
+        target.ca_cert_pem = requested.ca_cert_pem.clone();
+        groups.push(RemoteTargetUpdateGroup::Connection);
+    }
+    groups
 }
 
 // ==================== Update ====================
@@ -2978,10 +3115,7 @@ fn merge_imported_target(
         .is_some_and(|credentials| !credentials.secret_key.is_empty());
     if has_secret_key
         || target_access_key(target) != target_access_key(existing)
-        || target.skip_tls_verify.unwrap_or_default()
-            != existing.skip_tls_verify.unwrap_or_default()
-        || target.ca_cert_pem.as_deref().unwrap_or_default()
-            != existing.ca_cert_pem.as_deref().unwrap_or_default()
+        || !has_same_tls_settings(target, existing)
     {
         groups.push(RemoteTargetUpdateGroup::Connection);
     }
@@ -3193,6 +3327,13 @@ fn apply_replication_target_tls_settings(
 ) {
     target.skip_tls_verify = tls_settings.skip_tls_verify;
     target.ca_cert_pem = tls_settings.ca_cert_pem.clone();
+}
+
+/// Listings report unset TLS settings as `false` and an empty string.
+fn has_same_tls_settings(left: &BucketTarget, right: &BucketTarget) -> bool {
+    left.skip_tls_verify.unwrap_or_default() == right.skip_tls_verify.unwrap_or_default()
+        && left.ca_cert_pem.as_deref().unwrap_or_default()
+            == right.ca_cert_pem.as_deref().unwrap_or_default()
 }
 
 fn looks_like_pem_certificate(value: &str) -> bool {
@@ -3801,11 +3942,11 @@ mod tests {
                 replicate: None,
                 priority: 1,
                 storage_class: None,
-                bandwidth: 0,
+                bandwidth: None,
                 sync: false,
                 prefix: None,
                 id: None,
-                healthcheck_seconds: 60,
+                healthcheck_seconds: None,
                 disable_proxy: false,
                 insecure: false,
                 ca_cert: None,
