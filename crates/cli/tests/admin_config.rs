@@ -240,6 +240,7 @@ fn config_set_success_has_read_preflight_before_mutation() {
     assert_eq!(requests[2].method, "PUT");
     assert_eq!(requests[2].target, "/rustfs/admin/v3/set-config-kv");
     handle.join().expect("server finished");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("A restart may be required."));
 }
 
 #[test]
@@ -282,6 +283,11 @@ fn config_set_reads_secret_from_protected_value_file() {
     let value: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("JSON config set output");
     assert_valid_v3(&value);
+    assert_eq!(
+        value["data"]["operations"][0]["result"]["applied_dynamically"],
+        false
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("A restart may be required."));
     assert!(
         !output
             .stdout

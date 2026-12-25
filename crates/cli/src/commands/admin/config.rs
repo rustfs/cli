@@ -640,6 +640,9 @@ fn emit_mutation(
         if let Some(warning) = &data.warning {
             formatter.warning(warning);
         }
+        if changed && data.applied_dynamically == Some(false) {
+            formatter.warning("Live reload is unconfirmed. A restart may be required.");
+        }
         formatter.println(if dry_run {
             "Preflight diff:"
         } else {
