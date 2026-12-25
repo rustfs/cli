@@ -60,7 +60,8 @@ use rc_core::admin::{
     ReplicationDiffApi, ReplicationInspectionApi, ReplicationMetricScope, ReplicationMetrics,
     ReplicationMrf, RuntimeCapabilitiesSnapshot, RuntimeCapabilityStatus, ScannerCycleResetResult,
     ScannerRecoveryApi, ScannerStatus, SecretValue, ServiceAccount, ServiceAccountCreateResponse,
-    ServiceActionResult, SiteRemoveSpec, SiteReplicationInfo, SiteReplicationPeer,
+    ServiceActionResult, SiteAdminEndpointBinding, SiteAdminEndpointRequest,
+    SiteAdminEndpointRevision, SiteRemoveSpec, SiteReplicationInfo, SiteReplicationPeer,
     SiteReplicationRepairApi, SiteReplicationRepairCapabilityContract,
     SiteReplicationRepairOperationStatus, SiteReplicationRepairPreflight,
     SiteReplicationRepairRequest, SiteReplicationResyncOperation, SiteReplicationResyncStatus,
@@ -444,6 +445,102 @@ impl AdminClient {
             anonymous: alias.anonymous,
             transport_security_fingerprint,
         })
+    }
+
+    /// Read the serving site's deployment identity from its management endpoint.
+    pub async fn site_replication_deployment_id(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Deployment {
+            #[serde(rename = "deploymentID", alias = "DeploymentID")]
+            deployment_id: String,
+        }
+
+        let response: Deployment = self
+            .request_site_replication(
+                Method::GET,
+                "/site-replication/metainfo?peer-state=true",
+                None,
+                "Site replication identity",
+                None,
+                None,
+            )
+            .await?;
+        let id = response.deployment_id;
+        if rc_core::admin::validate_site_replication_repair_operation_id(&id).is_err()
+            || id == "00000000-0000-0000-0000-000000000000"
+        {
+            return Err(Error::Conflict(
+                "Site replication management endpoint did not identify its deployment".to_string(),
+            ));
+        }
+        Ok(id.to_ascii_lowercase())
+    }
+
+    /// Read the locally registered origins for one deployment.
+    pub async fn site_replication_admin_endpoint(
+        &self,
+        deployment_id: &str,
+    ) -> Result<Option<SiteAdminEndpointBinding>> {
+        let path = format!(
+            "/site-replication/admin-endpoint?deploymentId={}",
+            urlencoding::encode(deployment_id)
+        );
+        let response = self
+            .request_site_replication::<SiteAdminEndpointBinding>(
+                Method::GET,
+                &path,
+                None,
+                "Site replication endpoint binding",
+                None,
+                None,
+            )
+            .await;
+        match response {
+            Ok(binding)
+                if binding.deployment_id.eq_ignore_ascii_case(deployment_id)
+                    && binding.revision > 0 =>
+            {
+                Ok(Some(binding))
+            }
+            Ok(_) => Err(Error::Conflict(
+                "Site replication binding returned an unexpected deployment or revision"
+                    .to_string(),
+            )),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Register both origins on this alias's management endpoint.
+    pub async fn register_site_admin_endpoint(
+        &self,
+        request: &SiteAdminEndpointRequest<'_>,
+    ) -> Result<SiteAdminEndpointRevision> {
+        let revision = request.expected_revision.checked_add(1).ok_or_else(|| {
+            Error::Conflict("Site replication registration revision is exhausted".to_string())
+        })?;
+        let body = Zeroizing::new(serde_json::to_vec(request).map_err(Error::Json)?);
+        let receipt: SiteAdminEndpointRevision = self
+            .request_site_replication(
+                Method::PUT,
+                "/site-replication/admin-endpoint",
+                Some(&body),
+                "Site replication endpoint registration",
+                Some("Site replication endpoint registration"),
+                Some("Site replication endpoint registration"),
+            )
+            .await?;
+        if !receipt
+            .deployment_id
+            .eq_ignore_ascii_case(request.expected_deployment_id)
+            || receipt.revision != revision
+        {
+            return Err(Error::Conflict(
+                "Site replication registration returned an unexpected deployment or revision"
+                    .to_string(),
+            ));
+        }
+        Ok(receipt)
     }
 
     /// Build the base URL for admin API
@@ -1454,6 +1551,13 @@ impl AdminClient {
         if operation_label.starts_with("Site replication repair") {
             return map_site_replication_repair_error(status, body, operation_label);
         }
+        if operation_label == "Site replication endpoint binding"
+            && status == StatusCode::NOT_FOUND
+            && parse_admin_error(body)
+                .is_some_and(|error| error.code.as_deref() == Some("NoSuchKey"))
+        {
+            return Error::NotFound("Site replication registration was not found".to_string());
+        }
         if matches!(
             status,
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
@@ -1476,6 +1580,13 @@ impl AdminClient {
         }
         if status == StatusCode::CONFLICT {
             return Error::Conflict("Site replication request conflicts with server state".into());
+        }
+        if operation_label == "Site replication endpoint registration"
+            && status == StatusCode::PRECONDITION_FAILED
+        {
+            return Error::Conflict(
+                "Site replication registration identity or revision did not match".to_string(),
+            );
         }
         if status == StatusCode::BAD_REQUEST {
             return Error::General("Site replication request was rejected by the server".into());
@@ -9587,6 +9698,77 @@ mod tests {
         let request = receiver.recv().expect("captured request");
         assert_eq!(request.method, "GET");
         assert_eq!(request.target, "/rustfs/admin/v3/site-replication/info");
+        handle.join().expect("server thread should finish");
+    }
+
+    #[tokio::test]
+    async fn site_replication_binding_distinguishes_absence_from_unsupported_route() {
+        let deployment_id = "550e8400-e29b-41d4-a716-446655440000";
+        let (endpoint, receiver, handle) = start_admin_sequence_server(vec![
+            ("404 Not Found", "<Error><Code>NoSuchKey</Code></Error>"),
+            ("404 Not Found", ""),
+        ]);
+        let client = admin_client_for_endpoint(&endpoint);
+        assert!(matches!(
+            client.site_replication_admin_endpoint(deployment_id).await,
+            Ok(None)
+        ));
+        assert!(matches!(
+            client.site_replication_admin_endpoint(deployment_id).await,
+            Err(Error::UnsupportedFeature(_))
+        ));
+        for _ in 0..2 {
+            let captured = receiver.recv().expect("captured binding lookup");
+            assert_eq!(captured.method, "GET");
+            assert_eq!(
+                captured.target,
+                format!(
+                    "/rustfs/admin/v3/site-replication/admin-endpoint?deploymentId={deployment_id}"
+                )
+            );
+            assert!(
+                captured
+                    .headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: aws4-hmac-sha256 ")
+            );
+        }
+        handle.join().expect("server thread should finish");
+    }
+
+    #[tokio::test]
+    async fn site_replication_registration_reports_stale_revision_without_exposing_body() {
+        let (endpoint, receiver, handle) = start_admin_test_server(
+            "412 Precondition Failed",
+            r#"{"message":"STALE-RESPONSE-DO-NOT-PRINT"}"#,
+        );
+        let client = admin_client_for_endpoint(&endpoint);
+        let request = SiteAdminEndpointRequest {
+            data_endpoint: "https://data.example.test",
+            admin_endpoint: "https://admin.example.test:9001",
+            data_ca_cert_pem: "data-ca",
+            admin_ca_cert_pem: "admin-ca",
+            access_key: "peer-access-key",
+            secret_key: "peer-secret-key",
+            expected_deployment_id: "550e8400-e29b-41d4-a716-446655440000",
+            expected_revision: 4,
+        };
+        let Err(Error::Conflict(message)) = client.register_site_admin_endpoint(&request).await
+        else {
+            panic!("a stale registration must return a conflict");
+        };
+        assert!(!message.contains("STALE-RESPONSE-DO-NOT-PRINT"));
+        let captured = receiver.recv().expect("registration request");
+        assert_eq!(captured.method, "PUT");
+        assert_eq!(
+            captured.target,
+            "/rustfs/admin/v3/site-replication/admin-endpoint"
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&captured.body).expect("registration JSON");
+        assert_eq!(body["expectedRevision"], 4);
+        assert_eq!(body["dataCaCertPem"], "data-ca");
+        assert_eq!(body["adminCaCertPem"], "admin-ca");
         handle.join().expect("server thread should finish");
     }
 

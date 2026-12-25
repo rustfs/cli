@@ -433,6 +433,40 @@ pub struct PeerSiteSpec {
     pub ca_cert_pem: String,
 }
 
+/// Conditional registration of a peer's data and management origins.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteAdminEndpointRequest<'a> {
+    pub data_endpoint: &'a str,
+    pub admin_endpoint: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub data_ca_cert_pem: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub admin_ca_cert_pem: &'a str,
+    pub access_key: &'a str,
+    pub secret_key: &'a str,
+    pub expected_deployment_id: &'a str,
+    pub expected_revision: u64,
+}
+
+/// Receipt for a verified management origin registration.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteAdminEndpointRevision {
+    pub deployment_id: String,
+    pub revision: u64,
+}
+
+/// Current registered peer addresses and their revision.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteAdminEndpointBinding {
+    pub deployment_id: String,
+    pub data_endpoint: String,
+    pub admin_endpoint: String,
+    pub revision: u64,
+}
+
 impl fmt::Debug for PeerSiteSpec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

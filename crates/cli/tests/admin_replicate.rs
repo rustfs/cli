@@ -33,6 +33,23 @@ const EDIT_INFO_RESPONSE: &str = r#"{
 const EDIT_SUCCESS_RESPONSE: &str =
     r#"{"success":true,"status":"updated","errorDetail":"","apiVersion":"v1"}"#;
 
+const SITE_A_ID: &str = "550e8400-e29b-41d4-a716-446655440001";
+const SITE_B_ID: &str = "550e8400-e29b-41d4-a716-446655440002";
+const SITE_A_METAINFO: &str = r#"{"deploymentID":"550e8400-e29b-41d4-a716-446655440001"}"#;
+const SITE_B_METAINFO: &str = r#"{"deploymentID":"550e8400-e29b-41d4-a716-446655440002"}"#;
+const SITE_A_REGISTRATION: &str =
+    r#"{"deploymentId":"550e8400-e29b-41d4-a716-446655440001","revision":1}"#;
+const SITE_B_REGISTRATION: &str =
+    r#"{"deploymentId":"550e8400-e29b-41d4-a716-446655440002","revision":1}"#;
+const REGISTRATION_NOT_FOUND: &str = r#"{"code":"NoSuchKey"}"#;
+const SITE_B_TOPOLOGY: &str = r#"{"enabled":true,"name":"sitea","sites":[{
+    "endpoint":"http://site-b-data.example.test:9100",
+    "name":"siteb",
+    "deploymentID":"550e8400-e29b-41d4-a716-446655440002"
+}]}"#;
+const SITE_A_DATA: &str = "http://site-a-data.example.test:9100";
+const SITE_B_DATA: &str = "http://site-b-data.example.test:9100";
+
 const RESYNC_INFO_RESPONSE: &str = r#"{
     "enabled":true,
     "name":"primary",
@@ -441,6 +458,180 @@ fn replicate_add_dispatches_with_resolved_alias_sites() {
     assert_eq!(request.target, "/rustfs/admin/v3/site-replication/add");
 
     handle.join().expect("admin test server finished");
+}
+
+#[test]
+fn replicate_add_registers_both_origins_at_every_site_before_add() {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+    let responses = |identity| {
+        vec![
+            ("200 OK", identity),
+            ("404 Not Found", REGISTRATION_NOT_FOUND),
+            ("404 Not Found", REGISTRATION_NOT_FOUND),
+            ("200 OK", SITE_A_REGISTRATION),
+            ("200 OK", SITE_B_REGISTRATION),
+        ]
+    };
+    let mut site_a_responses = responses(SITE_A_METAINFO);
+    site_a_responses.push(("200 OK", EDIT_SUCCESS_RESPONSE));
+    let (site_a, a_requests, a_server) = start_admin_sequence_test_server(site_a_responses);
+    let (site_b, b_requests, b_server) =
+        start_admin_sequence_test_server(responses(SITE_B_METAINFO));
+
+    let output = Command::new(rc_binary())
+        .args(["--json", "admin", "replicate", "add", "sitea", "siteb"])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_sitea", rc_host_alias(SITE_A_DATA))
+        .env("RC_ADMIN_ENDPOINT_sitea", &site_a)
+        .env("RC_HOST_siteb", rc_host_alias(SITE_B_DATA))
+        .env("RC_ADMIN_ENDPOINT_siteb", &site_b)
+        .output()
+        .expect("run rc command");
+    assert!(output.status.success(), "{output:?}");
+
+    for receiver in [&a_requests, &b_requests] {
+        let identity = receiver.recv().expect("identity request");
+        assert_eq!(identity.method, "GET");
+        assert_eq!(
+            identity.target,
+            "/rustfs/admin/v3/site-replication/metainfo?peer-state=true"
+        );
+        let mut reads = [
+            receiver.recv().expect("first binding lookup"),
+            receiver.recv().expect("second binding lookup"),
+        ];
+        reads.sort_by(|left, right| left.target.cmp(&right.target));
+        for (lookup, id) in reads.into_iter().zip([SITE_A_ID, SITE_B_ID]) {
+            assert_eq!(lookup.method, "GET");
+            assert_eq!(
+                lookup.target,
+                format!("/rustfs/admin/v3/site-replication/admin-endpoint?deploymentId={id}")
+            );
+        }
+        for (id, data, admin) in [
+            (SITE_A_ID, SITE_A_DATA, &site_a),
+            (SITE_B_ID, SITE_B_DATA, &site_b),
+        ] {
+            let registration = receiver.recv().expect("binding registration");
+            assert_eq!(registration.method, "PUT");
+            assert_eq!(
+                registration.target,
+                "/rustfs/admin/v3/site-replication/admin-endpoint"
+            );
+            let payload: serde_json::Value =
+                serde_json::from_slice(&registration.body).expect("registration JSON");
+            assert_eq!(payload["expectedDeploymentId"], id);
+            assert_eq!(payload["expectedRevision"], 0);
+            assert_eq!(payload["dataEndpoint"], data);
+            assert_eq!(payload["adminEndpoint"], admin.as_str());
+        }
+    }
+    let add = a_requests.recv().expect("add after registrations");
+    assert_eq!(add.method, "PUT");
+    assert_eq!(add.target, "/rustfs/admin/v3/site-replication/add");
+    let peers: serde_json::Value = serde_json::from_slice(&add.body).expect("peer list");
+    assert_eq!(peers[0]["endpoints"], SITE_A_DATA);
+    assert_eq!(peers[1]["endpoints"], SITE_B_DATA);
+    a_server.join().expect("site A finished");
+    b_server.join().expect("site B finished");
+}
+
+#[test]
+fn replicate_edit_rejects_management_alias_for_other_deployment() {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+    let (site_a, a_requests, a_server) = start_admin_test_server(SITE_B_TOPOLOGY);
+    let (wrong_site, wrong_requests, wrong_server) = start_admin_test_server(SITE_A_METAINFO);
+    let output = Command::new(rc_binary())
+        .args([
+            "--json",
+            "admin",
+            "replicate",
+            "edit",
+            "sitea",
+            "--site",
+            "siteb",
+            "--peer-alias",
+            "wrong",
+            "--yes",
+        ])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_sitea", rc_host_alias(SITE_A_DATA))
+        .env("RC_ADMIN_ENDPOINT_sitea", &site_a)
+        .env("RC_HOST_wrong", rc_host_alias(SITE_B_DATA))
+        .env("RC_ADMIN_ENDPOINT_wrong", &wrong_site)
+        .output()
+        .expect("run rc command");
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).expect("JSON error");
+    assert!(stderr.contains("different deployment"), "{stderr}");
+    assert_eq!(a_requests.recv().expect("topology lookup").method, "GET");
+    assert_eq!(
+        wrong_requests.recv().expect("identity lookup").method,
+        "GET"
+    );
+    a_server.join().expect("site A finished");
+    wrong_server.join().expect("wrong site finished");
+}
+
+#[test]
+fn replicate_edit_replaces_management_origin_using_each_sites_revision() {
+    const EXISTING_BINDING: &str = r#"{"deploymentId":"550e8400-e29b-41d4-a716-446655440002",
+        "dataEndpoint":"http://site-b-data.example.test:9100",
+        "adminEndpoint":"http://site-b-admin-old.example.test:9101","revision":4}"#;
+    const UPDATED_BINDING: &str =
+        r#"{"deploymentId":"550e8400-e29b-41d4-a716-446655440002","revision":5}"#;
+    let config_dir = tempfile::tempdir().expect("create config dir");
+    let (site_a, a_requests, a_server) = start_admin_sequence_test_server(vec![
+        ("200 OK", SITE_B_TOPOLOGY),
+        ("200 OK", SITE_A_METAINFO),
+        ("200 OK", EXISTING_BINDING),
+        ("200 OK", UPDATED_BINDING),
+    ]);
+    let (site_b, b_requests, b_server) = start_admin_sequence_test_server(vec![
+        ("200 OK", SITE_B_METAINFO),
+        ("404 Not Found", REGISTRATION_NOT_FOUND),
+        ("200 OK", SITE_B_REGISTRATION),
+    ]);
+    let output = Command::new(rc_binary())
+        .args([
+            "--json",
+            "admin",
+            "replicate",
+            "edit",
+            "sitea",
+            "--site",
+            "siteb",
+            "--peer-alias",
+            "siteb",
+            "--yes",
+        ])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_sitea", rc_host_alias(SITE_A_DATA))
+        .env("RC_ADMIN_ENDPOINT_sitea", &site_a)
+        .env("RC_HOST_siteb", rc_host_alias(SITE_B_DATA))
+        .env("RC_ADMIN_ENDPOINT_siteb", &site_b)
+        .output()
+        .expect("run rc command");
+    assert!(output.status.success(), "{output:?}");
+
+    a_server.join().expect("site A finished");
+    b_server.join().expect("site B finished");
+    for (receiver, previous_revision) in [(a_requests, 4), (b_requests, 0)] {
+        let mut writes = receiver
+            .try_iter()
+            .filter(|request| request.method == "PUT");
+        let registration = writes.next().expect("registration write");
+        assert_eq!(
+            registration.target,
+            "/rustfs/admin/v3/site-replication/admin-endpoint"
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&registration.body).expect("registration JSON");
+        assert_eq!(payload["expectedRevision"], previous_revision);
+        assert_eq!(payload["dataEndpoint"], SITE_B_DATA);
+        assert_eq!(payload["adminEndpoint"], site_b.as_str());
+        assert!(writes.next().is_none());
+    }
 }
 
 #[test]

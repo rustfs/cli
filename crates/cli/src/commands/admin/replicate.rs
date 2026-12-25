@@ -24,8 +24,10 @@ use rc_core::admin::{
     validate_site_replication_ca_bundle, validate_site_replication_repair_operation_id,
     validate_site_replication_repair_token,
 };
-use rc_core::{AliasManager, Error};
+use rc_core::{Alias, AliasManager, Error};
 use rc_s3::AdminClient;
+
+mod admin_endpoints;
 
 /// Site replication subcommands
 #[derive(Subcommand, Debug)]
@@ -78,6 +80,10 @@ pub struct EditArgs {
     /// Replace the peer endpoint with a safe HTTP(S) origin
     #[arg(long)]
     pub endpoint: Option<String>,
+
+    /// Alias holding the selected peer's management address and credentials
+    #[arg(long)]
+    pub peer_alias: Option<String>,
 
     /// Rename the selected peer
     #[arg(long)]
@@ -279,10 +285,7 @@ pub async fn execute(cmd: ReplicateCommands, formatter: &Formatter) -> ExitCode 
     }
 }
 
-fn resolve_peer_sites(
-    aliases: &[String],
-    formatter: &Formatter,
-) -> Result<Vec<PeerSiteSpec>, ExitCode> {
+fn resolve_peer_aliases(aliases: &[String], formatter: &Formatter) -> Result<Vec<Alias>, ExitCode> {
     let alias_manager = match AliasManager::new() {
         Ok(am) => am,
         Err(e) => {
@@ -291,7 +294,7 @@ fn resolve_peer_sites(
         }
     };
 
-    let mut sites = Vec::with_capacity(aliases.len());
+    let mut peers = Vec::with_capacity(aliases.len());
     for name in aliases {
         let alias = match alias_manager.get(name) {
             Ok(a) => a,
@@ -306,28 +309,42 @@ fn resolve_peer_sites(
             ));
             return Err(ExitCode::GeneralError);
         }
-        sites.push(PeerSiteSpec {
+        peers.push(alias);
+    }
+    Ok(peers)
+}
+
+async fn execute_add(args: AddArgs, formatter: &Formatter) -> ExitCode {
+    let aliases = match resolve_peer_aliases(&args.aliases, formatter) {
+        Ok(aliases) => aliases,
+        Err(code) => return code,
+    };
+    let client = match get_admin_client(&args.aliases[0], formatter) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let mut sites = aliases
+        .iter()
+        .map(|alias| PeerSiteSpec {
             name: alias.name.clone(),
             endpoint: alias.endpoint.clone(),
             access_key: alias.access_key.clone(),
             secret_key: alias.secret_key.clone(),
             skip_tls_verify: alias.insecure,
             ca_cert_pem: String::new(),
-        });
+        })
+        .collect::<Vec<_>>();
+    let registration = match admin_endpoints::has_split_endpoints(&aliases) {
+        Ok(true) => admin_endpoints::register_add_sites(&aliases, &mut sites).await,
+        Ok(false) => Ok(()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = registration {
+        formatter.error(&format!(
+            "Failed to register site replication endpoints: {error}"
+        ));
+        return ExitCode::from_i32(error.exit_code()).unwrap_or(ExitCode::GeneralError);
     }
-    Ok(sites)
-}
-
-async fn execute_add(args: AddArgs, formatter: &Formatter) -> ExitCode {
-    let sites = match resolve_peer_sites(&args.aliases, formatter) {
-        Ok(s) => s,
-        Err(code) => return code,
-    };
-
-    let client = match get_admin_client(&args.aliases[0], formatter) {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
 
     match client.site_replication_add(&sites).await {
         Ok(result) => {
@@ -400,6 +417,7 @@ async fn execute_edit(args: EditArgs, formatter: &Formatter) -> ExitCode {
         );
     }
     if args.endpoint.is_none()
+        && args.peer_alias.is_none()
         && args.name.is_none()
         && !args.skip_tls_verify
         && !args.verify_tls
@@ -439,8 +457,8 @@ async fn execute_edit(args: EditArgs, formatter: &Formatter) -> ExitCode {
         }
     };
 
-    let client = match load_admin_client(&args.alias) {
-        Ok(client) => client,
+    let (client, coordinator) = match load_admin_client_with_alias(&args.alias) {
+        Ok(context) => context,
         Err(error) => {
             return emit_admin_error(formatter, &error, "site_replication_edit", true);
         }
@@ -501,7 +519,8 @@ async fn execute_edit(args: EditArgs, formatter: &Formatter) -> ExitCode {
         );
     }
 
-    if edited_semantics == original_semantics {
+    let peer_changed = edited_semantics != original_semantics;
+    if !peer_changed && args.peer_alias.is_none() {
         return emit_admin_message_error(
             formatter,
             ExitCode::UsageError,
@@ -511,7 +530,44 @@ async fn execute_edit(args: EditArgs, formatter: &Formatter) -> ExitCode {
         );
     }
 
-    match client.site_replication_edit(&edited).await {
+    if let Some(peer_alias_name) = &args.peer_alias {
+        let registration = async {
+            if edited_semantics.skip_tls_verify {
+                return Err(Error::Config(
+                    "Site registration requires peer TLS certificate verification".to_string(),
+                ));
+            }
+            let peer_alias = AliasManager::new()?.get(normalize_admin_alias(peer_alias_name))?;
+            admin_endpoints::register_edited_site(
+                &coordinator,
+                &peer_alias,
+                &info,
+                &edited_semantics.deployment_id,
+                &edited_semantics.endpoint,
+                edited.ca_cert_pem().unwrap_or_default(),
+            )
+            .await
+        }
+        .await;
+        if let Err(error) = registration {
+            return emit_admin_error(
+                formatter,
+                &error,
+                "site_replication_edit",
+                mutation_was_attempted(true, &error),
+            );
+        }
+    }
+    let status = if peer_changed {
+        client.site_replication_edit(&edited).await
+    } else {
+        Ok(ReplicateEditStatus {
+            success: true,
+            status: "Management endpoint updated".to_string(),
+            ..Default::default()
+        })
+    };
+    match status {
         Ok(status) => {
             let resource = edited
                 .deployment_id()
@@ -990,10 +1046,15 @@ fn load_admin_client(alias_name: &str) -> Result<AdminClient, Error> {
     AdminClient::new(&alias)
 }
 
-fn load_admin_client_with_data_endpoint(alias_name: &str) -> Result<(AdminClient, String), Error> {
+fn load_admin_client_with_alias(alias_name: &str) -> Result<(AdminClient, Alias), Error> {
     let alias_manager = AliasManager::new()?;
     let alias = alias_manager.get(normalize_admin_alias(alias_name))?;
     let client = AdminClient::new(&alias)?;
+    Ok((client, alias))
+}
+
+fn load_admin_client_with_data_endpoint(alias_name: &str) -> Result<(AdminClient, String), Error> {
+    let (client, alias) = load_admin_client_with_alias(alias_name)?;
     Ok((client, alias.endpoint))
 }
 
