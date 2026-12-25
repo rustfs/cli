@@ -512,6 +512,51 @@ jobs:
       contents: write
       actions: read
 
+  # Sign the final checksum manifest after the DEB/RPM jobs merge package
+  # hashes into it. Consumers verify SHA256SUMS.sigstore.json with
+  # cosign verify-blob before trusting an archive digest.
+  sign-release-checksums:
+    name: Sign Release Checksums
+    needs: [build-check, package-deb-rpm]
+    if: needs.build-check.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Install pinned Cosign
+        run: |
+          set -euo pipefail
+          version="v3.1.7"
+          sha256="51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe"
+          tmp="$(mktemp)"
+          trap 'rm -f "${tmp}"' EXIT
+          curl --fail --location --retry 3 --output "${tmp}" \
+            "https://github.com/sigstore/cosign/releases/download/${version}/cosign-linux-amd64"
+          printf '%s  %s\n' "${sha256}" "${tmp}" | sha256sum --check -
+          install -m 755 "${tmp}" "${RUNNER_TEMP}/cosign"
+      - name: Sign and verify final SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.build-check.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          signed_dir="$(mktemp -d)"
+          gh release download "${TAG}" --repo "${REPOSITORY}" --pattern 'SHA256SUMS' --dir "${signed_dir}" --clobber
+          test -f "${signed_dir}/SHA256SUMS" || { echo "SHA256SUMS is missing from the release" >&2; exit 1; }
+          "${RUNNER_TEMP}/cosign" sign-blob --yes \
+            --bundle "${signed_dir}/SHA256SUMS.sigstore.json" \
+            "${signed_dir}/SHA256SUMS"
+          "${RUNNER_TEMP}/cosign" verify-blob \
+            --bundle "${signed_dir}/SHA256SUMS.sigstore.json" \
+            --certificate-identity "https://github.com/${REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "${signed_dir}/SHA256SUMS"
+          gh release upload "${TAG}" "${signed_dir}/SHA256SUMS.sigstore.json" --repo "${REPOSITORY}" --clobber
+
   # Publish to crates.io
   publish-crates:
     name: Publish to crates.io
