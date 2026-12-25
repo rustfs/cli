@@ -23,6 +23,9 @@ pub enum AliasCommands {
     /// Add or update an alias
     Set(Box<SetArgs>),
 
+    /// Configure a management endpoint for an existing alias
+    Migrate(MigrateArgs),
+
     /// List all configured aliases
     List(ListArgs),
 
@@ -86,6 +89,25 @@ pub struct SetArgs {
     /// Path to a PEM CA bundle used to verify the endpoint certificate
     #[arg(long)]
     pub ca_bundle: Option<String>,
+}
+
+/// Arguments for the `alias migrate` command
+#[derive(clap::Args, Debug)]
+pub struct MigrateArgs {
+    /// Name of the alias stored in the configuration
+    pub name: String,
+
+    /// Management URL, including any deployment proxy prefix
+    #[arg(
+        long,
+        required_unless_present = "legacy_shared",
+        conflicts_with = "legacy_shared"
+    )]
+    pub admin_endpoint: Option<String>,
+
+    /// Confirm that an older service serves management on its S3 address
+    #[arg(long)]
+    pub legacy_shared: bool,
 }
 
 /// Arguments for the `alias list` command
@@ -248,11 +270,42 @@ pub async fn execute(cmd: AliasCommands, output_config: OutputConfig) -> ExitCod
 
     match cmd {
         AliasCommands::Set(args) => execute_set(*args, &alias_manager, &formatter).await,
+        AliasCommands::Migrate(args) => execute_migrate(args, &alias_manager, &formatter),
         AliasCommands::List(args) => execute_list(args, &alias_manager, &formatter).await,
         AliasCommands::Remove(args) => execute_remove(args, &alias_manager, &formatter).await,
         AliasCommands::Export(args) => execute_export(args, &alias_manager, &formatter),
         AliasCommands::Import(args) => execute_import(args, &alias_manager, &formatter),
     }
+}
+
+fn execute_migrate(args: MigrateArgs, manager: &AliasManager, formatter: &Formatter) -> ExitCode {
+    if args.admin_endpoint.is_none() && !args.legacy_shared {
+        return formatter.fail(
+            ExitCode::UsageError,
+            "Set --admin-endpoint or confirm --legacy-shared",
+        );
+    }
+    let (previous, target) =
+        match manager.set_management_endpoint(&args.name, args.admin_endpoint.as_deref()) {
+            Ok(change) => change,
+            Err(error) => return formatter.fail(exit_code_from_error(&error), &error.to_string()),
+        };
+    let previous = previous.as_ref().map(|url| url.as_str());
+    if formatter.is_json() {
+        formatter.json(&serde_json::json!({
+            "name": args.name,
+            "previousAdminEndpoint": previous,
+            "adminEndpoint": target.as_str(),
+        }));
+    } else {
+        formatter.success(&format!(
+            "Management endpoint for '{}': {} → {}",
+            formatter.sanitize_text(&args.name),
+            previous.unwrap_or("unset"),
+            target,
+        ));
+    }
+    ExitCode::Success
 }
 
 async fn execute_set(mut args: SetArgs, manager: &AliasManager, formatter: &Formatter) -> ExitCode {

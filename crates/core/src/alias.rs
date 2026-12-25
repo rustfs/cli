@@ -638,6 +638,29 @@ impl AliasManager {
         self.config_manager.save(&config)
     }
 
+    /// Set the management address of an on-disk alias and return its old and new URLs.
+    /// Pass `None` only when the caller has explicitly selected a shared legacy endpoint.
+    pub fn set_management_endpoint(
+        &self,
+        name: &str,
+        endpoint: Option<&str>,
+    ) -> Result<(Option<Url>, Url)> {
+        let mut config = self.config_manager.load()?;
+        let alias = config
+            .aliases
+            .iter_mut()
+            .find(|alias| alias.name == name)
+            .ok_or_else(|| Error::AliasNotFound(name.to_string()))?;
+        let target = parse_admin_endpoint(endpoint.unwrap_or(&alias.endpoint))?;
+        let previous = alias
+            .admin_endpoint
+            .as_deref()
+            .and_then(|endpoint| parse_admin_endpoint(endpoint).ok());
+        alias.admin_endpoint = Some(target.as_str().to_string());
+        self.config_manager.save(&config)?;
+        Ok((previous, target))
+    }
+
     /// Import aliases in one validated configuration write.
     ///
     /// When `replace` is false, every conflict is reported before the
@@ -741,6 +764,35 @@ mod tests {
         let stored = serde_json::to_value(manager.get("local").unwrap()).unwrap();
         assert_eq!(stored["endpoint"], "http://data:9000");
         assert_eq!(stored["adminEndpoint"], "https://management:9443/proxy");
+    }
+
+    #[test]
+    fn alias_migration_updates_only_the_stored_management_endpoint() {
+        let (manager, _temp_dir) = temp_alias_manager();
+        let mut alias = Alias::new("local", "https://s3:9443", "access", "secret");
+        alias.region = "eu-west-1".to_string();
+        manager.set(alias.clone()).unwrap();
+
+        let (previous, target) = manager
+            .set_management_endpoint("local", Some("https://management:9444/proxy"))
+            .unwrap();
+        assert!(previous.is_none());
+        assert_eq!(target.as_str(), "https://management:9444/proxy");
+        alias.admin_endpoint = Some(target.to_string());
+        assert_eq!(
+            serde_json::to_value(manager.get("local").unwrap()).unwrap(),
+            serde_json::to_value(&alias).unwrap(),
+        );
+
+        assert!(
+            manager
+                .set_management_endpoint("local", Some("https://admin?bad"))
+                .is_err()
+        );
+        assert!(manager.set_management_endpoint("missing", None).is_err());
+        let (previous, target) = manager.set_management_endpoint("local", None).unwrap();
+        assert_eq!(previous.unwrap().as_str(), "https://management:9444/proxy");
+        assert_eq!(target.as_str(), "https://s3:9443/");
     }
 
     #[test]

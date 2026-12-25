@@ -93,6 +93,12 @@ RustFS management address, including the proxy path prefix if present. For an
 older service that shares both APIs on one address, pass that address for both
 arguments. Existing aliases remain usable for S3 operations.
 
+For an existing stored alias, run `rc alias migrate local --admin-endpoint http://localhost:9001`.
+Use `rc alias migrate local --legacy-shared` if you have confirmed that the old
+service serves both APIs on the alias's S3 address. The command displays the
+previous and new management addresses and retains the alias's credentials and
+S3 settings.
+
 `RC_ADMIN_ENDPOINT_<alias>` overrides the stored management address for one
 process. When `RC_HOST_<alias>` supplies the alias, set its management address
 with `RC_ADMIN_ENDPOINT_<alias>` as well. Keep a separate alias file for an
