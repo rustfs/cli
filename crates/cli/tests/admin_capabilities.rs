@@ -39,6 +39,87 @@ fn assert_valid_v3(value: &Value) {
 }
 
 #[test]
+fn v5_capabilities_only_use_the_configured_management_endpoint() {
+    let advertised = r#"{"name":"apiCapabilities","apiVersion":"v5","methods":["ListBucketSummaries"],"supportedViews":[{"method":"ListBucketSummaries","views":["BASIC"]}],"features":["CANDIDATE_PAGING"]}"#;
+    let mixed = r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[]}"#;
+    for (status, response, should_succeed) in [
+        ("200 OK", advertised, true),
+        ("200 OK", mixed, true),
+        ("200 OK", "<html>Console</html>", false),
+        (
+            "200 OK",
+            r#"{"name":"apiCapabilities","apiVersion":"v4","methods":[]}"#,
+            false,
+        ),
+        ("401 Unauthorized", "{}", false),
+        ("403 Forbidden", "{}", false),
+        ("404 Not Found", "{}", false),
+    ] {
+        let dir = tempfile::tempdir().expect("create config dir");
+        let (management, requests, handle) =
+            start_admin_sequence_test_server(vec![(status, response)]);
+        let output = Command::new(rc_binary())
+            .args([
+                "--json",
+                "admin",
+                "capabilities",
+                "myalias",
+                "--api-version",
+                "v5",
+            ])
+            .env("RC_CONFIG_DIR", dir.path())
+            .env("RC_HOST_myalias", rc_host_alias("http://127.0.0.1:9"))
+            .env("RC_ADMIN_ENDPOINT_myalias", format!("{management}/proxy"))
+            .output()
+            .expect("run rc command");
+        assert_eq!(
+            output.status.success(),
+            should_succeed,
+            "{status} {response}"
+        );
+        let (json, empty) = if should_succeed {
+            (&output.stdout, &output.stderr)
+        } else {
+            (&output.stderr, &output.stdout)
+        };
+        assert!(empty.is_empty(), "{status} {response}");
+        let value: Value = serde_json::from_slice(json).expect("result should be JSON");
+        assert_valid_v3(&value);
+        if should_succeed {
+            assert_eq!(value["data"]["api_version"], "v5");
+            if response == advertised {
+                assert_eq!(
+                    value["data"]["capabilities"][0]["name"],
+                    "ListBucketSummaries"
+                );
+                assert_eq!(value["data"]["features"][0], "CANDIDATE_PAGING");
+                assert_eq!(value["data"]["supported_views"][0]["views"][0], "BASIC");
+            } else {
+                assert_eq!(value["data"]["capabilities"], serde_json::json!([]));
+            }
+        } else if matches!(status, "401 Unauthorized" | "403 Forbidden") {
+            assert_eq!(value["error"]["type"], "auth_error");
+            assert_eq!(
+                value["error"]["suggestion"],
+                "Verify the alias credentials for the management endpoint."
+            );
+        }
+        let request = requests
+            .recv_timeout(Duration::from_secs(5))
+            .expect("captured management request");
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, "/proxy/rustfs/admin/v5/apiCapabilities");
+        assert!(
+            request
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: aws4-hmac-sha256")
+        );
+        handle.join().expect("admin test server finished");
+    }
+}
+
+#[test]
 fn capabilities_json_success_satisfies_output_v3() {
     let config_dir = tempfile::tempdir().expect("create config dir");
     let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![

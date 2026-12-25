@@ -209,6 +209,26 @@ struct CapabilityCacheKey {
 static CAPABILITY_CACHE: OnceLock<Mutex<HashMap<CapabilityCacheKey, CapabilityReport>>> =
     OnceLock::new();
 
+/// Methods and optional behaviors advertised by the v5 management endpoint.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminV5Capabilities {
+    name: String,
+    api_version: String,
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub supported_views: Vec<AdminV5SupportedViews>,
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+/// Views supported for a specific Admin v5 method.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AdminV5SupportedViews {
+    pub method: String,
+    pub views: Vec<String>,
+}
+
 const MAX_CONFIG_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BUCKET_METADATA_MUTATION_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -432,6 +452,27 @@ impl AdminClient {
 
     fn admin_v4_url(&self, path: &str) -> String {
         format!("{}/rustfs/admin/v4{}", self.endpoint, path)
+    }
+
+    /// Fetch the current v5 method set using the configured management address.
+    ///
+    /// Each call reads the server's current deployment-wide advertisement.
+    /// The response carries no cluster identity for a cross-request cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns transport, HTTP, or response validation errors without probing
+    /// other endpoints or API versions.
+    pub async fn get_v5_api_capabilities(&self) -> Result<AdminV5Capabilities> {
+        let url = format!("{}/rustfs/admin/v5/apiCapabilities", self.endpoint);
+        let capabilities: AdminV5Capabilities =
+            self.request_bounded_json_url(Method::GET, url).await?;
+        if capabilities.name != "apiCapabilities" || capabilities.api_version != "v5" {
+            return Err(Error::General(
+                "RustFS returned an invalid Admin v5 capability document".to_string(),
+            ));
+        }
+        Ok(capabilities)
     }
 
     /// Read a bucket's hourly rules and revision, including an empty configuration.

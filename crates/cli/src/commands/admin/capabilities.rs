@@ -1,8 +1,10 @@
 //! Runtime capability discovery command.
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use rc_core::Error;
 use rc_core::admin::{CapabilityApi, CapabilityAvailability, CapabilityReport};
+use rc_s3::AdminClient;
+use rc_s3::admin::AdminV5SupportedViews;
 use serde::Serialize;
 
 use super::get_admin_client;
@@ -15,9 +17,19 @@ pub struct CapabilitiesArgs {
     /// Alias name of the server
     pub alias: String,
 
-    /// Bypass the in-process capability cache
+    /// Select v4 runtime diagnostics or v5 API method discovery
+    #[arg(long, value_enum, default_value = "v4")]
+    api_version: ApiVersion,
+
+    /// Bypass the in-process v4 capability cache
     #[arg(long)]
     pub refresh: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ApiVersion {
+    V4,
+    V5,
 }
 
 /// Execute runtime capability discovery.
@@ -26,7 +38,69 @@ pub async fn execute(args: CapabilitiesArgs, formatter: &Formatter) -> ExitCode 
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_with_api(args.refresh, &client, formatter).await
+    match args.api_version {
+        ApiVersion::V4 => execute_with_api(args.refresh, &client, formatter).await,
+        ApiVersion::V5 => execute_v5(&client, formatter).await,
+    }
+}
+
+async fn execute_v5(client: &AdminClient, formatter: &Formatter) -> ExitCode {
+    let advertised = match client.get_v5_api_capabilities().await {
+        Ok(advertised) => advertised,
+        Err(error) => {
+            return emit_capability_error(
+                &error,
+                "Failed to discover Admin v5 capabilities",
+                ApiVersion::V5,
+                formatter,
+            );
+        }
+    };
+    if formatter.is_json() {
+        formatter.json(&CapabilitiesSuccessOutput {
+            schema_version: 3,
+            output_type: "capabilities",
+            status: "success",
+            data: CapabilitiesData {
+                server: "rustfs",
+                api_version: Some("v5"),
+                capabilities: advertised
+                    .methods
+                    .into_iter()
+                    .map(|name| CapabilityOutput {
+                        name,
+                        scope: "admin",
+                        support: "supported",
+                        reason: None,
+                    })
+                    .collect(),
+                supported_views: advertised.supported_views,
+                features: advertised.features,
+            },
+            meta: CapabilitiesMeta {
+                server_version: None,
+            },
+        });
+    } else {
+        formatter.println("RustFS Admin v5 capabilities");
+        if advertised.methods.is_empty() {
+            formatter.println("No v5 methods advertised.");
+        }
+        for method in &advertised.methods {
+            formatter.println(&formatter.sanitize_text(method));
+        }
+        for entry in &advertised.supported_views {
+            formatter.println(&formatter.sanitize_text(&format!(
+                "{} views: {}",
+                entry.method,
+                entry.views.join(", ")
+            )));
+        }
+        for feature in &advertised.features {
+            formatter.println(&formatter.sanitize_text(&format!("Feature: {feature}")));
+        }
+    }
+    ExitCode::Success
 }
 
 async fn execute_with_api(
@@ -43,15 +117,25 @@ async fn execute_with_api(
             }
             ExitCode::Success
         }
-        Err(error) => emit_capability_error(&error, "Failed to discover capabilities", formatter),
+        Err(error) => emit_capability_error(
+            &error,
+            "Failed to discover capabilities",
+            ApiVersion::V4,
+            formatter,
+        ),
     }
 }
 
-fn emit_capability_error(error: &Error, context: &str, formatter: &Formatter) -> ExitCode {
+fn emit_capability_error(
+    error: &Error,
+    context: &str,
+    version: ApiVersion,
+    formatter: &Formatter,
+) -> ExitCode {
     let code = ExitCode::from_i32(error.exit_code()).unwrap_or(ExitCode::GeneralError);
     let message = format!("{context}: {error}");
     if formatter.is_json() {
-        formatter.json_error(&error_output(error, code, message));
+        formatter.json_error(&error_output(error, code, message, version));
     } else {
         formatter.error_with_code(code, &message);
     }
@@ -103,6 +187,10 @@ struct CapabilitiesData {
     server: &'static str,
     api_version: Option<&'static str>,
     capabilities: Vec<CapabilityOutput>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    supported_views: Vec<AdminV5SupportedViews>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    features: Vec<String>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -178,6 +266,8 @@ fn success_output(report: &CapabilityReport) -> CapabilitiesSuccessOutput {
             server: "rustfs",
             api_version: api_version.then_some("v4"),
             capabilities,
+            supported_views: Vec::new(),
+            features: Vec::new(),
         },
         meta: CapabilitiesMeta {
             server_version: report.server_version.clone(),
@@ -208,18 +298,26 @@ const fn capability_support(availability: CapabilityAvailability) -> &'static st
     }
 }
 
-fn error_output(error: &Error, code: ExitCode, message: String) -> CapabilitiesErrorOutput {
+fn error_output(
+    error: &Error,
+    code: ExitCode,
+    message: String,
+    version: ApiVersion,
+) -> CapabilitiesErrorOutput {
     let error = if matches!(error, Error::UnsupportedFeature(_)) {
         CapabilityErrorOutput::Unsupported(UnsupportedCapabilityError {
             error_type: "unsupported_feature",
             message,
             retryable: false,
-            capability: "runtime_capabilities",
+            capability: match version {
+                ApiVersion::V4 => "runtime_capabilities",
+                ApiVersion::V5 => "api_capabilities",
+            },
             server: None,
             suggestion: Some("Upgrade RustFS or retry after verifying server capability support."),
         })
     } else {
-        let (error_type, retryable, suggestion) = standard_error_metadata(code);
+        let (error_type, retryable, suggestion) = standard_error_metadata(code, version);
         CapabilityErrorOutput::Standard(StandardCapabilityError {
             error_type,
             message,
@@ -236,7 +334,10 @@ fn error_output(error: &Error, code: ExitCode, message: String) -> CapabilitiesE
     }
 }
 
-const fn standard_error_metadata(code: ExitCode) -> (&'static str, bool, Option<&'static str>) {
+const fn standard_error_metadata(
+    code: ExitCode,
+    version: ApiVersion,
+) -> (&'static str, bool, Option<&'static str>) {
     match code {
         ExitCode::UsageError => (
             "usage_error",
@@ -251,7 +352,12 @@ const fn standard_error_metadata(code: ExitCode) -> (&'static str, bool, Option<
         ExitCode::AuthError => (
             "auth_error",
             false,
-            Some("Verify the alias credentials and ServerInfoAdminAction permission."),
+            Some(match version {
+                ApiVersion::V4 => {
+                    "Verify the alias credentials and ServerInfoAdminAction permission."
+                }
+                ApiVersion::V5 => "Verify the alias credentials for the management endpoint.",
+            }),
         ),
         ExitCode::NotFound => (
             "not_found",
@@ -466,6 +572,7 @@ mod tests {
             &error,
             ExitCode::AuthError,
             format!("Failed to discover capabilities: {error}"),
+            ApiVersion::V4,
         ))
         .expect("capability error output should serialize");
 
@@ -485,6 +592,7 @@ mod tests {
             &error,
             ExitCode::UnsupportedFeature,
             format!("Failed to discover capabilities: {error}"),
+            ApiVersion::V4,
         ))
         .expect("unsupported capability error should serialize");
 

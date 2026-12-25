@@ -98,6 +98,11 @@ process. When `RC_HOST_<alias>` supplies the alias, set its management address
 with `RC_ADMIN_ENDPOINT_<alias>` as well. Keep a separate alias file for an
 older `rc` version if that version rejects or drops the management address.
 
+Run `rc admin capabilities local --api-version v5` to see the current Admin v5
+methods, views, and features. This request uses the management address and
+does not require `admin:ServerInfo`. The default command reports v4 runtime
+capabilities.
+
 ### Basic Operations
 
 Temporary credentials can be supplied for one process through an environment alias:
