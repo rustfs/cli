@@ -3160,3 +3160,83 @@ fn cross_alias_copy_forwards_source_user_metadata_on_upload() {
         "cross-alias copy must not use CopyObject: {requests:#?}"
     );
 }
+
+/// One byte more than the largest input that `rc pipe` sends as a single request.
+const STREAMED_PIPE_SIZE: usize = 64 * 1024 * 1024 + 1;
+
+fn multipart_mock() -> S3Mock {
+    S3Mock::start(|request| match request.method.as_str() {
+        "POST" if request.target.contains("uploads") => Response::xml(
+            "<InitiateMultipartUploadResult><Bucket>destination</Bucket><Key>pipe.bin</Key>\
+             <UploadId>upload-id</UploadId></InitiateMultipartUploadResult>"
+                .to_string(),
+        ),
+        "PUT" if request.target.contains("uploadId=upload-id") => Response {
+            status: "200 OK",
+            headers: vec![("etag", "\"part\"".to_string())],
+            body: String::new(),
+        },
+        "POST" if request.target.contains("uploadId=upload-id") => Response::xml(
+            "<CompleteMultipartUploadResult><Bucket>destination</Bucket><Key>pipe.bin</Key>\
+             <ETag>&quot;final-2&quot;</ETag></CompleteMultipartUploadResult>"
+                .to_string(),
+        ),
+        "DELETE" if request.target.contains("uploadId=upload-id") => Response {
+            status: "204 No Content",
+            headers: vec![("content-length", "0".to_string())],
+            body: String::new(),
+        },
+        _ => Response {
+            status: "500 Internal Server Error",
+            headers: Vec::new(),
+            body: "<Error><Code>UnexpectedRequest</Code></Error>".to_string(),
+        },
+    })
+}
+
+#[test]
+fn pipe_streams_large_input_as_multipart_parts() {
+    let mock = multipart_mock();
+    let output = run_rc_with_stdin(
+        &mock,
+        &["pipe", "test/destination/pipe.bin", "--json"],
+        &vec![b'x'; STREAMED_PIPE_SIZE],
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {}\nrequests: {:#?}",
+        String::from_utf8_lossy(&output.stderr),
+        mock.requests()
+    );
+    let result: serde_json::Value = serde_json::from_str(&stdout).expect("pipe JSON output");
+    assert_eq!(result["size_bytes"], STREAMED_PIPE_SIZE);
+    assert_eq!(result["etag"], "final-2");
+    let parts = mock
+        .requests()
+        .iter()
+        .filter(|request| request.method == "PUT")
+        .count();
+    assert_eq!(parts, 2);
+}
+
+#[test]
+fn pipe_beyond_the_part_limit_fails_and_aborts() {
+    let mock = multipart_mock();
+    let output = run_rc_with_stdin(
+        &mock,
+        &["--max-parts", "1", "pipe", "test/destination/pipe.bin"],
+        &vec![b'x'; STREAMED_PIPE_SIZE],
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("larger than 1 parts"), "stderr: {stderr}");
+    let requests = mock.requests();
+    assert_eq!(
+        requests.last().map(|request| request.method.as_str()),
+        Some("DELETE"),
+        "{requests:#?}"
+    );
+}

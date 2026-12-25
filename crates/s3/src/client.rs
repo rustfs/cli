@@ -197,6 +197,27 @@ struct PathUploadOptions<'a> {
     precondition: ObjectWritePrecondition<'a>,
 }
 
+/// Sequential input for a multipart upload, read one part at a time.
+struct PartSource<'a> {
+    reader: &'a mut (dyn tokio::io::AsyncRead + Unpin + Send),
+    /// Used in read errors, for example `file 'data.bin'`.
+    name: String,
+    /// Reusable part buffer. Its length is the part size.
+    chunk: Vec<u8>,
+    /// Bytes of the first part that `chunk` already holds.
+    prefilled: Option<usize>,
+    /// Known length of the input, or `None` for a stream.
+    expected_size: Option<u64>,
+}
+
+#[derive(Default)]
+struct UploadedParts {
+    completed: Vec<aws_sdk_s3::types::CompletedPart>,
+    digests: Vec<[u8; 32]>,
+    has_external_parts: bool,
+    bytes: u64,
+}
+
 struct KmsDiagnosticObjectBody(Zeroizing<Vec<u8>>);
 
 impl AsRef<[u8]> for KmsDiagnosticObjectBody {
@@ -1133,6 +1154,10 @@ fn rustfs_storage_class(value: Option<&str>) -> Result<Option<aws_sdk_s3::types:
             "Unknown destination storage class '{value}'"
         ))),
     }
+}
+
+fn upload_interrupted() -> Error {
+    Error::Interrupted("Upload interrupted".to_string())
 }
 
 fn sha256_checksum(data: &[u8]) -> String {
@@ -4339,17 +4364,20 @@ impl S3Client {
         canonical(expected) == canonical(actual)
     }
 
-    async fn read_next_part(
-        file: &mut tokio::fs::File,
-        file_path: &std::path::Path,
+    async fn read_next_part<R>(
+        reader: &mut R,
+        source_name: &str,
         buffer: &mut [u8],
-    ) -> Result<usize> {
+    ) -> Result<usize>
+    where
+        R: tokio::io::AsyncRead + Unpin + ?Sized,
+    {
         let mut total_read = 0usize;
         while total_read < buffer.len() {
-            let bytes_read = file
+            let bytes_read = reader
                 .read(&mut buffer[total_read..])
                 .await
-                .map_err(|e| Error::General(format!("read file '{}': {e}", file_path.display())))?;
+                .map_err(|e| Error::General(format!("read {source_name}: {e}")))?;
             if bytes_read == 0 {
                 break;
             }
@@ -4567,80 +4595,159 @@ impl S3Client {
         options: PathUploadOptions<'_>,
         on_progress: impl Fn(u64) + Send,
     ) -> Result<ObjectInfo> {
-        use aws_sdk_s3::types::CompletedPart;
+        let part_size = crate::multipart::MultipartConfig::default()
+            .checked_part_size(file_size, rc_core::global_multipart_max_parts())?;
+        let part_buffer_size = usize::try_from(part_size)
+            .map_err(|_| Error::General(format!("invalid part size: {part_size}")))?;
+        let mut file = tokio::fs::File::open(file_path)
+            .await
+            .map_err(|e| Error::General(format!("open file '{}': {e}", file_path.display())))?;
+        let source = PartSource {
+            reader: &mut file,
+            name: format!("file '{}'", file_path.display()),
+            chunk: vec![0u8; part_buffer_size],
+            prefilled: None,
+            expected_size: Some(file_size),
+        };
+        self.put_object_multipart(path, source, options, std::future::pending(), on_progress)
+            .await
+    }
 
+    /// Upload `source` in parts. Any failure before completion, including
+    /// `interrupted` resolving, aborts the upload so no parts are left behind.
+    async fn put_object_multipart(
+        &self,
+        path: &RemotePath,
+        source: PartSource<'_>,
+        options: PathUploadOptions<'_>,
+        interrupted: impl Future<Output = ()> + Send,
+        on_progress: impl Fn(u64) + Send,
+    ) -> Result<ObjectInfo> {
         if options.write.storage_class.is_some() {
             return Err(Error::UnsupportedFeature(
                 "RustFS beta.10 does not persist storage class for multipart uploads; tracked by rustfs/backlog#1464"
                     .to_string(),
             ));
         }
-        let config = crate::multipart::MultipartConfig::default();
-        let max_parts = rc_core::global_multipart_max_parts();
-        let part_size = config.checked_part_size(file_size, max_parts)?;
-        let part_buffer_size = usize::try_from(part_size)
-            .map_err(|_| Error::General(format!("invalid part size: {part_size}")))?;
-        let mut file = tokio::fs::File::open(file_path)
-            .await
-            .map_err(|e| Error::General(format!("open file '{}': {e}", file_path.display())))?;
-        let mut chunk = vec![0u8; part_buffer_size];
         let checksum_requested = options.write.checksum.is_some();
-        if checksum_requested
-            && matches!(
-                options.write.checksum,
-                Some(ChecksumRequest::Precomputed(_))
-            )
-        {
+        if matches!(
+            options.write.checksum,
+            Some(ChecksumRequest::Precomputed(_))
+        ) {
             return Err(Error::UnsupportedFeature(
                 "Precomputed SHA-256 checksums are not supported for multipart uploads".to_string(),
             ));
         }
-        tracing::debug!(file_size, part_size, "Starting multipart upload");
+        let expected_size = source.expected_size;
+        tracing::debug!(
+            ?expected_size,
+            part_size = source.chunk.len(),
+            "Starting multipart upload"
+        );
 
+        // Not interruptible: dropping this request could leave an upload whose ID is unknown.
         let upload_id = self
             .start_object_upload(path, options, checksum_requested)
             .await?;
 
         tracing::debug!(upload_id = %upload_id, "Multipart upload initiated");
 
-        let mut completed_parts = Vec::new();
-        let mut has_external_parts = false;
+        let uploaded = tokio::select! {
+            biased;
+            () = interrupted => Err(upload_interrupted()),
+            uploaded = self.upload_parts(path, &upload_id, source, options, on_progress) => uploaded,
+        };
+        let uploaded = match uploaded {
+            Ok(uploaded) => uploaded,
+            Err(error) => {
+                return Err(self
+                    .abort_multipart_upload_with_error(path, &upload_id, error)
+                    .await);
+            }
+        };
+        let has_external_parts = uploaded.has_external_parts;
+
+        let info = self
+            .finish_object_upload(
+                path,
+                &upload_id,
+                options,
+                uploaded.completed,
+                expected_size.unwrap_or(uploaded.bytes),
+                has_external_parts,
+            )
+            .await?;
+
+        if checksum_requested {
+            let expected_checksum = composite_sha256_checksum(&uploaded.digests);
+            self.verify_persisted_sha256(
+                path,
+                info.version_id.clone(),
+                &expected_checksum,
+                destination_sse_customer_key(options.write.encryption.as_ref()),
+            )
+            .await
+            .map_err(|error| {
+                if has_external_parts {
+                    data_transport::committed_verification_failure(error)
+                } else {
+                    error
+                }
+            })?;
+        }
+        Ok(info)
+    }
+
+    async fn upload_parts(
+        &self,
+        path: &RemotePath,
+        upload_id: &str,
+        source: PartSource<'_>,
+        options: PathUploadOptions<'_>,
+        on_progress: impl Fn(u64) + Send,
+    ) -> Result<UploadedParts> {
+        use aws_sdk_s3::types::CompletedPart;
+
+        let PartSource {
+            reader,
+            name,
+            mut chunk,
+            mut prefilled,
+            expected_size,
+        } = source;
+        let max_parts = rc_core::global_multipart_max_parts();
+        let checksum_requested = options.write.checksum.is_some();
+        let mut uploaded = UploadedParts::default();
         let mut part_number: i32 = 1;
-        let mut bytes_uploaded: u64 = 0;
-        let mut part_digests = Vec::new();
 
         loop {
-            let bytes_read = match Self::read_next_part(&mut file, file_path, &mut chunk).await {
-                Ok(bytes_read) => bytes_read,
-                Err(error) => {
-                    return Err(self
-                        .abort_multipart_upload_with_error(path, &upload_id, error)
-                        .await);
-                }
+            let bytes_read = match prefilled.take() {
+                Some(bytes_read) => bytes_read,
+                None => Self::read_next_part(reader, &name, &mut chunk).await?,
             };
             // A conditional zero-byte write still needs a multipart completion
             // request, because RustFS evaluates destination preconditions there.
             // S3 permits the final part to be smaller than the minimum part size.
-            if bytes_read == 0 && !(file_size == 0 && part_number == 1) {
+            if bytes_read == 0 && !(expected_size == Some(0) && part_number == 1) {
                 break;
             }
             if part_number as usize > max_parts {
-                return Err(self
-                    .abort_multipart_upload_with_error(
-                        path,
-                        &upload_id,
-                        Error::Conflict(
-                            "Source file grew beyond the configured multipart part limit".into(),
-                        ),
-                    )
-                    .await);
+                return Err(match expected_size {
+                    Some(_) => Error::Conflict(
+                        "Source file grew beyond the configured multipart part limit".into(),
+                    ),
+                    None => Error::General(format!(
+                        "Input is larger than {max_parts} parts of {} MiB, the most a streamed upload can hold",
+                        chunk.len() / (1024 * 1024)
+                    )),
+                });
             }
 
             tracing::debug!(part_number, bytes_read, "Uploading part");
 
             let part_checksum = checksum_requested.then(|| {
                 let digest: [u8; 32] = Sha256::digest(&chunk[..bytes_read]).into();
-                part_digests.push(digest);
+                uploaded.digests.push(digest);
                 BASE64_STANDARD.encode(digest)
             });
             let upload_part_result: Result<(Option<String>, Option<String>)> = match self
@@ -4648,7 +4755,7 @@ impl S3Client {
                     UploadRequest {
                         path,
                         operation: UploadOperation::UploadPart {
-                            upload_id: &upload_id,
+                            upload_id,
                             part_number,
                         },
                         options: options.write,
@@ -4660,7 +4767,7 @@ impl S3Client {
                 .await
             {
                 Ok(Some(result)) => {
-                    has_external_parts = true;
+                    uploaded.has_external_parts = true;
                     Ok((result.object.etag, result.checksum_sha256))
                 }
                 Err(error) => Err(error),
@@ -4672,7 +4779,7 @@ impl S3Client {
                             .upload_part()
                             .bucket(&path.bucket)
                             .key(&path.key)
-                            .upload_id(&upload_id)
+                            .upload_id(upload_id)
                             .part_number(part_number)
                             .body(body),
                         destination_sse_customer_key(options.write.encryption.as_ref()),
@@ -4699,32 +4806,19 @@ impl S3Client {
                         })
                 }
             };
-            let (part_etag, persisted_part_checksum) = match upload_part_result {
-                Ok(response) => response,
-                Err(primary) => {
-                    return Err(self
-                        .abort_multipart_upload_with_error(path, &upload_id, primary)
-                        .await);
-                }
-            };
+            let (part_etag, persisted_part_checksum) = upload_part_result?;
             if let Some(expected) = &part_checksum {
                 match persisted_part_checksum.as_deref() {
                     Some(actual) if actual == expected => {}
                     Some(_) => {
-                        let primary = Error::Conflict(format!(
+                        return Err(Error::Conflict(format!(
                             "Persisted multipart part {part_number} SHA-256 checksum does not match the uploaded payload"
-                        ));
-                        return Err(self
-                            .abort_multipart_upload_with_error(path, &upload_id, primary)
-                            .await);
+                        )));
                     }
                     None => {
-                        let primary = Error::UnsupportedFeature(format!(
+                        return Err(Error::UnsupportedFeature(format!(
                             "RustFS did not report a SHA-256 checksum for multipart part {part_number}"
-                        ));
-                        return Err(self
-                            .abort_multipart_upload_with_error(path, &upload_id, primary)
-                            .await);
+                        )));
                     }
                 }
             }
@@ -4732,15 +4826,13 @@ impl S3Client {
             let etag = match part_etag.as_deref() {
                 Some(value) => value.trim_matches('"').to_string(),
                 None => {
-                    let primary =
-                        Error::General(format!("missing ETag for multipart part {part_number}"));
-                    return Err(self
-                        .abort_multipart_upload_with_error(path, &upload_id, primary)
-                        .await);
+                    return Err(Error::General(format!(
+                        "missing ETag for multipart part {part_number}"
+                    )));
                 }
             };
 
-            completed_parts.push({
+            uploaded.completed.push({
                 let mut part = CompletedPart::builder()
                     .part_number(part_number)
                     .e_tag(etag);
@@ -4750,42 +4842,97 @@ impl S3Client {
                 part.build()
             });
 
-            bytes_uploaded += bytes_read as u64;
-            on_progress(bytes_uploaded);
-            tracing::debug!(part_number, bytes_uploaded, "Part uploaded");
+            uploaded.bytes += bytes_read as u64;
+            on_progress(uploaded.bytes);
+            tracing::debug!(
+                part_number,
+                bytes_uploaded = uploaded.bytes,
+                "Part uploaded"
+            );
 
             part_number += 1;
         }
 
-        let info = self
-            .finish_object_upload(
-                path,
-                &upload_id,
-                options,
-                completed_parts,
-                file_size,
-                has_external_parts,
-            )
-            .await?;
+        Ok(uploaded)
+    }
 
-        if checksum_requested {
-            let expected_checksum = composite_sha256_checksum(&part_digests);
-            self.verify_persisted_sha256(
-                path,
-                info.version_id.clone(),
-                &expected_checksum,
-                destination_sse_customer_key(options.write.encryption.as_ref()),
-            )
-            .await
-            .map_err(|error| {
-                if has_external_parts {
-                    data_transport::committed_verification_failure(error)
-                } else {
-                    error
-                }
-            })?;
-        }
-        Ok(info)
+    /// Upload a stream of unknown length while holding at most one part in the read buffer.
+    ///
+    /// Input that fits in one part is sent as a single `PutObject`; anything longer becomes a
+    /// multipart upload. When `interrupted` resolves, the upload stops with
+    /// [`Error::Interrupted`] and its uploaded parts are discarded.
+    ///
+    /// Options that multipart uploads cannot honor (a storage class or a precomputed checksum)
+    /// and transports that need the length up front still buffer the whole input.
+    pub async fn put_object_from_reader_with_options(
+        &self,
+        path: &RemotePath,
+        reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+        options: &ObjectWriteOptions,
+        interrupted: impl Future<Output = ()> + Send,
+    ) -> Result<ObjectInfo> {
+        const SOURCE_NAME: &str = "input stream";
+
+        validate_attribute_tag_write_options(options)?;
+        self.ensure_write_sse_customer_transport(options.encryption.as_ref())?;
+        let needs_whole_input = options.storage_class.is_some()
+            || matches!(options.checksum, Some(ChecksumRequest::Precomputed(_)))
+            || self
+                .selected_data_transport()?
+                .is_some_and(|transport| transport.staged_upload().is_some());
+        tokio::pin!(interrupted);
+
+        let mut chunk = vec![0u8; SINGLE_PUT_OBJECT_MAX_SIZE as usize];
+        let single_put = async {
+            let filled = Self::read_next_part(reader, SOURCE_NAME, &mut chunk).await?;
+            // One byte past a full part tells a stream that ends here from a longer one.
+            let mut next = [0u8; 1];
+            let has_more = filled == chunk.len()
+                && Self::read_next_part(reader, SOURCE_NAME, &mut next).await? == 1;
+            if has_more && !needs_whole_input {
+                return Ok(Err(next));
+            }
+            let mut data = std::mem::take(&mut chunk);
+            data.truncate(filled);
+            if has_more {
+                data.extend_from_slice(&next);
+                reader
+                    .read_to_end(&mut data)
+                    .await
+                    .map_err(|e| Error::General(format!("read {SOURCE_NAME}: {e}")))?;
+            }
+            self.put_object_with_options(path, data, options)
+                .await
+                .map(Ok)
+        };
+        let next = tokio::select! {
+            biased;
+            () = &mut interrupted => return Err(upload_interrupted()),
+            result = single_put => match result? {
+                Ok(info) => return Ok(info),
+                Err(next) => next,
+            },
+        };
+
+        let filled = chunk.len();
+        let mut remaining = std::io::Cursor::new(next).chain(reader);
+        self.put_object_multipart(
+            path,
+            PartSource {
+                reader: &mut remaining,
+                name: SOURCE_NAME.to_string(),
+                chunk,
+                prefilled: Some(filled),
+                expected_size: None,
+            },
+            PathUploadOptions {
+                write: options,
+                precondition: ObjectWritePrecondition::None,
+            },
+            interrupted,
+            |_| {},
+        )
+        .await
     }
 
     /// Upload a local file path to S3.
@@ -10735,6 +10882,184 @@ mod tests {
         }
     }
 
+    fn multipart_complete_response() -> http::Response<SdkBody> {
+        http::Response::builder()
+            .status(200)
+            .header("content-type", "application/xml")
+            .body(SdkBody::from(
+                r#"<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>bucket</Bucket><Key>key.txt</Key><ETag>"final-etag"</ETag></CompleteMultipartUploadResult>"#,
+            ))
+            .expect("build multipart complete response")
+    }
+
+    fn empty_response(status: u16) -> http::Response<SdkBody> {
+        http::Response::builder()
+            .status(status)
+            .header("etag", "\"etag\"")
+            .body(SdkBody::empty())
+            .expect("build empty response")
+    }
+
+    async fn upload_stream(
+        client: &S3Client,
+        mut reader: impl tokio::io::AsyncRead + Unpin + Send,
+        options: &ObjectWriteOptions,
+    ) -> Result<ObjectInfo> {
+        client
+            .put_object_from_reader_with_options(
+                &RemotePath::new("test", "bucket", "key.txt"),
+                &mut reader,
+                options,
+                std::future::pending(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn stream_upload_that_fits_in_one_part_uses_a_single_put() {
+        for size in [0, 4, SINGLE_PUT_OBJECT_MAX_SIZE] {
+            let (client, replay) = test_s3_client_with_response_sequence(vec![empty_response(200)]);
+            let info = upload_stream(
+                &client,
+                tokio::io::repeat(b'x').take(size),
+                &ObjectWriteOptions::default(),
+            )
+            .await
+            .expect("upload short stream");
+
+            assert_eq!(info.size_bytes, Some(size as i64));
+            let requests = replay.actual_requests().collect::<Vec<_>>();
+            assert_eq!(requests.len(), 1, "{size}");
+            assert_eq!(requests[0].method(), "PUT");
+            assert!(!requests[0].uri().contains("uploadId"));
+            assert_eq!(
+                requests[0].body().bytes().map(<[u8]>::len),
+                Some(size as usize)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_upload_longer_than_one_part_is_sent_in_parts_without_losing_bytes() {
+        let (client, replay) = test_s3_client_with_response_sequence(vec![
+            multipart_create_response(),
+            multipart_part_response(),
+            multipart_part_response(),
+            multipart_complete_response(),
+        ]);
+        let reader = tokio::io::repeat(b'x')
+            .take(SINGLE_PUT_OBJECT_MAX_SIZE)
+            .chain(&b"tail"[..]);
+        let info = upload_stream(&client, reader, &ObjectWriteOptions::default())
+            .await
+            .expect("upload long stream");
+
+        assert_eq!(info.size_bytes, Some(SINGLE_PUT_OBJECT_MAX_SIZE as i64 + 4));
+        let requests = replay.actual_requests().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[1].uri().contains("partNumber=1"));
+        let first = requests[1].body().bytes().expect("first part body");
+        assert_eq!(first.len() as u64, SINGLE_PUT_OBJECT_MAX_SIZE);
+        assert!(first.iter().all(|byte| *byte == b'x'));
+        assert!(requests[2].uri().contains("partNumber=2"));
+        assert_eq!(requests[2].body().bytes(), Some(&b"tail"[..]));
+    }
+
+    #[tokio::test]
+    async fn stream_upload_read_failure_aborts_without_completing() {
+        struct FailingReader;
+        impl tokio::io::AsyncRead for FailingReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("producer failed")))
+            }
+        }
+        let (client, replay) = test_s3_client_with_response_sequence(vec![
+            multipart_create_response(),
+            multipart_part_response(),
+            empty_response(204),
+        ]);
+        let reader = tokio::io::repeat(b'x')
+            .take(SINGLE_PUT_OBJECT_MAX_SIZE + 1)
+            .chain(FailingReader);
+        let error = upload_stream(&client, reader, &ObjectWriteOptions::default())
+            .await
+            .expect_err("read failure must fail the upload");
+
+        assert!(error.to_string().contains("producer failed"), "{error}");
+        let requests = replay.actual_requests().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].method(), "DELETE");
+        assert!(requests[2].uri().contains("uploadId=upload-id"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_stream_upload_aborts_uploaded_parts() {
+        /// Signals once the stream stalls, which happens after the first part was sent.
+        struct StalledReader(Arc<tokio::sync::Notify>);
+        impl tokio::io::AsyncRead for StalledReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                self.0.notify_one();
+                std::task::Poll::Pending
+            }
+        }
+        let (client, replay) = test_s3_client_with_response_sequence(vec![
+            multipart_create_response(),
+            multipart_part_response(),
+            empty_response(204),
+        ]);
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        let mut reader = tokio::io::repeat(b'x')
+            .take(SINGLE_PUT_OBJECT_MAX_SIZE + 1)
+            .chain(StalledReader(Arc::clone(&stalled)));
+        let error = client
+            .put_object_from_reader_with_options(
+                &RemotePath::new("test", "bucket", "key.txt"),
+                &mut reader,
+                &ObjectWriteOptions::default(),
+                async { stalled.notified().await },
+            )
+            .await
+            .expect_err("interruption must fail the upload");
+
+        assert_eq!(error.exit_code(), 130, "{error}");
+        let requests = replay.actual_requests().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].method(), "DELETE");
+        assert!(requests[2].uri().contains("uploadId=upload-id"));
+    }
+
+    #[tokio::test]
+    async fn stream_upload_with_storage_class_keeps_using_a_single_put() {
+        let (client, replay) = test_s3_client_with_response_sequence(vec![empty_response(200)]);
+        let options = ObjectWriteOptions {
+            storage_class: Some("STANDARD".to_string()),
+            ..ObjectWriteOptions::default()
+        };
+        let size = SINGLE_PUT_OBJECT_MAX_SIZE + 5;
+        upload_stream(&client, tokio::io::repeat(b'x').take(size), &options)
+            .await
+            .expect("upload with storage class");
+
+        let requests = replay.actual_requests().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].headers().get("x-amz-storage-class"),
+            Some("STANDARD")
+        );
+        assert_eq!(
+            requests[0].body().bytes().map(<[u8]>::len),
+            Some(size as usize)
+        );
+    }
+
     #[tokio::test]
     async fn multipart_path_upload_applies_sse_customer_headers_to_create_and_parts() {
         let complete_response = http::Response::builder()
@@ -14968,19 +15293,19 @@ mod tests {
             .expect("open temp file");
         let mut buffer = vec![0u8; 8];
 
-        let first = S3Client::read_next_part(&mut reader, &file_path, &mut buffer)
+        let first = S3Client::read_next_part(&mut reader, "payload", &mut buffer)
             .await
             .expect("first read");
         assert_eq!(first, 8);
         assert_eq!(&buffer[..first], b"abcdefgh");
 
-        let second = S3Client::read_next_part(&mut reader, &file_path, &mut buffer)
+        let second = S3Client::read_next_part(&mut reader, "payload", &mut buffer)
             .await
             .expect("second read");
         assert_eq!(second, 2);
         assert_eq!(&buffer[..second], b"ij");
 
-        let third = S3Client::read_next_part(&mut reader, &file_path, &mut buffer)
+        let third = S3Client::read_next_part(&mut reader, "payload", &mut buffer)
             .await
             .expect("third read");
         assert_eq!(third, 0);
