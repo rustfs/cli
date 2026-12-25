@@ -412,7 +412,7 @@ pub trait AdminApi: Send + Sync {
         bucket: &str,
     ) -> Result<Vec<crate::replication::BucketTarget>>;
 
-    /// Remove a remote replication target
+    /// Remove a remote replication target, succeeding if it is already absent.
     async fn remove_remote_target(&self, bucket: &str, arn: &str) -> Result<()>;
 
     // ==================== Service Control Operations ====================

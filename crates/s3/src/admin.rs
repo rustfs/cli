@@ -1362,6 +1362,20 @@ impl AdminClient {
         query: Option<&[(&str, &str)]>,
         body: Option<&[u8]>,
     ) -> Result<()> {
+        self.request_no_response_with(method, path, query, body, |status, body| {
+            Err(self.map_error(status, body))
+        })
+        .await
+    }
+
+    async fn request_no_response_with(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&[(&str, &str)]>,
+        body: Option<&[u8]>,
+        handle_error: impl FnOnce(StatusCode, &str) -> Result<()>,
+    ) -> Result<()> {
         let mut url = self.admin_url(path);
 
         if let Some(q) = query {
@@ -1405,7 +1419,7 @@ impl AdminClient {
                 .text()
                 .await
                 .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(self.map_error(status, &error_body));
+            return handle_error(status, &error_body);
         }
 
         Ok(())
@@ -6015,8 +6029,27 @@ impl AdminApi for AdminClient {
 
     async fn remove_remote_target(&self, bucket: &str, arn: &str) -> Result<()> {
         let query: &[(&str, &str)] = &[("bucket", bucket), ("arn", arn)];
-        self.request_no_response(Method::DELETE, "/remove-remote-target", Some(query), None)
-            .await
+        self.request_no_response_with(
+            Method::DELETE,
+            "/remove-remote-target",
+            Some(query),
+            None,
+            |status, body| {
+                // S3 DeleteBucketReplication can already have removed this target.
+                if status == StatusCode::BAD_REQUEST
+                    && parse_admin_error(body).is_some_and(|error| {
+                        error.code.as_deref() == Some("InvalidRequest")
+                            && error.message.as_deref().and_then(|message| {
+                                message.strip_prefix("Remote target not found for bucket: ")
+                            }) == Some(bucket)
+                    })
+                {
+                    return Ok(());
+                }
+                Err(self.map_error(status, body))
+            },
+        )
+        .await
     }
 
     async fn service_action(&self, action: &str) -> Result<ServiceActionResult> {
