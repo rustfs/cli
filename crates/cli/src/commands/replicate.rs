@@ -1141,8 +1141,9 @@ async fn add_remote_target(
     Ok((arn, RemoteTargetUndo::Restore(Box::new(stored), groups)))
 }
 
-/// Copy the settings named on the command line that `target` does not have yet
-/// and return the field groups they belong to.
+/// Copy the settings named on the command line, and the scheme of the
+/// destination alias, that `target` does not have yet. Return the field groups
+/// they belong to.
 fn apply_added_target_settings(
     target: &mut BucketTarget,
     requested: &BucketTarget,
@@ -1169,8 +1170,11 @@ fn apply_added_target_settings(
         target.disable_proxy = true;
         groups.push(RemoteTargetUpdateGroup::Proxy);
     }
-    if (args.insecure || args.ca_cert.is_some())
-        && (target.secure != requested.secure || !has_same_tls_settings(target, requested))
+    // The server matches a stored target without comparing the scheme, so the
+    // alias can have another one. The old TLS settings do not apply to it.
+    let names_tls_settings = args.insecure || args.ca_cert.is_some();
+    if target.secure != requested.secure
+        || (names_tls_settings && !has_same_tls_settings(target, requested))
     {
         target.endpoint = requested.endpoint.clone();
         target.secure = requested.secure;

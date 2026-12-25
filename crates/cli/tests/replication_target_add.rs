@@ -88,8 +88,22 @@ impl Server {
         }
     }
 
+    fn with_stored_scheme(secure: bool) -> Self {
+        let mut target = stored_target();
+        target["secure"] = json!(secure);
+        target["caCertPem"] = json!(if secure { STORED_CA } else { "" });
+        Self {
+            targets: vec![other_target(), target],
+            ..Self::default()
+        }
+    }
+
     /// Run `rc bucket replication add` with an HTTPS alias for the destination.
     fn add(&self, flags: &[&str]) -> Run {
+        self.add_over("https", flags)
+    }
+
+    fn add_over(&self, scheme: &str, flags: &[&str]) -> Run {
         let config_dir = tempfile::tempdir().expect("create isolated config dir");
         let server = self.clone();
         let (endpoint, receiver) = start_routed_test_server(move |request| server.respond(request));
@@ -101,7 +115,7 @@ impl Server {
             .env("RC_HOST_source", rc_host_alias(&endpoint))
             .env(
                 "RC_HOST_target",
-                format!("https://target-access:target-secret@{TARGET_ENDPOINT}"),
+                format!("{scheme}://target-access:target-secret@{TARGET_ENDPOINT}"),
             )
             .output()
             .expect("execute rc");
@@ -435,6 +449,49 @@ fn insecure_replaces_the_stored_ca_of_an_existing_target() {
     run.assert_exit(0);
     // The server rejects a target that has both settings.
     assert_eq!(run.bodies(Kind::Update)[0]["caCertPem"], Value::Null);
+}
+
+#[test]
+fn existing_target_follows_the_scheme_of_the_destination_alias() {
+    // The server matches a stored target without comparing the scheme.
+    for (scheme, secure) in [("https", true), ("http", false)] {
+        let run = Server::with_stored_scheme(!secure).add_over(scheme, &[]);
+        run.assert_exit(0);
+        assert_eq!(
+            run.writes(),
+            [Kind::Create, Kind::Update, Kind::WriteRules],
+            "{scheme}"
+        );
+        assert_eq!(run.update_groups(), [BTreeSet::from(["creds"])], "{scheme}");
+        let updated = &run.bodies(Kind::Update)[0];
+        assert_eq!(updated["secure"], secure, "{scheme}");
+        assert_eq!(updated["endpoint"], TARGET_ENDPOINT, "{scheme}");
+        assert_eq!(updated["credentials"]["secretKey"], "target-secret");
+        // The server rejects TLS settings on an HTTP target.
+        assert_eq!(updated["caCertPem"], Value::Null, "{scheme}");
+        assert_eq!(updated["skipTlsVerify"], Value::Null, "{scheme}");
+    }
+}
+
+#[test]
+fn rejected_rule_restores_the_scheme_of_an_existing_target() {
+    for (scheme, secure) in [("https", true), ("http", false)] {
+        let server = Server {
+            rule_status: BAD_REQUEST,
+            ..Server::with_stored_scheme(!secure)
+        };
+        let run = server.add_over(scheme, &[]);
+        run.assert_exit(1);
+        assert_eq!(
+            run.writes(),
+            [Kind::Create, Kind::Update, Kind::WriteRules, Kind::Update],
+            "{scheme}"
+        );
+        let restored = &run.bodies(Kind::Update)[1];
+        assert_eq!(restored["secure"], !secure, "{scheme}");
+        let stored_ca = if secure { "" } else { STORED_CA };
+        assert_eq!(restored["caCertPem"], stored_ca, "{scheme}");
+    }
 }
 
 #[test]
