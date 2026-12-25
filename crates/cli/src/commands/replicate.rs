@@ -998,7 +998,7 @@ async fn execute_add(args: AddArgs, output_config: OutputConfig) -> ExitCode {
         prefix: args.prefix,
         tags: None,
         destination: ReplicationDestination {
-            bucket_arn: arn,
+            bucket_arn: arn.clone(),
             storage_class: destination_storage_class,
         },
         delete_marker_replication: Some(delete_marker_replication),
@@ -1014,8 +1014,10 @@ async fn execute_add(args: AddArgs, output_config: OutputConfig) -> ExitCode {
             rules: Vec::new(),
         },
         Err(error) => {
-            return formatter.fail(
-                ExitCode::GeneralError,
+            return report_replication_add_config_error(
+                &formatter,
+                &arn,
+                &rule_id,
                 &format!("Failed to get replication config: {error}"),
             );
         }
@@ -1042,10 +1044,29 @@ async fn execute_add(args: AddArgs, output_config: OutputConfig) -> ExitCode {
             }
             ExitCode::Success
         }
-        Err(error) => formatter.fail(
-            ExitCode::GeneralError,
+        Err(error) => report_replication_add_config_error(
+            &formatter,
+            &arn,
+            &rule_id,
             &format!("Failed to set replication config: {error}"),
         ),
+    }
+}
+
+fn report_replication_add_config_error(
+    formatter: &Formatter,
+    target_arn: &str,
+    rule_id: &str,
+    error: &str,
+) -> ExitCode {
+    // Legacy registration can return an ARN already shared by other rules.
+    let message =
+        format!("{error}. Remote target '{target_arn}' remains registered for rule '{rule_id}'.");
+    let recovery = "Check the source bucket with rc bucket replication list. If the rule is absent, rerun the same command to reuse the target.";
+    if formatter.is_json() {
+        formatter.fail_with_suggestion(ExitCode::GeneralError, &message, recovery)
+    } else {
+        formatter.fail(ExitCode::GeneralError, &format!("{message} {recovery}"))
     }
 }
 
