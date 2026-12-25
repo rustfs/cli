@@ -348,6 +348,31 @@ async fn execute_add(args: AddArgs, formatter: &Formatter) -> ExitCode {
 
     match client.site_replication_add(&sites).await {
         Ok(result) => {
+            let reports_error = |field| {
+                result
+                    .get(field)
+                    .is_some_and(|value| !value.as_str().is_some_and(str::is_empty))
+            };
+            let issue = match result.get("success").and_then(Value::as_bool) {
+                Some(true) if reports_error("initialSyncErrorMessage") => Some(
+                    "Site replication was configured, but initial synchronization reported errors. Inspect site replication status before retrying.",
+                ),
+                Some(true) if reports_error("errorDetail") => {
+                    Some("RustFS reported errors while configuring site replication.")
+                }
+                Some(true) => None,
+                Some(false) => Some("RustFS reported that site replication add failed."),
+                None => Some("RustFS did not confirm that site replication was configured."),
+            };
+            if let Some(message) = issue {
+                return emit_admin_message_error(
+                    formatter,
+                    ExitCode::GeneralError,
+                    "site_replication_add",
+                    true,
+                    message.to_string(),
+                );
+            }
             if formatter.is_json() {
                 formatter.json(&result);
             } else {

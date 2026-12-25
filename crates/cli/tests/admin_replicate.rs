@@ -461,6 +461,46 @@ fn replicate_add_dispatches_with_resolved_alias_sites() {
 }
 
 #[test]
+fn replicate_add_does_not_report_success_for_incomplete_initial_sync() {
+    for (response, expected) in [
+        (
+            r#"{"success":true,"initialSyncErrorMessage":"REMOTE-DETAIL-MUST-NOT-PRINT"}"#,
+            "initial synchronization reported errors",
+        ),
+        (
+            r#"{"success":false,"errorDetail":"REMOTE-DETAIL-MUST-NOT-PRINT"}"#,
+            "site replication add failed",
+        ),
+        (
+            r#"{"status":"REMOTE-DETAIL-MUST-NOT-PRINT"}"#,
+            "did not confirm",
+        ),
+    ] {
+        let config = tempfile::tempdir().expect("config directory");
+        let (endpoint, receiver, server) = start_admin_test_server(response);
+        let output = Command::new(rc_binary())
+            .args(["--json", "admin", "replicate", "add", "sitea", "siteb"])
+            .env("RC_CONFIG_DIR", config.path())
+            .env("RC_HOST_sitea", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_sitea", &endpoint)
+            .env("RC_HOST_siteb", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_siteb", &endpoint)
+            .output()
+            .expect("run rc command");
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).expect("JSON error");
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!stderr.contains("REMOTE-DETAIL-MUST-NOT-PRINT"), "{stderr}");
+        assert_eq!(
+            receiver.recv().expect("site add").target,
+            "/rustfs/admin/v3/site-replication/add"
+        );
+        server.join().expect("site finished");
+    }
+}
+
+#[test]
 fn replicate_add_registers_both_origins_at_every_site_before_add() {
     let config_dir = tempfile::tempdir().expect("create config dir");
     let responses = |identity| {
