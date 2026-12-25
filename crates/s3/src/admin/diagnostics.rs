@@ -77,7 +77,7 @@ impl AdminClient {
         );
         headers.insert(
             HOST,
-            HeaderValue::from_str(&self.get_host())
+            HeaderValue::from_str(self.get_host())
                 .map_err(|error| Error::Auth(format!("Invalid host header: {error}")))?,
         );
         headers.insert(

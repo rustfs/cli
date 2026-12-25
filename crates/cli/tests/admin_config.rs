@@ -16,6 +16,7 @@ fn run(args: &[&str], endpoint: &str, config_dir: &tempfile::TempDir) -> std::pr
         .args(args)
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", endpoint)
         .output()
         .expect("run rc command")
 }
@@ -479,6 +480,7 @@ fn restore_requires_confirmation_without_contacting_server() {
             "RC_HOST_myalias",
             "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:1",
         )
+        .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:1")
         .output()
         .expect("run rc command");
 

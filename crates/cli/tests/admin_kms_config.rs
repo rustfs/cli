@@ -95,6 +95,7 @@ fn kms_configure_accepts_all_native_backend_shapes_from_protected_files() {
             ])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 
@@ -133,6 +134,7 @@ fn kms_configure_accepts_stdin_without_echoing_sensitive_input() {
         .args(["--json", "admin", "kms", "configure", "myalias", "--stdin"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -183,6 +185,7 @@ fn kms_configure_rejects_insecure_oversized_and_malformed_inputs_before_network(
                 "RC_HOST_myalias",
                 "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:9",
             )
+            .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:9")
             .output()
             .expect("run rc command");
         assert_eq!(output.status.code(), Some(2));
@@ -213,6 +216,7 @@ fn kms_reconfigure_uses_native_route_and_sanitizes_rejected_response() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
     assert!(output.status.success());
@@ -242,6 +246,7 @@ fn kms_reconfigure_uses_native_route_and_sanitizes_rejected_response() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
     assert_eq!(output.status.code(), Some(1));
@@ -272,6 +277,7 @@ fn kms_start_maps_success_unconfigured_and_malformed_states() {
             .args(["--json", "admin", "kms", "start", "myalias"])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
         assert_eq!(output.status.code(), Some(expected_code));
@@ -303,6 +309,7 @@ fn kms_restart_requires_confirmation_and_posts_force_start() {
             "RC_HOST_myalias",
             "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:9",
         )
+        .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:9")
         .output()
         .expect("run rc command");
     assert_eq!(refused.status.code(), Some(2));
@@ -314,6 +321,7 @@ fn kms_restart_requires_confirmation_and_posts_force_start() {
         .args(["--json", "admin", "kms", "restart", "myalias", "--yes"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
     assert!(output.status.success());
@@ -339,6 +347,7 @@ fn kms_restart_requires_confirmation_and_posts_force_start() {
         .args(["--json", "admin", "kms", "restart", "myalias", "--yes"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
     assert_eq!(output.status.code(), Some(3));
@@ -360,6 +369,7 @@ fn kms_stop_requires_confirmation_and_sanitizes_permission_denial() {
             "RC_HOST_myalias",
             "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:9",
         )
+        .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:9")
         .output()
         .expect("run rc command");
     assert_eq!(refused.status.code(), Some(2));
@@ -384,6 +394,7 @@ fn kms_stop_requires_confirmation_and_sanitizes_permission_denial() {
             .args(["--json", "admin", "kms", "stop", "myalias", "--yes"])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
         assert_eq!(output.status.code(), Some(expected_code));

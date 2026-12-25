@@ -317,6 +317,7 @@ fn ilm_transition_run_json_calls_manual_transition_endpoint() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -375,6 +376,7 @@ fn ilm_transition_run_human_output_exposes_counts_without_keys() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -415,6 +417,7 @@ fn ilm_transition_run_human_output_sanitizes_server_text() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -460,6 +463,7 @@ fn ilm_transition_run_accepts_legacy_response_without_duration_flag() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -500,6 +504,7 @@ fn ilm_transition_run_async_json_exposes_job_endpoints() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -553,6 +558,7 @@ fn ilm_transition_status_json_calls_job_endpoint() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -599,6 +605,7 @@ fn ilm_transition_cancel_human_sanitizes_job_text() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -661,6 +668,7 @@ fn ilm_transition_wait_polls_until_terminal_state() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -709,6 +717,7 @@ fn ilm_transition_wait_times_out_before_terminal_state() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -770,6 +779,7 @@ fn ilm_transition_async_job_commands_follow_backend_contract() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run async transition command");
     assert!(
@@ -794,6 +804,7 @@ fn ilm_transition_async_job_commands_follow_backend_contract() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run transition status command");
     assert!(
@@ -818,6 +829,7 @@ fn ilm_transition_async_job_commands_follow_backend_contract() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run transition cancel command");
     assert!(
@@ -846,6 +858,7 @@ fn ilm_transition_async_job_commands_follow_backend_contract() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run transition wait command");
     assert!(
@@ -914,6 +927,7 @@ fn ilm_transition_job_errors_preserve_exit_classes() {
             ])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 
@@ -957,6 +971,7 @@ fn tier_mutation_commands_use_the_escaped_tier_and_exact_id_and_preserve_status(
             .args(args)
             .env("RC_CONFIG_DIR", config.path())
             .env("RC_HOST_local", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_local", &endpoint)
             .output()
             .expect("run tier mutation command");
         assert_eq!(
@@ -1034,6 +1049,7 @@ fn tier_cancel_propagates_commit_conflict_without_selecting_another_id() {
         ])
         .env("RC_CONFIG_DIR", config.path())
         .env("RC_HOST_local", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_local", &endpoint)
         .output()
         .expect("run tier cancel");
     assert_eq!(output.status.code(), Some(6));
@@ -1080,6 +1096,7 @@ fn tier_status_propagates_not_found_and_rejects_mismatched_receipts() {
             ])
             .env("RC_CONFIG_DIR", config.path())
             .env("RC_HOST_local", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_local", &endpoint)
             .output()
             .expect("run tier status");
         assert_eq!(

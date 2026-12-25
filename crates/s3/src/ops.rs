@@ -60,14 +60,32 @@ impl HealthApi for AdminClient {
             })?;
         let status_code = response.status().as_u16();
         let http_success = response.status().is_success();
+        let html_content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|header| header.split(';').next())
+            .is_some_and(|mime| {
+                matches!(
+                    mime.trim().to_ascii_lowercase().as_str(),
+                    "text/html" | "application/xhtml+xml"
+                )
+            });
         let body = response.text().await.map_err(|error| {
             Error::Network(format!(
                 "Failed to read {} probe response: {error}",
                 probe.as_str()
             ))
         })?;
+        let body_start = body.trim_start();
+        let html_body = ["<!doctype html", "<html"].into_iter().any(|marker| {
+            body_start
+                .get(..marker.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(marker))
+        });
         let payload = serde_json::from_str::<HealthPayload>(&body).unwrap_or_default();
-        let healthy = http_success && payload.ready.unwrap_or(true);
+        let healthy =
+            http_success && !html_content_type && !html_body && payload.ready.unwrap_or(true);
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         Ok(HealthReport {
@@ -893,7 +911,7 @@ mod tests {
     }
 
     fn admin_client(endpoint: &str) -> AdminClient {
-        AdminClient::new(&Alias::new("test", endpoint, "access", "secret"))
+        AdminClient::for_data_endpoint(&Alias::new("test", endpoint, "access", "secret"))
             .expect("build admin client")
     }
 
@@ -977,6 +995,23 @@ mod tests {
             "/health/ready"
         );
         ready_handle.join().expect("readiness server");
+    }
+
+    #[tokio::test]
+    async fn health_adapter_refuses_a_console_page() {
+        let (endpoint, requests, handle) = start_sequence_server(vec![TestResponse {
+            status: "200 OK",
+            body: "<!DOCTYPE html><html><title>RustFS Console</title></html>",
+            delay: Duration::ZERO,
+        }]);
+        let report = admin_client(&endpoint)
+            .check_health(HealthProbe::Liveness, Duration::from_secs(1))
+            .await
+            .expect("health response");
+        assert_eq!(requests.recv().expect("health route"), "/health");
+        assert_eq!(report.status_code, 200);
+        assert!(!report.healthy);
+        handle.join().expect("console response server");
     }
 
     #[tokio::test]

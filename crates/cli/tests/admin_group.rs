@@ -14,6 +14,7 @@ fn add_group(endpoint: &str, options: &[&str]) -> Output {
         .args(options)
         .env("RC_CONFIG_DIR", config.path())
         .env("RC_HOST_myalias", rc_host_alias(endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", endpoint)
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
         .output()

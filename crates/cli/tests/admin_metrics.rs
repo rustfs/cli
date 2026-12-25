@@ -54,6 +54,7 @@ fn metrics_normalized_jsonl_preserves_numbers_labels_timestamps_and_partial_stat
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -152,6 +153,7 @@ fn metrics_raw_format_emits_bounded_server_records_without_v3_wrapping() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -171,6 +173,7 @@ fn metrics_empty_response_is_explicit() {
         .args(["admin", "metrics", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -200,6 +203,7 @@ fn metrics_permission_denial_and_unsupported_have_distinct_exit_codes() {
             .args(["admin", "metrics", "myalias"])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 
@@ -224,6 +228,7 @@ fn metrics_rejects_malformed_and_oversized_records() {
             .args(["admin", "metrics", "myalias"])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 

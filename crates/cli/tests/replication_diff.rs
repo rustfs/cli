@@ -65,6 +65,7 @@ fn replication_diff_emits_v3_json_and_forwards_prefix() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -102,6 +103,7 @@ fn replication_diff_generic_404_is_v3_unsupported_error() {
         .args(["--json", "bucket", "replication", "diff", "myalias/source"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 

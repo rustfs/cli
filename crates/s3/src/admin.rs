@@ -212,7 +212,7 @@ static CAPABILITY_CACHE: OnceLock<Mutex<HashMap<CapabilityCacheKey, CapabilityRe
 const MAX_CONFIG_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BUCKET_METADATA_MUTATION_RESPONSE_BYTES: usize = 64 * 1024;
 
-fn admin_signing_uri(url: &str) -> Result<http::Uri> {
+fn admin_signing_uri(url: &str, management_proxy_prefix: &str) -> Result<http::Uri> {
     let uri: http::Uri = url
         .parse()
         .map_err(|_| Error::Auth("Invalid Admin signing URI".to_string()))?;
@@ -227,7 +227,14 @@ fn admin_signing_uri(url: &str) -> Result<http::Uri> {
     // MinIO signs EncodePath(URL.Path): decode the wire path once, then encode
     // non-S3-safe bytes while retaining slashes. Never clean dot segments or
     // decode a literal %2F twice. This URI is only for signing, not transport.
-    let decoded = urlencoding::decode_binary(uri.path().as_bytes());
+    let signing_path = uri
+        .path()
+        .strip_prefix(management_proxy_prefix)
+        .filter(|path| path.starts_with('/'))
+        .ok_or_else(|| {
+            Error::InvalidPath("Admin request is outside the configured proxy prefix".to_string())
+        })?;
+    let decoded = urlencoding::decode_binary(signing_path.as_bytes());
     let mut path_and_query = urlencoding::encode_binary(&decoded).replace("%2F", "/");
     if let Some(query) = uri.query() {
         path_and_query.push('?');
@@ -280,6 +287,8 @@ fn transport_security_fingerprint(
 pub struct AdminClient {
     http_client: Client,
     endpoint: String,
+    authority: String,
+    management_proxy_prefix: String,
     access_key: String,
     secret_key: String,
     session_token: Option<String>,
@@ -289,12 +298,49 @@ pub struct AdminClient {
 }
 
 impl AdminClient {
-    /// Create a new AdminClient from an Alias
+    /// Connect to the configured RustFS management endpoint.
     pub fn new(alias: &Alias) -> Result<Self> {
-        Self::with_builder(alias, Client::builder())
+        Self::with_management_endpoint(alias, None)
     }
 
-    fn with_builder(alias: &Alias, builder: reqwest::ClientBuilder) -> Result<Self> {
+    /// Connect to the RustFS management endpoint, optionally overriding the alias.
+    pub fn with_management_endpoint(alias: &Alias, endpoint: Option<&str>) -> Result<Self> {
+        Self::with_management_builder(alias, endpoint, Client::builder())
+    }
+
+    fn with_management_builder(
+        alias: &Alias,
+        endpoint: Option<&str>,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self> {
+        let endpoint = alias.resolve_admin_endpoint(endpoint)?.ok_or_else(|| {
+            Error::Config(format!(
+                "Alias '{}' needs a management endpoint. Set --admin-endpoint or RC_ADMIN_ENDPOINT_{}.",
+                alias.name, alias.name
+            ))
+        })?;
+        let proxy_prefix = endpoint.path().trim_end_matches('/').to_string();
+        Self::build(alias, endpoint, proxy_prefix, builder)
+    }
+
+    /// Use the data address for health probes and Iceberg requests.
+    pub fn for_data_endpoint(alias: &Alias) -> Result<Self> {
+        rc_core::validate_alias_endpoint(&alias.endpoint)?;
+        Self::build(
+            alias,
+            reqwest::Url::parse(&alias.endpoint)?,
+            String::new(),
+            Client::builder(),
+        )
+    }
+
+    fn build(
+        alias: &Alias,
+        endpoint: reqwest::Url,
+        management_proxy_prefix: String,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self> {
+        let authority = endpoint[url::Position::BeforeHost..url::Position::AfterPort].to_string();
         let mut builder = crate::client::with_bundled_tls_roots(builder)?
             .tls_danger_accept_invalid_certs(alias.insecure)
             .redirect(reqwest::redirect::Policy::none());
@@ -367,7 +413,9 @@ impl AdminClient {
 
         Ok(Self {
             http_client,
-            endpoint: alias.endpoint.trim_end_matches('/').to_string(),
+            endpoint: endpoint.as_str().trim_end_matches('/').to_string(),
+            authority,
+            management_proxy_prefix,
             access_key: alias.access_key.clone(),
             secret_key: alias.secret_key.clone(),
             session_token: alias.session_token()?,
@@ -471,7 +519,8 @@ impl AdminClient {
         &self.http_client
     }
 
-    pub(crate) fn endpoint(&self) -> &str {
+    /// The configured address used by this client.
+    pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
@@ -486,7 +535,7 @@ impl AdminClient {
         let mut headers = HeaderMap::new();
         let content_hash = HeaderValue::from_str(&Self::sha256_hash(body))
             .map_err(|e| Error::Auth(format!("Invalid content hash header: {e}")))?;
-        let host = HeaderValue::from_str(&self.get_host())
+        let host = HeaderValue::from_str(self.get_host())
             .map_err(|e| Error::Auth(format!("Invalid host header: {e}")))?;
 
         headers.insert(
@@ -555,7 +604,7 @@ impl AdminClient {
 
         let signable_request = SignableRequest::new(
             method.as_str(),
-            admin_signing_uri(url)?.to_string(),
+            admin_signing_uri(url, &self.management_proxy_prefix)?.to_string(),
             header_pairs.into_iter(),
             signable_body,
         )
@@ -1286,11 +1335,8 @@ impl AdminClient {
     }
 
     /// Extract host from endpoint
-    fn get_host(&self) -> String {
-        self.endpoint
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .to_string()
+    fn get_host(&self) -> &str {
+        &self.authority
     }
 
     /// Map HTTP status codes to appropriate errors
@@ -6441,15 +6487,19 @@ mod tests {
         (endpoint, handle)
     }
 
+    fn shared_endpoint_admin_client(alias: &Alias) -> Result<AdminClient> {
+        AdminClient::with_management_endpoint(alias, Some(&alias.endpoint))
+    }
+
     fn admin_client_for_endpoint(endpoint: &str) -> AdminClient {
         let alias = Alias::new("test", endpoint, "access", "secret");
-        AdminClient::new(&alias).expect("admin client should build")
+        shared_endpoint_admin_client(&alias).expect("admin client should build")
     }
 
     fn anonymous_admin_client_for_endpoint(endpoint: &str) -> AdminClient {
         let mut alias = Alias::new("test", endpoint, "", "");
         alias.anonymous = true;
-        AdminClient::new(&alias).expect("anonymous admin client should build")
+        shared_endpoint_admin_client(&alias).expect("anonymous admin client should build")
     }
 
     #[tokio::test]
@@ -6764,7 +6814,7 @@ mod tests {
     #[test]
     fn test_admin_url_construction() {
         let alias = Alias::new("test", "http://localhost:9000", "access", "secret");
-        let client = AdminClient::new(&alias).unwrap();
+        let client = shared_endpoint_admin_client(&alias).unwrap();
 
         assert_eq!(
             client.admin_url("/list-users"),
@@ -7513,8 +7563,8 @@ mod tests {
 
         let mut insecure_alias = Alias::new("test", &endpoint, "access", "secret");
         insecure_alias.insecure = true;
-        let insecure_client =
-            AdminClient::new(&insecure_alias).expect("insecure admin client should build");
+        let insecure_client = shared_endpoint_admin_client(&insecure_alias)
+            .expect("insecure admin client should build");
         assert_ne!(
             strict_client.capability_cache_key(),
             insecure_client.capability_cache_key()
@@ -7524,8 +7574,8 @@ mod tests {
             .await
             .expect("a different TLS context must not reuse the strict cache entry");
 
-        let second_insecure_client =
-            AdminClient::new(&insecure_alias).expect("second insecure client should build");
+        let second_insecure_client = shared_endpoint_admin_client(&insecure_alias)
+            .expect("second insecure client should build");
         second_insecure_client
             .discover_capabilities(false)
             .await
@@ -8168,7 +8218,7 @@ mod tests {
             "different-secret",
         );
         alias.region = first.region.clone();
-        let second = AdminClient::new(&alias).expect("admin client should build");
+        let second = shared_endpoint_admin_client(&alias).expect("admin client should build");
 
         let first_key = first.capability_cache_key();
         let second_key = second.capability_cache_key();
@@ -8225,7 +8275,7 @@ mod tests {
     #[test]
     fn credential_redaction_does_not_change_admin_error_classification() {
         let alias = Alias::new("test", "http://localhost:9000", "Code", "NotImplemented");
-        let mut client = AdminClient::new(&alias).unwrap();
+        let mut client = shared_endpoint_admin_client(&alias).unwrap();
         client.session_token = Some("Message".into());
         let error = client.map_error(
             StatusCode::BAD_REQUEST,
@@ -8282,7 +8332,7 @@ mod tests {
     #[test]
     fn test_admin_url_with_trailing_slash() {
         let alias = Alias::new("test", "http://localhost:9000/", "access", "secret");
-        let client = AdminClient::new(&alias).unwrap();
+        let client = shared_endpoint_admin_client(&alias).unwrap();
 
         assert_eq!(
             client.admin_url("/list-users"),
@@ -8293,9 +8343,39 @@ mod tests {
     #[test]
     fn test_get_host() {
         let alias = Alias::new("test", "https://s3.example.com", "access", "secret");
-        let client = AdminClient::new(&alias).unwrap();
+        let client = shared_endpoint_admin_client(&alias).unwrap();
 
         assert_eq!(client.get_host(), "s3.example.com");
+    }
+
+    #[test]
+    fn management_endpoint_uses_the_explicit_address_and_signing_host() {
+        let mut alias = Alias::new("alias", "http://data.example:9000", "access", "secret");
+        alias.admin_endpoint = Some("https://[::1]:443/service%20prefix".to_string());
+        let client = AdminClient::new(&alias).expect("management client");
+        assert_eq!(
+            client.admin_url("/info"),
+            "https://[::1]/service%20prefix/rustfs/admin/v3/info"
+        );
+        assert_eq!(client.request_headers(&[]).unwrap()[HOST], "[::1]");
+        let signing =
+            admin_signing_uri(&client.admin_url("/info"), &client.management_proxy_prefix).unwrap();
+        assert_eq!(signing.path(), "/rustfs/admin/v3/info");
+
+        let data = AdminClient::for_data_endpoint(&alias).expect("data client");
+        assert_eq!(data.endpoint(), "http://data.example:9000");
+        assert_eq!(data.get_host(), "data.example:9000");
+    }
+
+    #[test]
+    fn management_endpoint_is_required_for_admin_commands() {
+        let alias = Alias::new(
+            "missing-management-endpoint",
+            "http://data.example:9000",
+            "access",
+            "secret",
+        );
+        assert!(matches!(AdminClient::new(&alias), Err(Error::Config(_))));
     }
 
     #[test]
@@ -8574,7 +8654,7 @@ mod tests {
     #[test]
     fn test_bad_request_maps_to_general_admin_error() {
         let alias = Alias::new("test", "http://localhost:9000", "access", "secret");
-        let client = AdminClient::new(&alias).expect("admin client should build");
+        let client = shared_endpoint_admin_client(&alias).expect("admin client should build");
 
         let error = client.map_error(StatusCode::BAD_REQUEST, "err request body parse");
         assert!(matches!(error, Error::General(_)));
@@ -10456,7 +10536,7 @@ mod tests {
         }"#;
         let (endpoint, _receiver, handle) = start_admin_test_server("200 OK", response);
         let alias = Alias::new("test", &endpoint, "success", "success-extra");
-        let client = AdminClient::new(&alias).expect("admin client should build");
+        let client = shared_endpoint_admin_client(&alias).expect("admin client should build");
 
         let status = client
             .site_replication_resync(
@@ -10481,7 +10561,7 @@ mod tests {
         }"#;
         let (endpoint, _receiver, handle) = start_admin_test_server("200 OK", response);
         let alias = Alias::new("test", &endpoint, "ABC", "ABCDEF");
-        let client = AdminClient::new(&alias).expect("admin client should build");
+        let client = shared_endpoint_admin_client(&alias).expect("admin client should build");
 
         let status = client
             .site_replication_resync(
@@ -11063,7 +11143,7 @@ mod tests {
         let mut alias = Alias::new("test", "https://localhost:9000", "access", "secret");
         alias.ca_bundle = Some("/definitely-not-here/ca.pem".to_string());
 
-        let result = AdminClient::new(&alias);
+        let result = shared_endpoint_admin_client(&alias);
         match result {
             Err(Error::Network(msg)) => {
                 assert!(
@@ -11089,7 +11169,7 @@ mod tests {
         let mut alias = Alias::new("test", "https://localhost:9000", "access", "secret");
         alias.ca_bundle = Some(bad_pem_path.display().to_string());
 
-        let result = AdminClient::new(&alias);
+        let result = shared_endpoint_admin_client(&alias);
         match result {
             Err(Error::Network(msg)) => {
                 assert!(

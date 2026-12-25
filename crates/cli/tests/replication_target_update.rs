@@ -126,7 +126,8 @@ fn run_replication(args: &[&str], aliases: &[(&str, &str)]) -> Run {
         .args(["bucket", "replication"])
         .args(args)
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_source", rc_host_alias(&endpoint));
+        .env("RC_HOST_source", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_source", &endpoint);
     for (name, value) in aliases {
         command.env(format!("RC_HOST_{name}"), value);
     }

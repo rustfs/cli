@@ -164,6 +164,9 @@ pub async fn execute(args: DuArgs, output_config: OutputConfig) -> ExitCode {
     if requires_scan || !(args.snapshot || args.fallback) {
         return emit_scan_result(scan.await, &target, None, &formatter);
     }
+    if args.fallback && matches!(alias.resolve_admin_endpoint(None), Ok(None)) {
+        return emit_scan_result(scan.await, &target, None, &formatter);
+    }
 
     let admin = match AdminClient::new(&alias) {
         Ok(client) => client,

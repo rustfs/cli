@@ -94,6 +94,7 @@ fn storage_info_json_is_typed_v3_output() {
         .args(["--json", "admin", "info", "storage", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -137,6 +138,7 @@ fn storage_info_human_output_is_deterministic_and_marks_offline_disks() {
         .args(["admin", "info", "storage", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -169,6 +171,7 @@ fn storage_info_permission_denial_and_unsupported_have_distinct_exit_codes() {
             .args(["admin", "info", "storage", "myalias"])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 
@@ -189,6 +192,7 @@ fn storage_info_rejects_malformed_payload() {
         .args(["admin", "info", "storage", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -210,6 +214,7 @@ fn storage_metrics_json_is_capability_gated_and_labels_observations() {
         .args(["--json", "admin", "info", "storage", "myalias", "--metrics"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -281,6 +286,7 @@ fn storage_metrics_human_output_is_observed_and_explicitly_unavailable() {
         .args(["admin", "info", "storage", "myalias", "--metrics"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -312,6 +318,7 @@ fn storage_metrics_fail_closed_when_capability_is_unknown() {
         .args(["--json", "admin", "info", "storage", "myalias", "--metrics"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 

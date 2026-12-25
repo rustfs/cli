@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-use super::{get_admin_alias, get_admin_client, normalize_admin_alias, recovery};
+use super::{get_admin_client, normalize_admin_alias, recovery};
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
 
@@ -191,17 +191,13 @@ impl IntegrityCommands {
 }
 
 pub async fn execute(command: IntegrityCommands, formatter: &Formatter) -> ExitCode {
-    let alias = match get_admin_alias(command.alias(), formatter) {
-        Ok(alias) => alias,
-        Err(code) => return code,
-    };
-    let endpoint = match recovery::safe_endpoint(&alias.endpoint) {
-        Ok(endpoint) => endpoint,
-        Err(error) => return recovery::error("integrity", &error, false, formatter),
-    };
     let client = match get_admin_client(command.alias(), formatter) {
         Ok(client) => client,
         Err(code) => return code,
+    };
+    let endpoint = match recovery::safe_endpoint(client.endpoint()) {
+        Ok(endpoint) => endpoint,
+        Err(error) => return recovery::error("integrity", &error, false, formatter),
     };
     execute_with_api(&command, &endpoint, &client, formatter).await
 }

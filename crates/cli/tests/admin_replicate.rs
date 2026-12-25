@@ -208,6 +208,7 @@ fn run_resync_command(
     let output = command
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
     let requests = (0..2)
@@ -240,6 +241,7 @@ fn run_edit_and_capture_body(info: &'static str, options: &[String]) -> serde_js
     let output = command
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
     assert!(
@@ -270,6 +272,7 @@ fn replicate_info_dispatches_to_site_replication_info() {
         .args(["--json", "admin", "replicate", "info", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -306,6 +309,7 @@ fn replicate_info_human_output_lists_sites() {
         .args(["admin", "replicate", "info", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -336,6 +340,7 @@ fn replicate_status_requests_default_summary_sections() {
         .args(["--json", "admin", "replicate", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -379,6 +384,7 @@ fn replicate_status_forwards_selected_section_flags() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -410,7 +416,9 @@ fn replicate_add_dispatches_with_resolved_alias_sites() {
         .args(["--json", "admin", "replicate", "add", "sitea", "siteb"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_sitea", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_sitea", &endpoint)
         .env("RC_HOST_siteb", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_siteb", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -457,6 +465,7 @@ fn replicate_remove_all_dispatches_to_site_replication_remove() {
         .args(["--json", "admin", "replicate", "remove", "myalias", "--all"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -530,6 +539,7 @@ fn replicate_remove_force_uses_preview_and_v2_without_legacy_fallback() {
             ])
             .env("RC_CONFIG_DIR", config.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run decommission");
         assert_eq!(
@@ -581,6 +591,7 @@ fn replicate_remove_force_rejects_old_server_without_sending_legacy_remove() {
         ])
         .env("RC_CONFIG_DIR", config.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run");
     assert_eq!(output.status.code(), Some(7));
@@ -619,6 +630,7 @@ fn replicate_remove_force_retains_operation_id_when_execute_response_is_invalid(
             ])
             .env("RC_CONFIG_DIR", config.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run");
         assert!(!output.status.success());
@@ -657,6 +669,7 @@ fn replicate_info_json_uses_safe_projection() {
         .args(["--json", "admin", "replicate", "info", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -714,6 +727,7 @@ fn replicate_edit_overlays_endpoint_and_preserves_peer_document() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -779,6 +793,7 @@ fn replicate_edit_maps_typed_state_change_to_conflict_exit_code() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -1023,6 +1038,7 @@ fn replicate_edit_reports_not_found_for_non_exact_site() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -1057,6 +1073,7 @@ fn replicate_edit_rejects_no_effective_change_as_usage() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -1106,6 +1123,7 @@ fn replicate_edit_rejects_ca_whitespace_only_change_without_put() {
         .arg("--yes")
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -1144,6 +1162,7 @@ fn replicate_edit_reports_ambiguous_exact_name_as_conflict() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -1191,6 +1210,7 @@ fn replicate_edit_renames_local_deployment_by_id() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -1238,6 +1258,7 @@ fn replicate_edit_rejects_malformed_selected_peer_before_put() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -1280,6 +1301,7 @@ fn replicate_edit_oversized_local_request_is_not_reported_as_attempted() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -1324,6 +1346,7 @@ fn replicate_edit_rejects_http_final_state_with_active_tls_values() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -1619,6 +1642,7 @@ fn replicate_resync_human_output_includes_operation_id_and_top_error_detail() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -1663,6 +1687,7 @@ fn replicate_resync_human_mutation_server_error_warns_against_blind_retry() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -1711,6 +1736,7 @@ fn replicate_repair_dry_run_is_capability_gated_and_never_executes() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run repair dry-run");
     assert!(
@@ -1849,6 +1875,7 @@ fn replicate_repair_older_server_stops_after_capability_gate() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run unsupported repair");
     assert_eq!(output.status.code(), Some(7));
@@ -1885,6 +1912,7 @@ fn replicate_repair_partial_execute_retains_all_checkpoints_and_exits_nonzero() 
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run partial repair execute");
     assert_eq!(output.status.code(), Some(1));
@@ -1936,6 +1964,7 @@ fn replicate_repair_status_uses_only_the_durable_operation_id() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run repair status");
     assert_eq!(output.status.code(), Some(1));
@@ -1983,6 +2012,7 @@ fn replicate_repair_same_id_retry_preserves_skip_and_retries_only_failed_task() 
             ])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run repair execute")
     };
@@ -2032,6 +2062,7 @@ fn replicate_repair_running_status_remains_authoritative() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run repair running status");
     assert!(output.status.success());
@@ -2077,6 +2108,7 @@ fn replicate_resync_start_rejects_self_before_mutation() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -2105,6 +2137,7 @@ fn replicate_resync_start_returns_not_found_without_a_put() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -2141,6 +2174,7 @@ fn replicate_resync_cancel_rejects_an_ambiguous_exact_name_without_a_put() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 

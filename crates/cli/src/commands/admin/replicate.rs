@@ -962,8 +962,9 @@ fn load_admin_client(alias_name: &str) -> Result<AdminClient, Error> {
 fn load_admin_client_with_endpoint(alias_name: &str) -> Result<(AdminClient, String), Error> {
     let alias_manager = AliasManager::new()?;
     let alias = alias_manager.get(normalize_admin_alias(alias_name))?;
-    let endpoint = alias.endpoint.clone();
-    Ok((AdminClient::new(&alias)?, endpoint))
+    let client = AdminClient::new(&alias)?;
+    let endpoint = client.endpoint().to_string();
+    Ok((client, endpoint))
 }
 
 fn validate_site_endpoint(endpoint: &str) -> Result<String, Error> {

@@ -26,6 +26,7 @@ fn run_status(json: bool) -> (Output, admin_support::CapturedAdminRequest) {
         .args(["bucket", "replication", "status", "myalias/source-bucket"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("execute replication status");
     let request = receiver

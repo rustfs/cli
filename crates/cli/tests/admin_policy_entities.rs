@@ -42,6 +42,7 @@ fn policy_entities_dispatches_after_capability_gate_and_emits_redacted_v3_json()
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 

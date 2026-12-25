@@ -19,6 +19,7 @@ fn cluster_info_displays_disk_location_indexes_from_snake_case_fields() {
         .args(["admin", "info", "cluster", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -61,6 +62,7 @@ fn cluster_info_marks_unavailable_counts_instead_of_reporting_zero() {
         .args(["admin", "info", "cluster", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -100,6 +102,7 @@ fn server_info_reads_servers_from_beta9_info_response() {
         .args(["admin", "info", "server", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -131,6 +134,7 @@ fn disk_info_reads_disks_from_beta9_info_response() {
         .args(["admin", "info", "disk", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 

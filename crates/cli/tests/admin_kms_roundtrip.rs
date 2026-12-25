@@ -160,6 +160,7 @@ fn kms_roundtrip_uses_sse_kms_verifies_and_permanently_cleans_up() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run roundtrip command");
 
@@ -237,6 +238,7 @@ fn kms_roundtrip_debug_output_does_not_disclose_temporary_path() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run debug roundtrip command");
 

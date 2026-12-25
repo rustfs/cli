@@ -45,6 +45,7 @@ fn account_info_succeeds_against_a_server_that_answers() {
         .args(["--json", "admin", "account", "info", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -75,6 +76,7 @@ fn account_info_reports_auth_error_when_the_server_refuses() {
         .args(["--json", "admin", "account", "info", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -109,6 +111,7 @@ fn account_passwd_rejects_two_sources_for_one_secret_before_connecting() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", UNREACHABLE_ENDPOINT)
         .output()
         .expect("run rc command");
 
@@ -144,6 +147,7 @@ fn account_passwd_sends_a_secret_longer_than_the_former_thirty_three_byte_bound(
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -189,6 +193,7 @@ fn account_passwd_json_succeeds_when_the_optional_identity_lookup_fails() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .env("RC_TEST_CURRENT", "old-password")
         .env("RC_TEST_NEW", "new-password")
         .output()
@@ -237,6 +242,7 @@ fn mfa_status_succeeds_against_a_server_that_answers() {
         .args(["--json", "admin", "account", "mfa", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -268,6 +274,7 @@ fn mfa_enroll_reports_unsupported_when_at_rest_protection_is_missing() {
         .args(["--json", "admin", "account", "mfa", "enroll", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -308,6 +315,7 @@ fn mfa_activate_refuses_an_occupied_output_path_before_the_server_rotates() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", UNREACHABLE_ENDPOINT)
         .output()
         .expect("run rc command");
 
@@ -347,6 +355,7 @@ fn mfa_activate_writes_the_codes_to_a_fresh_owner_only_file() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -400,6 +409,7 @@ fn recovery_codes_prints_the_set_when_the_file_cannot_be_written() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -446,6 +456,7 @@ fn mfa_disable_reports_conflicting_password_flags_before_consuming_a_code() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", UNREACHABLE_ENDPOINT)
         .output()
         .expect("run rc command");
 
@@ -464,6 +475,7 @@ fn mfa_disable_requires_a_password_source_without_a_terminal() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", UNREACHABLE_ENDPOINT)
         .output()
         .expect("run rc command");
 
@@ -492,6 +504,7 @@ fn user_add_reads_secret_from_environment() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .env("ANALYST_SECRET", "env-secret-value")
         .output()
         .expect("run rc command");
@@ -533,7 +546,8 @@ fn user_add_reads_the_first_line_of_stdin_secret_file() {
             "-",
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint));
+        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint);
 
     let output = run_with_stdin(command, "stdin-secret-value\nignored-second-line\n");
 
@@ -560,6 +574,7 @@ fn user_add_requires_a_secret_source_without_a_terminal() {
         .args(["--json", "admin", "user", "add", "myalias", "analyst"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", UNREACHABLE_ENDPOINT)
         .output()
         .expect("run rc command");
 
@@ -581,6 +596,7 @@ fn user_passwd_requires_a_password_source_without_a_terminal() {
         .args(["--json", "admin", "user", "passwd", "myalias", "analyst"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", UNREACHABLE_ENDPOINT)
         .output()
         .expect("run rc command");
 
@@ -609,6 +625,7 @@ fn user_passwd_targets_the_named_identity() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -639,6 +656,7 @@ fn user_mfa_reset_requires_yes_in_json_mode() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", UNREACHABLE_ENDPOINT)
         .output()
         .expect("run rc command");
 
@@ -656,6 +674,7 @@ fn user_mfa_reset_sends_the_delete_when_confirmed() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -691,6 +710,7 @@ fn user_mfa_status_reports_auth_error_when_the_server_refuses() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -727,6 +747,7 @@ fn a_lockout_is_reported_as_retryable_rather_than_a_refusal() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -753,6 +774,7 @@ fn an_absent_route_is_reported_as_not_found() {
         .args(["--json", "admin", "account", "mfa", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -797,6 +819,7 @@ fn a_wrong_current_password_is_a_general_error_not_an_authentication_one() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -843,6 +866,7 @@ fn a_wrong_password_on_mfa_disable_is_an_authentication_error() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 

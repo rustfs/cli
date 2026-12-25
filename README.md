@@ -78,8 +78,8 @@ For native NIXL/UCX and NVIDIA cuObject transfers, [build the Linux CLI](docs/rd
 ### Configure Aliases
 
 ```bash
-# Add local S3 service
-rc alias set local http://localhost:9000 accesskey secretkey
+# Add a local RustFS service
+rc alias set local http://localhost:9000 accesskey secretkey --admin-endpoint http://localhost:9001
 
 # Add AWS S3
 rc alias set s3 https://s3.amazonaws.com AKIAIOSFODNN7EXAMPLE wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
@@ -87,6 +87,16 @@ rc alias set s3 https://s3.amazonaws.com AKIAIOSFODNN7EXAMPLE wJalrXUtnFEMI/K7MD
 # List all aliases
 rc alias list
 ```
+
+The positional URL serves S3 requests. Set `--admin-endpoint` to the configured
+RustFS management address, including the proxy path prefix if present. For an
+older service that shares both APIs on one address, pass that address for both
+arguments. Existing aliases remain usable for S3 operations.
+
+`RC_ADMIN_ENDPOINT_<alias>` overrides the stored management address for one
+process. When `RC_HOST_<alias>` supplies the alias, set its management address
+with `RC_ADMIN_ENDPOINT_<alias>` as well. Keep a separate alias file for an
+older `rc` version if that version rejects or drops the management address.
 
 ### Basic Operations
 
@@ -286,7 +296,7 @@ rc bucket lifecycle rule import local/runner-cache hourly.json --scope hourly
 rc bucket lifecycle rule remove local/runner-cache --scope hourly --id RULE_ID
 ```
 
-Use `--scope hourly` to manage the hourly configuration. When the RustFS admin API uses a separate address, pass `--admin-endpoint` to these commands.
+Use `--scope hourly` to manage the hourly configuration. An explicit `--admin-endpoint` on these commands overrides the alias's management address for that invocation.
 
 ### Bucket Replication
 

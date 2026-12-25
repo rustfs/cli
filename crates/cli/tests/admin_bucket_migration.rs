@@ -33,6 +33,7 @@ fn run(endpoint: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
         .args(args)
         .env("RC_CONFIG_DIR", config.path())
         .env("RC_HOST_myalias", rc_host_alias(endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", endpoint)
         .env_remove("RC_ODM_SECRET_KEY")
         .env("NO_PROXY", "*")
         .env("no_proxy", "*");

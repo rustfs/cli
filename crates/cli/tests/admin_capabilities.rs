@@ -52,6 +52,7 @@ fn capabilities_json_success_satisfies_output_v3() {
         .args(["--json", "admin", "capabilities", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -103,6 +104,7 @@ fn capabilities_json_version_gate_satisfies_output_v3() {
         .args(["--json", "admin", "capabilities", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -133,6 +135,7 @@ fn capabilities_json_http_501_reports_stub_support() {
         .args(["--json", "admin", "capabilities", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -167,6 +170,7 @@ fn capabilities_json_auth_error_satisfies_output_v3() {
         .args(["--json", "admin", "capabilities", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 

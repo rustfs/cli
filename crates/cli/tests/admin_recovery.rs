@@ -31,7 +31,9 @@ fn command(endpoint: &str, config: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("RC_CONFIG_DIR", config)
         .env("RC_HOST_local", rc_host_alias(endpoint))
+        .env("RC_ADMIN_ENDPOINT_local", endpoint)
         .env("RC_HOST_second", rc_host_alias(endpoint))
+        .env("RC_ADMIN_ENDPOINT_second", endpoint)
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
         .output()
@@ -405,6 +407,7 @@ fn mrf_diagnostics_text_includes_the_live_task_status() {
         ])
         .env("RC_CONFIG_DIR", root.path())
         .env("RC_HOST_local", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_local", &endpoint)
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
         .output()
@@ -895,6 +898,7 @@ fn delete_residue_text_error_requires_reconciliation_after_server_failure() {
         .args(discard_args())
         .env("RC_CONFIG_DIR", root.path())
         .env("RC_HOST_local", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_local", &endpoint)
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
         .output()
@@ -948,6 +952,7 @@ impl DiscardFaultServer {
         let ca = root.path().join("ca.pem");
         std::fs::write(&ca, certified.cert.pem()).unwrap();
         let mut alias = rc_core::Alias::new("local", &endpoint, "ACCESS_KEY", "SECRET_KEY");
+        alias.admin_endpoint = Some(endpoint.clone());
         alias.ca_bundle = Some(ca.to_str().unwrap().into());
         rc_core::ConfigManager::with_path(root.path().join("config.toml"))
             .save(&rc_core::Config {
@@ -1036,6 +1041,7 @@ impl DiscardFaultServer {
             .args(discard_args())
             .env("RC_CONFIG_DIR", self.root.path())
             .env_remove("RC_HOST_local")
+            .env_remove("RC_ADMIN_ENDPOINT_local")
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("no_proxy", "127.0.0.1,localhost")
             .kill_on_drop(true)

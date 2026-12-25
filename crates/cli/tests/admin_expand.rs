@@ -16,6 +16,7 @@ fn scale_start_dispatches_to_rebalance_start_with_expansion_json() {
         .args(["--json", "admin", "scale", "start", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -55,6 +56,7 @@ fn expand_status_dispatches_to_rebalance_status_json() {
         .args(["--json", "admin", "expand", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -99,6 +101,7 @@ fn expand_stop_dispatches_to_rebalance_stop_with_expansion_json() {
         .args(["--json", "admin", "expand", "stop", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 

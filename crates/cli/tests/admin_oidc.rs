@@ -108,6 +108,7 @@ fn oidc_list_uses_typed_secret_free_schema() {
         .args(["--json", "admin", "idp", "openid", "list", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
 
@@ -147,6 +148,7 @@ fn oidc_get_filters_exact_provider_without_an_unbacked_route() {
         .args(["--json", "admin", "idp", "openid", "get", "myalias", "corp"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
 
@@ -191,6 +193,7 @@ fn oidc_validate_is_non_mutating_and_never_sends_a_client_secret() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
 
@@ -229,6 +232,7 @@ fn oidc_routes_fail_closed_and_redact_server_error_bodies() {
         .args(["--json", "admin", "idp", "openid", "list", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
 
@@ -263,6 +267,7 @@ fn oidc_validate_rejects_invalid_urls_before_network_io() {
             "RC_HOST_myalias",
             "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:1",
         )
+        .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:1")
         .output()
         .expect("run rc");
 
@@ -298,6 +303,7 @@ fn oidc_set_creates_a_complete_provider_after_preflight() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
 
@@ -357,6 +363,7 @@ fn oidc_set_preserves_omitted_fields_and_secret() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
     assert!(output.status.success());
@@ -408,6 +415,7 @@ fn oidc_secret_file_replacement_is_acknowledged_and_redacted() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
     assert!(output.status.success());
@@ -463,6 +471,7 @@ fn oidc_secret_can_be_replaced_from_stdin_without_argv_exposure() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -507,6 +516,7 @@ fn oidc_dry_run_validates_but_never_puts() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
     assert!(output.status.success());
@@ -532,6 +542,7 @@ fn oidc_disable_preserves_unrelated_fields_in_put() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
     assert!(output.status.success());
@@ -557,6 +568,7 @@ fn oidc_environment_provider_fails_before_validation_or_mutation() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
     assert_eq!(output.status.code(), Some(6));
@@ -579,6 +591,7 @@ fn oidc_validation_and_mutation_failures_have_distinct_classes() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
     assert_eq!(validation_failure.status.code(), Some(1));
@@ -603,6 +616,7 @@ fn oidc_validation_and_mutation_failures_have_distinct_classes() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
     assert_eq!(conflict.status.code(), Some(6));
@@ -630,6 +644,7 @@ fn oidc_secret_input_requires_explicit_replacement_acknowledgement() {
             "RC_HOST_myalias",
             "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:1",
         )
+        .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:1")
         .output()
         .expect("run rc");
     assert_eq!(output.status.code(), Some(2));
@@ -651,6 +666,7 @@ fn oidc_delete_requires_confirmation_after_redacted_get_and_sends_no_delete() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
 
@@ -688,6 +704,7 @@ fn oidc_delete_uses_exact_typed_route_and_emits_secret_free_v3_output() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
 
@@ -724,6 +741,7 @@ fn oidc_delete_retry_is_deterministic_not_found_without_delete() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
 
@@ -746,6 +764,7 @@ fn oidc_delete_refuses_environment_provider_before_delete() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc");
 
@@ -776,6 +795,7 @@ fn oidc_delete_distinguishes_permission_not_found_unsupported_and_server_failure
             ])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc");
 
@@ -801,6 +821,7 @@ fn oidc_delete_rejects_invalid_provider_id_before_network_io() {
             "RC_HOST_myalias",
             "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:1",
         )
+        .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:1")
         .output()
         .expect("run rc");
 

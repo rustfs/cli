@@ -128,6 +128,7 @@ fn kms_status_json_is_typed_and_redacts_unrecognized_secret_fields() {
         .args(["--json", "admin", "kms", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -172,6 +173,7 @@ fn kms_status_unconfigured_is_a_successful_human_result() {
         .args(["admin", "kms", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -203,6 +205,7 @@ fn kms_key_list_json_preserves_pagination_and_encoded_marker() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -240,6 +243,7 @@ fn kms_key_status_resolves_default_key_without_exporting_key_material() {
         .args(["--json", "admin", "kms", "key", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -305,6 +309,7 @@ fn kms_status_and_key_list_map_permission_and_route_absence() {
             .args(command)
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 
@@ -334,6 +339,7 @@ fn kms_key_status_preserves_missing_key_and_malformed_exit_codes() {
             .args(["admin", "kms", "key", "status", "myalias", "missing-key"])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 
@@ -379,6 +385,7 @@ fn kms_key_create_posts_validated_metadata_and_emits_typed_result() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -426,6 +433,7 @@ fn kms_key_create_rejects_invalid_tags_and_maps_safe_typed_errors() {
             "RC_HOST_myalias",
             "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:9",
         )
+        .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:9")
         .output()
         .expect("run rc command");
     assert_eq!(invalid.status.code(), Some(2));
@@ -450,6 +458,7 @@ fn kms_key_create_rejects_invalid_tags_and_maps_safe_typed_errors() {
             .args(["--json", "admin", "kms", "key", "create", "myalias"])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
         assert_eq!(output.status.code(), Some(expected_code));
@@ -483,6 +492,7 @@ fn kms_key_delete_schedules_and_immediately_deletes_only_with_explicit_confirmat
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
     assert!(scheduled.status.success());
@@ -522,6 +532,7 @@ fn kms_key_delete_schedules_and_immediately_deletes_only_with_explicit_confirmat
                 "RC_HOST_myalias",
                 "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:9",
             )
+            .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:9")
             .output()
             .expect("run rc command");
         assert_eq!(refused.status.code(), Some(2));
@@ -546,6 +557,7 @@ fn kms_key_delete_schedules_and_immediately_deletes_only_with_explicit_confirmat
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
     assert!(immediate.status.success());
@@ -581,6 +593,7 @@ fn kms_key_delete_schedules_and_immediately_deletes_only_with_explicit_confirmat
             "RC_HOST_myalias",
             "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:9",
         )
+        .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:9")
         .output()
         .expect("run rc command");
     assert_eq!(mismatched.status.code(), Some(2));
@@ -601,6 +614,7 @@ fn kms_key_delete_preserves_missing_key_exit_code() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
     assert_eq!(output.status.code(), Some(5));
@@ -630,6 +644,7 @@ fn kms_key_cancel_deletion_posts_key_id_and_maps_unavailable_and_malformed() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
     assert!(output.status.success());
@@ -670,6 +685,7 @@ fn kms_key_cancel_deletion_posts_key_id_and_maps_unavailable_and_malformed() {
             ])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
         assert_eq!(output.status.code(), Some(expected_code));
@@ -722,6 +738,7 @@ fn kms_aws_capabilities_unreadable_keys_and_impact_satisfy_contract() {
         .args(["admin", "kms", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
     assert!(human.status.success());
@@ -746,6 +763,7 @@ fn kms_aws_capabilities_unreadable_keys_and_impact_satisfy_contract() {
         .args(["admin", "kms", "key", "list", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
     assert!(list_human.status.success());
@@ -758,6 +776,7 @@ fn kms_aws_capabilities_unreadable_keys_and_impact_satisfy_contract() {
         .args(["--json", "admin", "kms", "key", "list", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
     assert!(list_json.status.success());
@@ -789,6 +808,7 @@ fn kms_aws_capabilities_unreadable_keys_and_impact_satisfy_contract() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
     assert!(impact_out.status.success());
@@ -1019,6 +1039,7 @@ fn kms_lifecycle_metadata_reload_clear_cache_backup_restore_and_rekey_satisfy_v3
             .args(args)
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
         assert!(
@@ -1058,6 +1079,7 @@ fn kms_lifecycle_metadata_reload_clear_cache_backup_restore_and_rekey_satisfy_v3
                 "RC_HOST_myalias",
                 "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:9",
             )
+            .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:9")
             .output()
             .expect("run rc command");
         assert_eq!(

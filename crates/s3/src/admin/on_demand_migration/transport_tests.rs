@@ -83,8 +83,11 @@ async fn server(
         }
         requests
     });
-    let mut client =
-        AdminClient::new(&Alias::new("a", &endpoint, "test-access", "test-secret")).unwrap();
+    let mut client = AdminClient::with_management_endpoint(
+        &Alias::new("a", &endpoint, "test-access", "test-secret"),
+        Some(&endpoint),
+    )
+    .unwrap();
     client.http_client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

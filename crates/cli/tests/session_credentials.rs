@@ -27,6 +27,7 @@ fn run(
         .env_remove("RUST_LOG")
         .env("RC_CONFIG_DIR", config)
         .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("RC_ADMIN_ENDPOINT_temporary", endpoint)
         .env("RC_HOST_temporary", format!(
             "http://temporary-access:temporary-secret@{authority}?session_token=temporary-TOKEN%2B%2F%3D"
         ));

@@ -6,7 +6,7 @@ use rc_core::lifecycle::{
     HOURLY_LIFECYCLE_VERSION, HourlyLifecycleConfiguration, HourlyLifecycleExport,
     HourlyLifecycleFilter, HourlyLifecycleRule,
 };
-use rc_core::{AliasManager, Error, LifecycleRuleStatus, Result, validate_alias_endpoint};
+use rc_core::{AliasManager, Error, LifecycleRuleStatus, Result};
 use rc_s3::AdminClient;
 use std::num::NonZeroU32;
 
@@ -53,12 +53,8 @@ pub(super) async fn read(
     options: &LifecycleArgs,
 ) -> Result<(AdminClient, String, HourlyLifecycleConfiguration)> {
     let (alias_name, bucket) = parse_bucket_path(path).map_err(Error::InvalidPath)?;
-    let mut alias = AliasManager::new()?.get(&alias_name)?;
-    if let Some(endpoint) = &options.admin_endpoint {
-        validate_alias_endpoint(endpoint)?;
-        alias.endpoint.clone_from(endpoint);
-    }
-    let client = AdminClient::new(&alias)?;
+    let alias = AliasManager::new()?.get(&alias_name)?;
+    let client = AdminClient::with_management_endpoint(&alias, options.admin_endpoint.as_deref())?;
     let config = client.get_hourly_lifecycle(&bucket).await?;
     Ok((client, bucket, config))
 }

@@ -209,8 +209,13 @@ pub async fn execute(args: WatchArgs, output_config: OutputConfig) -> ExitCode {
     });
 
     let mut server_version = None;
-    match AdminClient::new(&alias) {
-        Ok(admin) => match tokio::select! {
+    let admin = alias.resolve_admin_endpoint(None).and_then(|endpoint| {
+        endpoint
+            .map(|endpoint| AdminClient::with_management_endpoint(&alias, Some(endpoint.as_str())))
+            .transpose()
+    });
+    match admin {
+        Ok(Some(admin)) => match tokio::select! {
             biased;
             _ = cancellation.as_mut() => return ExitCode::Interrupted,
             report = admin.discover_capabilities(false) => report,
@@ -228,6 +233,7 @@ pub async fn execute(args: WatchArgs, output_config: OutputConfig) -> ExitCode {
                 "Capability discovery was inconclusive; trying the watch route directly: {error}"
             )),
         },
+        Ok(None) => {}
         Err(error) => formatter.warning(&format!(
             "Capability discovery was unavailable; trying the watch route directly: {error}"
         )),

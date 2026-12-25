@@ -16,6 +16,7 @@ fn rebalance_start_dispatches_to_rebalance_start_json() {
         .args(["--json", "admin", "rebalance", "start", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -52,6 +53,7 @@ fn rebalance_status_dispatches_to_rebalance_status_json() {
         .args(["--json", "admin", "rebalance", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -94,6 +96,7 @@ fn rebalance_stop_dispatches_to_rebalance_stop_json() {
         .args(["--json", "admin", "rebalance", "stop", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 

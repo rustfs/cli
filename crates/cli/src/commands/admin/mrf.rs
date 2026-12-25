@@ -245,7 +245,7 @@ pub async fn execute(command: MrfCommands, formatter: &Formatter) -> ExitCode {
             return ExitCode::GeneralError;
         }
     };
-    execute_with_api(&command, &alias.endpoint, &client, formatter).await
+    execute_with_api(&command, client.endpoint(), &client, formatter).await
 }
 
 async fn execute_with_api(

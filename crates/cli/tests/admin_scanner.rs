@@ -64,6 +64,7 @@ fn scanner_status_json_is_typed_v3_output() {
         .args(["--json", "admin", "scanner", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -128,6 +129,7 @@ fn scanner_status_human_output_makes_stale_empty_and_partial_states_explicit() {
             .args(["admin", "scanner", "status", "myalias"])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 
@@ -158,6 +160,7 @@ fn scanner_status_permission_denial_and_unsupported_have_distinct_exit_codes() {
             .args(["--json", "admin", "scanner", "status", "myalias"])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 
@@ -180,6 +183,7 @@ fn scanner_status_rejects_malformed_payload() {
         .args(["admin", "scanner", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -194,6 +198,7 @@ fn run_scanner(args: &[&str], endpoint: &str) -> std::process::Output {
         .args(args)
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", endpoint)
         .output()
         .expect("run rc scanner command")
 }

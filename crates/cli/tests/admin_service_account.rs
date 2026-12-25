@@ -30,6 +30,7 @@ fn service_account_create_accepts_inline_policy_json() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -67,6 +68,7 @@ fn service_account_create_sends_target_user_for_another_parent() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -107,6 +109,7 @@ fn service_account_create_omits_target_user_when_parent_is_the_caller() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -145,6 +148,7 @@ fn service_account_create_omits_empty_user_flag_from_request_body() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -210,6 +214,7 @@ fn service_account_update_dispatches_to_update_endpoint() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -255,6 +260,7 @@ fn service_account_create_reads_secret_from_environment() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .env("SERVICE_ACCOUNT_SECRET", "create-env-secret")
         .output()
         .expect("run rc command");
@@ -296,7 +302,8 @@ fn service_account_create_reads_secret_from_stdin_file() {
             "-",
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint));
+        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint);
 
     let output = run_with_stdin(command, "create-stdin-secret\nignored-second-line\n");
 
@@ -358,6 +365,7 @@ fn service_account_update_reads_secret_from_environment() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .env("SERVICE_ACCOUNT_UPDATE_SECRET", "update-env-secret")
         .output()
         .expect("run rc command");
@@ -403,6 +411,7 @@ fn service_account_update_reads_secret_from_file() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 

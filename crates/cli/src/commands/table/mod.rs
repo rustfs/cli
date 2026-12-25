@@ -763,7 +763,7 @@ async fn run(prepared: Result<Prepared>, formatter: &Formatter) -> ExitCode {
     };
     let client = rc_core::AliasManager::new()
         .and_then(|aliases| aliases.get(&prepared.request.target.alias))
-        .and_then(|alias| rc_s3::AdminClient::new(&alias));
+        .and_then(|alias| rc_s3::AdminClient::for_data_endpoint(&alias));
     let client = match client {
         Ok(client) => client,
         Err(error) => return emit_error(&error, formatter),

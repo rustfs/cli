@@ -15,6 +15,7 @@ fn run_service_action(action: &str, response_body: &'static str) -> (serde_json:
         .args(["--json", "admin", "service", action, "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -96,6 +97,7 @@ fn service_stop_human_output_reports_success() {
         .args(["admin", "service", "stop", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
