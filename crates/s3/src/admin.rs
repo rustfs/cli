@@ -2344,14 +2344,6 @@ struct CreateUserRequest {
     status: String,
 }
 
-/// Request body for creating a group
-#[derive(Debug, Serialize)]
-struct CreateGroupRequest {
-    group: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    members: Option<Vec<String>>,
-}
-
 /// Response for service account list
 #[derive(Debug, Deserialize)]
 struct ServiceAccountListResponse {
@@ -5716,22 +5708,11 @@ impl AdminApi for AdminClient {
         Ok(response)
     }
 
-    async fn create_group(&self, name: &str, members: Option<&[String]>) -> Result<Group> {
-        let body = serde_json::to_vec(&CreateGroupRequest {
-            group: name.to_string(),
-            members: members.map(|m| m.to_vec()),
-        })
-        .map_err(Error::Json)?;
-
-        self.request_no_response(Method::POST, "/groups", None, Some(&body))
-            .await?;
-
-        Ok(Group {
-            name: name.to_string(),
-            policy: None,
-            members: members.map(|m| m.to_vec()).unwrap_or_default(),
-            status: GroupStatus::Enabled,
-        })
+    async fn create_group(&self, _name: &str, _members: Option<&[String]>) -> Result<Group> {
+        Err(Error::UnsupportedFeature(
+            "CreateGroup is unavailable on the legacy RustFS Admin API. The membership endpoint can modify existing groups."
+                .into(),
+        ))
     }
 
     async fn delete_group(&self, name: &str) -> Result<()> {
@@ -6712,6 +6693,28 @@ mod tests {
         let mut alias = Alias::new("test", endpoint, "", "");
         alias.anonymous = true;
         shared_endpoint_admin_client(&alias).expect("anonymous admin client should build")
+    }
+
+    #[tokio::test]
+    async fn legacy_create_group_rejects_strict_creation_without_a_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let client =
+            admin_client_for_endpoint(&format!("http://{}", listener.local_addr().unwrap()));
+        let members = ["alice".to_string()];
+
+        for initial_members in [None, Some(members.as_slice())] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.create_group("developers", initial_members),
+            )
+            .await;
+            assert!(matches!(result, Ok(Err(Error::UnsupportedFeature(_)))));
+        }
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[tokio::test]
