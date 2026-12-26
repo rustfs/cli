@@ -8740,6 +8740,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_heal_start_serializes_recursive_prefix_option() {
+        let (endpoint, receiver, handle) = start_admin_test_server(
+            "200 OK",
+            r#"{"clientToken":"heal-token-123","clientAddress":"127.0.0.1:9000","startTime":"2026-06-25T10:00:00Z"}"#,
+        );
+        let client = admin_client_for_endpoint(&endpoint);
+        let request = HealStartRequest {
+            bucket: Some("raw photos".to_string()),
+            prefix: Some("2026/april".to_string()),
+            recursive: true,
+            ..Default::default()
+        };
+
+        client
+            .heal_start(request)
+            .await
+            .expect("heal start request");
+
+        let request = receiver.recv().expect("captured request");
+        assert_eq!(request.method, "POST");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/heal/raw%20photos/2026%2Fapril"
+        );
+        assert_heal_options_body(&request.body, true, 1, false, false, false);
+        handle.join().expect("server thread should finish");
+    }
+
+    #[tokio::test]
     async fn test_heal_start_without_bucket_posts_recursive_root_route() {
         let (endpoint, receiver, handle) = start_admin_test_server(
             "200 OK",
