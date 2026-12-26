@@ -6230,7 +6230,8 @@ impl ReplicationDiffApi for AdminClient {
         bucket: &str,
         prefix: Option<&str>,
     ) -> Result<ReplicationDiff> {
-        let mut query = vec![("bucket", bucket)];
+        // Without aggregate=true RustFS streams individual entries and omits scan coverage.
+        let mut query = vec![("bucket", bucket), ("aggregate", "true")];
         if let Some(prefix) = prefix {
             query.push(("prefix", prefix));
         }
@@ -6302,7 +6303,8 @@ impl ReplicationInspectionApi for AdminClient {
     }
 
     async fn replication_mrf(&self, bucket: &str) -> Result<ReplicationMrf> {
-        let query = [("bucket", bucket)];
+        // Request counters and source availability, not the per-object stream.
+        let query = [("bucket", bucket), ("aggregate", "true")];
         let mut mrf: ReplicationMrf = self
             .request_bounded_json(
                 Method::GET,
@@ -11729,7 +11731,7 @@ mod tests {
         assert_eq!(request.method, "POST");
         assert_eq!(
             request.target,
-            "/rustfs/admin/v3/replication/diff?bucket=source%20bucket&prefix=reports%2F2026%20Q3%2F"
+            "/rustfs/admin/v3/replication/diff?bucket=source%20bucket&aggregate=true&prefix=reports%2F2026%20Q3%2F"
         );
         assert!(request.body.is_empty());
         assert!(request.headers.to_ascii_lowercase().contains(
@@ -11754,7 +11756,7 @@ mod tests {
         assert!(diff.entries.is_empty());
         assert_eq!(
             receiver.recv().expect("captured request").target,
-            "/rustfs/admin/v3/replication/diff?bucket=source"
+            "/rustfs/admin/v3/replication/diff?bucket=source&aggregate=true"
         );
         handle.join().expect("server thread");
     }
@@ -11960,7 +11962,7 @@ mod tests {
         assert_eq!(mrf.queued_count, 1);
         assert_eq!(
             receiver.recv().expect("request").target,
-            "/rustfs/admin/v3/replication/mrf?bucket=source"
+            "/rustfs/admin/v3/replication/mrf?bucket=source&aggregate=true"
         );
         handle.join().expect("server thread");
     }

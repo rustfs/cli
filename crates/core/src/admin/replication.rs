@@ -695,17 +695,17 @@ pub struct ReplicationDiff {
 /// One pending or failed object version returned by a replication diff.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplicationDiffEntry {
-    #[serde(rename = "Object")]
+    #[serde(rename = "Object", alias = "object")]
     pub object: String,
-    #[serde(rename = "VersionID")]
+    #[serde(rename = "VersionID", alias = "versionId")]
     pub version_id: Option<String>,
     #[serde(rename = "Size")]
     pub size_bytes: u64,
-    #[serde(rename = "IsDeleteMarker")]
+    #[serde(rename = "IsDeleteMarker", alias = "deletemarker")]
     pub delete_marker: bool,
-    #[serde(rename = "ReplicationStatus")]
+    #[serde(rename = "ReplicationStatus", alias = "rStatus")]
     pub replication_status: String,
-    #[serde(rename = "LastModified")]
+    #[serde(rename = "LastModified", alias = "lastModified")]
     pub last_modified: Option<Timestamp>,
     #[serde(flatten, default)]
     pub extra: BTreeMap<String, Value>,
@@ -747,6 +747,37 @@ mod tests {
         assert_eq!(response.entries[0].version_id.as_deref(), Some("v1"));
         assert_eq!(response.entries[0].extra["TargetDetail"]["attempts"], 2);
         assert_eq!(response.extra["ServerRevision"], 7);
+    }
+
+    #[test]
+    fn diff_accepts_rustfs_aggregate_entry_names_without_changing_output() {
+        let response: ReplicationDiff = serde_json::from_str(
+            r#"{"Entries":[{"object":"pending.dat","versionId":"v1","Size":16,"deletemarker":false,"rStatus":"PENDING","lastModified":"2026-12-26T14:07:36.012946Z"}],"IsTruncated":false,"ScannedVersions":2}"#,
+        )
+        .expect("RustFS aggregate diff");
+        let entry = &response.entries[0];
+        assert_eq!(entry.object, "pending.dat");
+        assert_eq!(entry.version_id.as_deref(), Some("v1"));
+        assert_eq!(entry.replication_status, "PENDING");
+        assert!(!entry.delete_marker);
+        assert!(entry.last_modified.is_some());
+        assert!(entry.extra.is_empty());
+        let serialized = serde_json::to_value(entry).expect("serialize entry");
+        assert_eq!(serialized["Object"], "pending.dat");
+        assert_eq!(serialized["VersionID"], "v1");
+        assert_eq!(serialized["ReplicationStatus"], "PENDING");
+        assert_eq!(serialized["IsDeleteMarker"], false);
+        assert!(serialized["LastModified"].is_string());
+    }
+
+    #[test]
+    fn diff_rejects_incomplete_or_ambiguous_aggregate_entries() {
+        for payload in [
+            r#"{"object":"key","Size":16,"deletemarker":false}"#,
+            r#"{"object":"a","Object":"b","Size":16,"deletemarker":false,"rStatus":"PENDING"}"#,
+        ] {
+            assert!(serde_json::from_str::<ReplicationDiffEntry>(payload).is_err());
+        }
     }
 
     #[test]

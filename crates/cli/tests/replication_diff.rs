@@ -88,7 +88,7 @@ fn replication_diff_emits_v3_json_and_forwards_prefix() {
     assert_eq!(request.method, "POST");
     assert_eq!(
         request.target,
-        "/rustfs/admin/v3/replication/diff?bucket=source&prefix=reports%2F2026%20Q3%2F"
+        "/rustfs/admin/v3/replication/diff?bucket=source&aggregate=true&prefix=reports%2F2026%20Q3%2F"
     );
     handle.join().expect("admin test server finished");
 }
@@ -119,4 +119,37 @@ fn replication_diff_generic_404_is_v3_unsupported_error() {
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
     handle.join().expect("admin test server finished");
+}
+
+#[test]
+fn replication_inspections_require_management_aggregates_even_for_empty_streams() {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+    let data = std::net::TcpListener::bind("127.0.0.1:0").expect("bind data endpoint");
+    data.set_nonblocking(true).expect("set nonblocking");
+    let data_endpoint = format!("http://{}", data.local_addr().expect("data address"));
+    for (name, method) in [("diff", "POST"), ("mrf", "GET")] {
+        let (endpoint, receiver, handle) = start_admin_test_server("");
+        let output = Command::new(rc_binary())
+            .args(["--json", "bucket", "replication", name, "myalias/source"])
+            .env("RC_CONFIG_DIR", config_dir.path())
+            .env("RC_HOST_myalias", rc_host_alias(&data_endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
+            .output()
+            .expect("run rc command");
+        assert!(!output.status.success(), "missing aggregate on {name}");
+        let request = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("admin request");
+        assert_eq!(request.method, method);
+        assert_eq!(
+            request.target,
+            format!("/rustfs/admin/v3/replication/{name}?bucket=source&aggregate=true")
+        );
+        assert!(request.headers.contains("authorization: AWS4-HMAC-SHA256"));
+        handle.join().expect("admin test server finished");
+        assert_eq!(
+            data.accept().expect_err("no data requests").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }
