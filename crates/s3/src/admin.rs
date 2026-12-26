@@ -9,6 +9,8 @@ mod groups_v5;
 pub use delete_residue::DeleteResidueClient;
 pub use groups_v5::{AdminV5Group, AdminV5GroupDetails};
 mod kms;
+mod node_control;
+pub use node_control::NodeControlReceipt;
 mod recovery;
 
 use async_trait::async_trait;
