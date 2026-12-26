@@ -5393,6 +5393,15 @@ impl ObservabilityApi for AdminClient {
             )));
         }
 
+        // An empty single-sample response has a dedicated legacy display.
+        if query.samples > 1 && snapshots.len() < usize::from(query.samples) {
+            return Err(Error::Network(format!(
+                "Incomplete metrics stream: requested {} snapshots, received {}",
+                query.samples,
+                snapshots.len()
+            )));
+        }
+
         Ok(MetricsBatch {
             snapshots,
             encoded_bytes,

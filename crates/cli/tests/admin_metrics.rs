@@ -253,3 +253,30 @@ fn metrics_samples_above_server_limit_are_usage_errors_before_network_access() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn realtime_short_stream_does_not_report_a_successful_sample_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, receiver, handle) = start_admin_response_test_server(
+        "200 OK",
+        "application/x-ndjson",
+        "{\"final\":false}\n".to_owned(),
+    );
+    let output = Command::new(rc_binary())
+        .args(["--json", "admin", "metrics", "myalias", "--samples", "2"])
+        .env("RC_CONFIG_DIR", dir.path())
+        .env("RC_HOST_myalias", rc_host_alias("http://127.0.0.1:1"))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "one of two requested samples must not look complete"
+    );
+    let request = receiver
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap();
+    assert!(request.target.starts_with("/rustfs/admin/v3/realtime?"));
+    assert!(request.target.contains("n=2"));
+    handle.join().unwrap();
+}
