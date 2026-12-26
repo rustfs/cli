@@ -447,6 +447,23 @@ impl AdminClient {
         })
     }
 
+    /// Add peer sites, optionally enabling replication of lifecycle expiration rules.
+    pub async fn site_replication_add_with_ilm_expiry(
+        &self,
+        sites: &[PeerSiteSpec],
+        replicate_ilm_expiry: bool,
+    ) -> Result<serde_json::Value> {
+        let body = serde_json::to_vec(sites).map_err(Error::Json)?;
+        let query = [("replicateILMExpiry", "true")];
+        self.request(
+            Method::PUT,
+            "/site-replication/add",
+            replicate_ilm_expiry.then_some(&query),
+            Some(&body),
+        )
+        .await
+    }
+
     /// Read the serving site's deployment identity from its management endpoint.
     pub async fn site_replication_deployment_id(&self) -> Result<String> {
         #[derive(Deserialize)]
@@ -6133,8 +6150,7 @@ impl AdminApi for AdminClient {
     }
 
     async fn site_replication_add(&self, sites: &[PeerSiteSpec]) -> Result<serde_json::Value> {
-        let body = serde_json::to_vec(sites).map_err(Error::Json)?;
-        self.request(Method::PUT, "/site-replication/add", None, Some(&body))
+        self.site_replication_add_with_ilm_expiry(sites, false)
             .await
     }
 

@@ -502,6 +502,18 @@ fn replicate_add_does_not_report_success_for_incomplete_initial_sync() {
 
 #[test]
 fn replicate_add_registers_both_origins_at_every_site_before_add() {
+    check_split_site_add(&[], "/rustfs/admin/v3/site-replication/add");
+}
+
+#[test]
+fn replicate_add_requests_ilm_expiry_only_on_the_add_request() {
+    check_split_site_add(
+        &["--replicate-ilm-expiry"],
+        "/rustfs/admin/v3/site-replication/add?replicateILMExpiry=true",
+    );
+}
+
+fn check_split_site_add(flags: &[&str], expected_target: &str) {
     let config_dir = tempfile::tempdir().expect("create config dir");
     let responses = |identity| {
         vec![
@@ -520,6 +532,7 @@ fn replicate_add_registers_both_origins_at_every_site_before_add() {
 
     let output = Command::new(rc_binary())
         .args(["--json", "admin", "replicate", "add", "sitea", "siteb"])
+        .args(flags)
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_sitea", rc_host_alias(SITE_A_DATA))
         .env("RC_ADMIN_ENDPOINT_sitea", &site_a)
@@ -568,7 +581,7 @@ fn replicate_add_registers_both_origins_at_every_site_before_add() {
     }
     let add = a_requests.recv().expect("add after registrations");
     assert_eq!(add.method, "PUT");
-    assert_eq!(add.target, "/rustfs/admin/v3/site-replication/add");
+    assert_eq!(add.target, expected_target);
     let peers: serde_json::Value = serde_json::from_slice(&add.body).expect("peer list");
     assert_eq!(peers[0]["endpoints"], SITE_A_DATA);
     assert_eq!(peers[1]["endpoints"], SITE_B_DATA);

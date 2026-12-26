@@ -60,6 +60,10 @@ pub struct AddArgs {
     /// Alias names of the sites to link (first is the request target)
     #[arg(required = true, num_args = 2..)]
     pub aliases: Vec<String>,
+
+    /// Replicate lifecycle expiration rules across the sites
+    #[arg(long)]
+    pub replicate_ilm_expiry: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -346,7 +350,10 @@ async fn execute_add(args: AddArgs, formatter: &Formatter) -> ExitCode {
         return ExitCode::from_i32(error.exit_code()).unwrap_or(ExitCode::GeneralError);
     }
 
-    match client.site_replication_add(&sites).await {
+    match client
+        .site_replication_add_with_ilm_expiry(&sites, args.replicate_ilm_expiry)
+        .await
+    {
         Ok(result) => {
             let reports_error = |field| {
                 result
