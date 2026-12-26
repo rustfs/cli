@@ -14,11 +14,7 @@ pub struct DeleteResidueClient(AdminClient);
 
 impl DeleteResidueClient {
     pub fn new(alias: &Alias) -> Result<Self> {
-        Ok(Self(AdminClient::with_management_builder(
-            alias,
-            None,
-            reqwest::Client::builder().retry(reqwest::retry::never()),
-        )?))
+        Ok(Self(AdminClient::for_recovery_write(alias)?))
     }
 
     async fn request<T: DeserializeOwned>(

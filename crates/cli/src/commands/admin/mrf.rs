@@ -238,7 +238,15 @@ pub async fn execute(command: MrfCommands, formatter: &Formatter) -> ExitCode {
         Ok(alias) => alias,
         Err(code) => return code,
     };
-    let client = match AdminClient::new(&alias) {
+    let connect = if command
+        .tracking()
+        .is_some_and(|args| args.receipt.is_some())
+    {
+        AdminClient::for_recovery_write
+    } else {
+        AdminClient::new
+    };
+    let client = match connect(&alias) {
         Ok(client) => client,
         Err(error) => {
             formatter.error(&format!("Failed to create admin client: {error}"));

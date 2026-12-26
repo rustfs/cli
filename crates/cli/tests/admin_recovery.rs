@@ -956,13 +956,16 @@ fn delete_residue_text_error_requires_reconciliation_after_server_failure() {
     assert_unknown_discard(&output, false);
 }
 
+const DISCARD: &str = "/rustfs/admin/v4/heal/delete-residue/discard";
+const MRF_ACTION: &str = "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions";
+
 #[derive(Clone, Copy)]
-enum DiscardFault {
+enum RecoveryFault {
     RefusedStream,
     LostResponse,
 }
 
-struct DiscardFaultServer {
+struct RecoveryFaultServer {
     endpoint: String,
     certificate: reqwest::Certificate,
     root: tempfile::TempDir,
@@ -970,8 +973,8 @@ struct DiscardFaultServer {
     task: tokio::task::JoinHandle<Vec<serde_json::Value>>,
 }
 
-impl DiscardFaultServer {
-    async fn start(fault: DiscardFault) -> Self {
+impl RecoveryFaultServer {
+    async fn start(fault: RecoveryFault, expected_path: &'static str) -> Self {
         use std::sync::Arc;
         use tokio_rustls::{TlsAcceptor, rustls};
 
@@ -1032,9 +1035,27 @@ impl DiscardFaultServer {
                                     )) => return,
                                     Err(error) => panic!("fault server request failed before an expected client disconnect: {error}"),
                                 };
+                                let signed = request.headers()["authorization"].to_str().unwrap();
+                                assert!(signed.starts_with("AWS4-HMAC-SHA256 "));
+                                if request.method() == "GET" {
+                                    assert_eq!(expected_path, MRF_ACTION);
+                                    assert_eq!(request.uri().path(), format!("/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{NODE}/{ID}"));
+                                    let reply = observation(json!({"result":"get","observation":{
+                                        "contractVersion":1,"observedAtMs":10,"responsibility":null
+                                    }}));
+                                    let headers = http::Response::builder()
+                                        .header("x-rustfs-deployment-id", DEPLOYMENT)
+                                        .body(()).unwrap();
+                                    response.send_response(headers, false).unwrap()
+                                        .send_data(reply.to_string().into(), true).unwrap();
+                                    continue;
+                                }
                                 assert_eq!(request.method(), "POST");
-                                assert_eq!(request.uri().path(), "/rustfs/admin/v4/heal/delete-residue/discard");
-                                assert!(request.headers()["authorization"].to_str().unwrap().starts_with("AWS4-HMAC-SHA256 "));
+                                assert_eq!(request.uri().path(), expected_path);
+                                if expected_path == MRF_ACTION {
+                                    assert_eq!(request.headers()["x-rustfs-expected-deployment-id"], DEPLOYMENT);
+                                    assert!(signed.contains("x-rustfs-expected-deployment-id"));
+                                }
                                 let bytes = tokio::select! {
                                     bytes = async {
                                         let mut body = request.into_body();
@@ -1049,8 +1070,8 @@ impl DiscardFaultServer {
                                 requests.lock().unwrap().push(serde_json::from_slice(&bytes).unwrap());
                                 fault_injected = true;
                                 match fault {
-                                    DiscardFault::RefusedStream => response.send_reset(h2::Reason::REFUSED_STREAM),
-                                    DiscardFault::LostResponse => return,
+                                    RecoveryFault::RefusedStream => response.send_reset(h2::Reason::REFUSED_STREAM),
+                                    RecoveryFault::LostResponse => return,
                                 }
                             }
                         });
@@ -1080,13 +1101,13 @@ impl DiscardFaultServer {
         self.task.await.unwrap()
     }
 
-    async fn discard(&self, json: bool) -> Output {
+    async fn run(&self, args: &[&str], json: bool) -> Output {
         let mut command = tokio::process::Command::new(rc_binary());
         if json {
             command.arg("--json");
         }
         let output = command
-            .args(discard_args())
+            .args(args)
             .env("RC_CONFIG_DIR", self.root.path())
             .env_remove("RC_HOST_local")
             .env_remove("RC_ADMIN_ENDPOINT_local")
@@ -1103,7 +1124,7 @@ impl DiscardFaultServer {
 
 #[tokio::test]
 async fn delete_residue_fault_fixture_triggers_default_http2_protocol_retries() {
-    let server = DiscardFaultServer::start(DiscardFault::RefusedStream).await;
+    let server = RecoveryFaultServer::start(RecoveryFault::RefusedStream, DISCARD).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .tls_certs_merge([server.certificate.clone()])
@@ -1132,10 +1153,10 @@ async fn delete_residue_fault_fixture_triggers_default_http2_protocol_retries() 
 
 #[tokio::test]
 async fn delete_residue_discard_faults_report_unknown_without_a_second_post() {
-    for fault in [DiscardFault::RefusedStream, DiscardFault::LostResponse] {
+    for fault in [RecoveryFault::RefusedStream, RecoveryFault::LostResponse] {
         for json in [true, false] {
-            let server = DiscardFaultServer::start(fault).await;
-            let output = server.discard(json).await;
+            let server = RecoveryFaultServer::start(fault, DISCARD).await;
+            let output = server.run(&discard_args(), json).await;
             let requests = server.finish().await;
             assert_eq!(
                 requests,
@@ -1144,5 +1165,66 @@ async fn delete_residue_discard_faults_report_unknown_without_a_second_post() {
             );
             assert_unknown_discard(&output, json);
         }
+    }
+}
+
+#[tokio::test]
+async fn paused_job_creation_is_not_replayed_after_a_transport_fault() {
+    for fault in [RecoveryFault::RefusedStream, RecoveryFault::LostResponse] {
+        let server =
+            RecoveryFaultServer::start(fault, "/rustfs/admin/v3/integrity/bucket/jobs").await;
+        let root = server.root.path();
+        write_selection(root, "audit");
+        let manifest = root.join("manifest.json");
+        let inventory = root.join("inventory.json");
+        let receipt = root.join("paused.json");
+        let args = create_args(
+            "audit",
+            manifest.to_str().unwrap(),
+            inventory.to_str().unwrap(),
+            receipt.to_str().unwrap(),
+        );
+        let output = server.run(&args, true).await;
+        assert!(!receipt.exists());
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["mode"], "audit");
+        let result = record(&output, 1);
+        assert_eq!(result["status"], "unknown");
+        assert_eq!(result["error"]["automatic_retry"], false);
+    }
+}
+
+#[tokio::test]
+async fn receipt_bound_mrf_action_is_not_replayed_after_a_transport_fault() {
+    for fault in [RecoveryFault::RefusedStream, RecoveryFault::LostResponse] {
+        let server = RecoveryFaultServer::start(fault, MRF_ACTION).await;
+        let receipt = server.root.path().join("reconcile.json");
+        let args = [
+            "admin",
+            "heal",
+            "mrf",
+            "refresh",
+            "local",
+            "--node-id",
+            NODE,
+            "--responsibility-id",
+            ID,
+            "--request-id",
+            REQUEST_ID,
+            "--expected-revision",
+            NODE,
+            "--receipt",
+            receipt.to_str().unwrap(),
+        ];
+        let output = server.run(&args, true).await;
+        let saved: Value = serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["request"], saved["request"]);
+        assert_eq!(saved["deploymentId"], DEPLOYMENT);
+        let result = record(&output, 1);
+        assert_eq!(result["status"], "unknown");
+        assert_eq!(result["error"]["automatic_retry"], false);
     }
 }

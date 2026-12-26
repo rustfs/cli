@@ -1,7 +1,7 @@
 use super::{AdminClient, BoundedJsonResponse};
 use async_trait::async_trait;
 use rc_core::admin::recovery::*;
-use rc_core::{Error, Result};
+use rc_core::{Alias, Error, Result};
 use reqwest::Method;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::de::DeserializeOwned;
@@ -35,6 +35,15 @@ fn response_deployment(headers: &HeaderMap, expected: Option<&str>) -> Result<Op
 }
 
 impl AdminClient {
+    /// Recovery writes require reconciliation after a lost response, even on HTTP/2.
+    pub fn for_recovery_write(alias: &Alias) -> Result<Self> {
+        Self::with_management_builder(
+            alias,
+            None,
+            reqwest::Client::builder().retry(reqwest::retry::never()),
+        )
+    }
+
     async fn recovery_json<T: DeserializeOwned>(
         &self,
         method: Method,

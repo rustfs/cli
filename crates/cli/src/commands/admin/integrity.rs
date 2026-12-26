@@ -200,7 +200,15 @@ pub async fn execute(command: IntegrityCommands, formatter: &Formatter) -> ExitC
         Ok(alias) => alias,
         Err(code) => return code,
     };
-    let client = match AdminClient::new(&alias) {
+    let connect = if matches!(
+        command,
+        IntegrityCommands::Audit(_) | IntegrityCommands::Migrate(_) | IntegrityCommands::Resume(_)
+    ) {
+        AdminClient::for_recovery_write
+    } else {
+        AdminClient::new
+    };
+    let client = match connect(&alias) {
         Ok(client) => client,
         Err(error) => return recovery::error("integrity", &error, false, formatter),
     };

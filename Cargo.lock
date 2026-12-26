@@ -2816,6 +2816,7 @@ dependencies = [
  "futures",
  "glob",
  "h2",
+ "http",
  "humansize",
  "indicatif",
  "insta",
