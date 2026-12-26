@@ -231,6 +231,19 @@ pub struct AdminV5SupportedViews {
     pub views: Vec<String>,
 }
 
+/// The v5 creation result omits membership and policy bindings.
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub struct AdminV5Group {
+    pub name: String,
+    pub status: String,
+}
+
+#[derive(Serialize)]
+struct CreateGroupV5Request<'a> {
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    members: &'a [String],
+}
+
 const MAX_CONFIG_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BUCKET_METADATA_MUTATION_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -588,6 +601,95 @@ impl AdminClient {
             ));
         }
         Ok(capabilities)
+    }
+
+    /// Create an enabled group on the configured v5 management endpoint.
+    ///
+    /// Supply a bare group ID and direct user resource names such as
+    /// `users/alice`. An empty slice creates an empty group. An existing group
+    /// is a conflict and its membership is never modified.
+    ///
+    /// # Errors
+    ///
+    /// This operation has no request ID, automatic replay, or legacy fallback.
+    /// If the result is unknown, check the group before trying again.
+    pub async fn create_v5_group(
+        &self,
+        group_id: &str,
+        members: &[String],
+    ) -> Result<AdminV5Group> {
+        fn valid_id(id: &str, max_bytes: usize) -> bool {
+            id.len() <= max_bytes
+                && !matches!(id, "" | "." | "..")
+                && id.trim() == id
+                && !id.contains(['/', '\\'])
+                && !id.chars().any(char::is_control)
+        }
+        if !valid_id(group_id, 250) || group_id.chars().any(char::is_whitespace) {
+            return Err(Error::InvalidPath("Invalid CreateGroup group ID".into()));
+        }
+        if !members.iter().all(|member| {
+            member
+                .strip_prefix("users/")
+                .is_some_and(|id| valid_id(id, 255))
+        }) {
+            return Err(Error::InvalidPath(
+                "CreateGroup members must be direct users/<id> references".into(),
+            ));
+        }
+        let body = serde_json::to_vec(&CreateGroupV5Request { members })?;
+        if body.len() > 1024 * 1024 {
+            return Err(Error::InvalidPath(
+                "CreateGroup request exceeds 1 MiB".into(),
+            ));
+        }
+        let url = format!(
+            "{}/rustfs/admin/v5/groups?groupId={}",
+            self.endpoint,
+            urlencoding::encode(group_id)
+        );
+        let headers = self.request_headers(&body)?;
+        let signed = self
+            .sign_request(&Method::POST, &url, &headers, &body)
+            .await?;
+        let unknown = || {
+            Error::General(
+                "CreateGroup outcome is unknown. Check the group before trying again.".into(),
+            )
+        };
+        // A streaming body cannot be cloned for a transport-level retry.
+        let body = http_body_util::Full::new(Bytes::from(body));
+        let response = self
+            .http_client
+            .post(url)
+            .headers(signed)
+            .body(reqwest::Body::wrap(body))
+            .send()
+            .await
+            .map_err(|_| unknown())?;
+        let status = response.status();
+        if status != StatusCode::OK {
+            return Err(match status {
+                StatusCode::CONFLICT => Error::Conflict("Group already exists".into()),
+                StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => {
+                    Error::Auth("Permission denied for CreateGroup".into())
+                }
+                StatusCode::BAD_REQUEST => Error::InvalidPath("Invalid CreateGroup request".into()),
+                StatusCode::NOT_FOUND => Error::NotFound("CreateGroup resource not found".into()),
+                StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
+                    Error::UnsupportedFeature("Server does not support v5 CreateGroup".into())
+                }
+                _ => unknown(),
+            });
+        }
+        let bytes = read_bounded_response_body(response, 64 * 1024, "CreateGroup")
+            .await
+            .map_err(|_| unknown())?;
+        let group: AdminV5Group = serde_json::from_slice(&bytes).map_err(|_| unknown())?;
+        if group.name != format!("groups/{group_id}") || group.status != "ENABLED" {
+            return Err(unknown());
+        }
+        Ok(group)
     }
 
     /// Read a bucket's hourly rules and revision, including an empty configuration.
@@ -6709,6 +6811,144 @@ mod tests {
         let mut alias = Alias::new("test", endpoint, "", "");
         alias.anonymous = true;
         shared_endpoint_admin_client(&alias).expect("anonymous admin client should build")
+    }
+
+    #[tokio::test]
+    async fn create_v5_group_signs_only_the_management_post() {
+        for (members, expected_body) in [
+            (vec![], serde_json::json!({})),
+            (
+                vec!["users/alice".to_string(), "users/bob".to_string()],
+                serde_json::json!({"members": ["users/alice", "users/bob"]}),
+            ),
+        ] {
+            let (endpoint, requests, server) = start_admin_test_server(
+                "200 OK",
+                r#"{"name":"groups/ops+1&qa","status":"ENABLED"}"#,
+            );
+            let alias = Alias::new("test", "http://127.0.0.1:1", "access", "secret");
+            let client =
+                AdminClient::with_management_endpoint(&alias, Some(&format!("{endpoint}/admin")))
+                    .unwrap();
+            let group = client.create_v5_group("ops+1&qa", &members).await.unwrap();
+            assert_eq!(group.name, "groups/ops+1&qa");
+            assert_eq!(group.status, "ENABLED");
+            let request = requests.recv().unwrap();
+            assert_eq!(request.method, "POST");
+            assert_eq!(
+                request.target,
+                "/admin/rustfs/admin/v5/groups?groupId=ops%2B1%26qa"
+            );
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+                expected_body
+            );
+            let headers = request.headers.to_ascii_lowercase();
+            assert!(headers.contains("authorization: aws4-hmac-sha256"));
+            assert!(headers.contains("content-type: application/json"));
+            assert!(headers.contains(&format!(
+                "x-amz-content-sha256: {}",
+                AdminClient::sha256_hash(&request.body)
+            )));
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn create_v5_group_conflict_does_not_merge_members() {
+        let (endpoint, requests, server) =
+            start_admin_test_server("409 Conflict", r#"{"code":"ALREADY_EXISTS"}"#);
+        let client = admin_client_for_endpoint(&endpoint);
+        let result = client.create_v5_group("ops", &["users/alice".into()]).await;
+        assert!(matches!(result, Err(Error::Conflict(_))));
+        let request = requests.recv().unwrap();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/rustfs/admin/v5/groups?groupId=ops");
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_v5_group_checks_resource_names_and_byte_limits_before_sending() {
+        let group = "é".repeat(125);
+        let member = format!("users/{}", "界".repeat(85));
+        let (endpoint, requests, server) = start_admin_owned_test_server(
+            "200 OK",
+            "application/json",
+            serde_json::json!({"name": format!("groups/{group}"), "status": "ENABLED"}).to_string(),
+        );
+        let client = admin_client_for_endpoint(&endpoint);
+        for (id, members) in [
+            ("groups/ops".into(), vec![]),
+            ("bad name".into(), vec![]),
+            (format!("{group}a"), vec![]),
+            ("ops".into(), vec!["alice".into()]),
+            ("ops".into(), vec!["users/..".into()]),
+            ("ops".into(), vec!["users/alice/bob".into()]),
+            ("ops".into(), vec![format!("{member}a")]),
+            ("ops".into(), vec![member.clone(); 4096]),
+        ] {
+            assert!(matches!(
+                client.create_v5_group(&id, &members).await,
+                Err(Error::InvalidPath(_))
+            ));
+        }
+        client.create_v5_group(&group, &[member]).await.unwrap();
+        assert_eq!(
+            requests.recv().unwrap().target,
+            format!(
+                "/rustfs/admin/v5/groups?groupId={}",
+                urlencoding::encode(&group)
+            )
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_v5_group_never_falls_back_or_accepts_an_uncertain_result() {
+        for (status, body) in [
+            ("405 Method Not Allowed", "rejected"),
+            ("503 Service Unavailable", "internal"),
+            ("200 OK", r#"{"name":"groups/other","status":"ENABLED"}"#),
+            ("200 OK", r#"{"name":"groups/ops","status":"DISABLED"}"#),
+            ("200 OK", "{}"),
+        ] {
+            let (endpoint, requests, server) = start_admin_test_server(status, body);
+            let client = admin_client_for_endpoint(&endpoint);
+            let error = client.create_v5_group("ops", &[]).await.unwrap_err();
+            if status.starts_with("405") {
+                assert!(matches!(error, Error::UnsupportedFeature(_)));
+            } else {
+                assert!(
+                    matches!(error, Error::General(message) if message.contains("outcome is unknown"))
+                );
+            }
+            assert_eq!(requests.recv().unwrap().method, "POST");
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn create_v5_group_does_not_replay_after_a_lost_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client =
+            admin_client_for_endpoint(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_admin_request(&mut stream);
+            assert_eq!(request.target, "/rustfs/admin/v5/groups?groupId=ops");
+            listener
+        });
+        let result =
+            tokio::time::timeout(Duration::from_secs(3), client.create_v5_group("ops", &[])).await;
+        assert!(
+            matches!(result, Ok(Err(Error::General(message))) if message.contains("outcome is unknown"))
+        );
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[tokio::test]
