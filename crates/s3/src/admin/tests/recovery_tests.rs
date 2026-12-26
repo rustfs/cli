@@ -50,6 +50,52 @@ fn job() -> String {
 }
 
 #[tokio::test]
+async fn recovery_identity_uses_one_canonical_response_header_and_requires_write_confirmation() {
+    for status in [
+        "200 OK\r\nx-rustfs-deployment-id: invalid",
+        "200 OK\r\nx-rustfs-deployment-id: 00000000-0000-0000-0000-000000000000",
+        "200 OK\r\nx-rustfs-deployment-id: 00000000-0000-4000-8000-00000000000A",
+        "200 OK\r\nx-rustfs-deployment-id: 00000000-0000-4000-8000-000000000001\r\nx-rustfs-deployment-id: 00000000-0000-4000-8000-000000000001",
+    ] {
+        let (endpoint, _received, handle) =
+            start_admin_owned_test_server(status, "application/json", job());
+        assert!(
+            recovery_client(&endpoint)
+                .integrity_job("bucket", ID)
+                .await
+                .is_err()
+        );
+        handle.join().expect("server stopped");
+    }
+    for status in [
+        "200 OK",
+        "200 OK\r\nx-rustfs-deployment-id: 00000000-0000-4000-8000-000000000002",
+    ] {
+        let (endpoint, received, handle) =
+            start_admin_owned_test_server(status, "application/json", job());
+        assert!(
+            recovery_client(&endpoint)
+                .integrity_resume_on("bucket", ID, ID)
+                .await
+                .is_err()
+        );
+        assert_eq!(received.recv().expect("resume request").method, "POST");
+        handle.join().expect("server stopped");
+    }
+    let mut forged: Value = serde_json::from_str(&job()).expect("job fixture");
+    forged["deployment_id"] = json!(ID);
+    forged["deploymentId"] = json!(ID);
+    let (endpoint, _received, handle) =
+        start_admin_owned_test_server("200 OK", "application/json", forged.to_string());
+    let observed = recovery_client(&endpoint)
+        .integrity_job("bucket", ID)
+        .await
+        .expect("ordinary job read");
+    assert!(observed.deployment_id.is_none());
+    handle.join().expect("server stopped");
+}
+
+#[tokio::test]
 async fn recovery_summary_uses_v4_with_signed_encoded_cursor() {
     let (endpoint, received, handle) =
         start_admin_owned_test_server("200 OK", "application/json", observation(summary()));
@@ -351,6 +397,7 @@ async fn recovery_total_deadline_covers_stalled_and_dripping_bodies_without_retr
                 &[],
                 Some(b"{}".to_vec()),
                 Duration::from_millis(100),
+                None,
             )
             .await
             .expect_err("total deadline");

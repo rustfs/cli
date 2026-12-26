@@ -17,6 +17,9 @@ const ID: &str = "11111111-1111-4111-8111-111111111111";
 const INCARNATION: &str = "22222222-2222-4222-8222-222222222222";
 const NODE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REQUEST_ID: &str = "33333333-3333-4333-8333-333333333333";
+const DEPLOYMENT: &str = "44444444-4444-4444-8444-444444444444";
+const DEPLOYMENT_RESPONSE: &str =
+    "200 OK\r\nx-rustfs-deployment-id: 44444444-4444-4444-8444-444444444444";
 const DIGEST: &str = "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=";
 
 fn validator() -> Validator {
@@ -84,6 +87,17 @@ fn run(args: &[&str], status: &str, body: Value, code: i32) -> (Value, CapturedA
             .contains("authorization: aws4-hmac-sha256")
     );
     (record(&output, code), request)
+}
+
+fn assert_signed_deployment(request: &CapturedAdminRequest) {
+    let headers = request.headers.to_ascii_lowercase();
+    assert!(headers.contains(&format!("x-rustfs-expected-deployment-id: {DEPLOYMENT}")));
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.starts_with("authorization:")
+                && line.contains("x-rustfs-expected-deployment-id"))
+    );
 }
 
 fn observation(reply: Value) -> Value {
@@ -298,12 +312,24 @@ fn versioned_disposition_transmits_revision_and_writes_reconciliation_package() 
     let path = root.path().join("mrf-reconciliation.json");
     let request_id = "33333333-3333-4333-8333-333333333333";
     let revision = "c".repeat(64);
-    let (endpoint, receiver, server) = start_admin_response_test_server(
-        "200 OK",
-        "application/json",
-        observation(json!({"result":"action","action":{
-            "responsibilityId":ID, "state":"active", "dataVerified":false, "durableResponsibilityRetained":true
-        }})).to_string(),
+    let get = observation(json!({"result":"get","observation":{
+        "contractVersion":1,"observedAtMs":10,"revision":revision,
+        "responsibility":{"responsibilityId":ID,"bucket":"bucket","object":"object","status":"held","bucketIncarnationId":INCARNATION}
+    }}));
+    let action = observation(json!({"result":"action","action":{
+        "responsibilityId":ID, "state":"active", "dataVerified":false, "durableResponsibilityRetained":true
+    }}));
+    let (endpoint, receiver, server) = start_admin_binary_sequence_test_server(
+        [get, action]
+            .into_iter()
+            .map(|body| {
+                (
+                    DEPLOYMENT_RESPONSE,
+                    "application/json",
+                    body.to_string().into_bytes(),
+                )
+            })
+            .collect(),
     );
     let args = [
         "admin",
@@ -326,9 +352,22 @@ fn versioned_disposition_transmits_revision_and_writes_reconciliation_package() 
     ];
     let value = record(&command(&endpoint, root.path(), &args), 0);
     assert_eq!(value["status"], "accepted");
+    let probe = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(probe.method, "GET");
+    assert_eq!(
+        probe.target,
+        format!("/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{NODE}/{ID}")
+    );
+    assert!(
+        !probe
+            .headers
+            .to_lowercase()
+            .contains("x-rustfs-expected-deployment-id")
+    );
     let request = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
     server.join().unwrap();
     assert_eq!(request.method, "POST");
+    assert_signed_deployment(&request);
     assert_eq!(
         request.target,
         "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions?version=2"
@@ -338,7 +377,10 @@ fn versioned_disposition_transmits_revision_and_writes_reconciliation_package() 
     assert_eq!(body["expectedRevision"], revision);
     let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(saved["kind"], "mrf-reconciliation");
-    assert_eq!(saved["formatVersion"], 1);
+    assert_eq!(saved["formatVersion"], 2);
+    assert_eq!(saved["endpoint"], format!("{endpoint}/"));
+    assert_eq!(saved["adminEndpoint"], format!("{endpoint}/"));
+    assert_eq!(saved["deploymentId"], DEPLOYMENT);
     assert_eq!(saved["nodeId"], NODE);
     assert_eq!(saved["request"], body["request"]);
 }
@@ -589,7 +631,7 @@ fn audit_receipt_survives_a_new_client_and_is_required_before_explicit_resume() 
     .into_iter()
     .map(|(state, item)| {
         (
-            "200 OK",
+            DEPLOYMENT_RESPONSE,
             "application/json",
             job("audit", state, item).to_string().into_bytes(),
         )
@@ -606,6 +648,9 @@ fn audit_receipt_survives_a_new_client_and_is_required_before_explicit_resume() 
     assert_eq!(created["status"], "paused_receipt_saved");
     let saved: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
     assert_eq!(created["data"], saved);
+    assert_eq!(saved["format_version"], 2);
+    assert_eq!(saved["admin_endpoint"], format!("{endpoint}/"));
+    assert_eq!(saved["deployment_id"], DEPLOYMENT);
     assert_eq!(
         saved["job"]["request"]["items"][0]["expected_sha256"],
         DIGEST
@@ -615,6 +660,8 @@ fn audit_receipt_survives_a_new_client_and_is_required_before_explicit_resume() 
     assert_eq!(saved["estimate"]["peak_payload_staging_budget"], 1024);
     let mut snapshot = created.clone();
     snapshot["data"]["endpoint"] = json!("http://server:9000/");
+    snapshot["data"]["admin_endpoint"] = json!("http://server:9001/");
+    snapshot["data"]["query_command"][8] = json!("receipt.json");
     snapshot["data"]["resume_command"][8] = json!("receipt.json");
     insta::assert_json_snapshot!("recovery_paused_receipt", snapshot);
     let resumed = record(
@@ -670,6 +717,7 @@ fn audit_receipt_survives_a_new_client_and_is_required_before_explicit_resume() 
     assert_eq!(requests[0].target, "/rustfs/admin/v3/integrity/bucket/jobs");
     assert_eq!(requests[1].method, "GET");
     assert!(requests[2].target.ends_with("/control"));
+    assert_signed_deployment(&requests[2]);
     assert_eq!(
         serde_json::from_slice::<Value>(&requests[2].body).unwrap(),
         json!({"operation":"resume"})

@@ -1069,11 +1069,32 @@ impl AdminClient {
     async fn request_bounded_bytes_url(
         &self,
         method: Method,
-        mut url: String,
+        url: String,
         query: Option<&[(&str, &str)]>,
         body: Option<&[u8]>,
         response: BoundedJsonResponse,
     ) -> Result<Vec<u8>> {
+        self.request_bounded_bytes_url_with_headers(
+            method,
+            url,
+            query,
+            body,
+            response,
+            HeaderMap::new(),
+        )
+        .await
+        .map(|(body, _)| body)
+    }
+
+    async fn request_bounded_bytes_url_with_headers(
+        &self,
+        method: Method,
+        mut url: String,
+        query: Option<&[(&str, &str)]>,
+        body: Option<&[u8]>,
+        response: BoundedJsonResponse,
+        extra_headers: HeaderMap,
+    ) -> Result<(Vec<u8>, HeaderMap)> {
         if let Some(query) = query {
             let query_string = query
                 .iter()
@@ -1093,7 +1114,8 @@ impl AdminClient {
         }
 
         let body_bytes = body.unwrap_or(&[]);
-        let headers = self.request_headers(body_bytes)?;
+        let mut headers = self.request_headers(body_bytes)?;
+        headers.extend(extra_headers);
         let signed_headers = self
             .sign_request(&method, &url, &headers, body_bytes)
             .await?;
@@ -1105,11 +1127,12 @@ impl AdminClient {
             request_builder = request_builder.body(body_bytes.to_vec());
         }
 
-        let http_response = request_builder
+        let mut http_response = request_builder
             .send()
             .await
             .map_err(|error| Error::Network(format!("Request failed: {error}")))?;
         let status = http_response.status();
+        let response_headers = std::mem::take(http_response.headers_mut());
         let response_body =
             read_bounded_response_body(http_response, response.max_bytes, response.name).await?;
         if !status.is_success() {
@@ -1127,7 +1150,7 @@ impl AdminClient {
             ));
         }
 
-        Ok(response_body)
+        Ok((response_body, response_headers))
     }
 
     /// The response bound for the account/MFA family.

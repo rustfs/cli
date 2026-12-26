@@ -70,6 +70,50 @@ pub(super) fn error_with_message(
     code
 }
 
+/// Addresses resolved once from the alias. Never construct a client from receipt contents.
+#[derive(Clone, Copy)]
+pub(super) struct Endpoints<'a> {
+    pub data: &'a str,
+    pub admin: &'a str,
+}
+
+impl Endpoints<'_> {
+    pub fn matches(
+        self,
+        version: u32,
+        data: &str,
+        admin: Option<&str>,
+        deployment: Option<&str>,
+    ) -> Result<bool> {
+        if !matches_endpoint(data, self.data)? {
+            return Ok(false);
+        }
+        match (version, admin, deployment) {
+            // Historical receipts identified only the data endpoint. AdminClient
+            // requires an explicit mapping even for a single-address deployment.
+            (1, None, None) => Ok(true),
+            (2, Some(admin), Some(id)) => Ok(matches_endpoint(admin, self.admin)?
+                && rc_core::admin::recovery::validate_recovery_uuid(id).is_ok()),
+            _ => Ok(false),
+        }
+    }
+}
+
+pub(super) fn confirm_deployment(expected: Option<&str>, observed: Option<&str>) -> Result<()> {
+    if expected.is_some() && expected != observed {
+        return Err(Error::Conflict(
+            "the management deployment differs from the saved receipt".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn require_deployment(observed: Option<&str>) -> Result<&str> {
+    observed.ok_or_else(|| Error::UnsupportedFeature(
+        "Management endpoint did not confirm its deployment. Only read-only receipt checks are available.".into()
+    ))
+}
+
 pub(super) fn safe_endpoint(endpoint: &str) -> Result<String> {
     let mut url = url::Url::parse(endpoint)?;
     let _ = url.set_username("");

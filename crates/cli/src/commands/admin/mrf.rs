@@ -245,12 +245,16 @@ pub async fn execute(command: MrfCommands, formatter: &Formatter) -> ExitCode {
             return ExitCode::GeneralError;
         }
     };
-    execute_with_api(&command, client.endpoint(), &client, formatter).await
+    let endpoints = recovery::Endpoints {
+        data: &alias.endpoint,
+        admin: client.endpoint(),
+    };
+    execute_with_api(&command, endpoints, &client, formatter).await
 }
 
 async fn execute_with_api(
     command: &MrfCommands,
-    endpoint: &str,
+    endpoints: recovery::Endpoints<'_>,
     api: &dyn RecoveryApi,
     formatter: &Formatter,
 ) -> ExitCode {
@@ -263,19 +267,26 @@ async fn execute_with_api(
         .and_then(|tracking| tracking.expected_revision.as_ref());
     let result = if let Some(action) = &action {
         if let Some(revision) = versioned {
-            if let Some(path) = command
-                .tracking()
-                .and_then(|tracking| tracking.receipt.as_deref())
-                && let Err(error) = write_reconciliation(path, endpoint, action, revision)
-            {
-                return recovery::error("mrf_observation", &error, false, formatter);
-            }
-            api.mrf_versioned_action(&MrfVersionedAction {
+            let versioned = MrfVersionedAction {
                 node_id: action.node_id.clone(),
                 expected_revision: revision.clone(),
                 request: action.request.clone(),
-            })
-            .await
+            };
+            if let Some(path) = command
+                .tracking()
+                .and_then(|tracking| tracking.receipt.as_deref())
+            {
+                let deployment =
+                    match write_reconciliation(path, endpoints, action, revision, api).await {
+                        Ok(id) => id,
+                        Err(error) => {
+                            return recovery::error("mrf_observation", &error, false, formatter);
+                        }
+                    };
+                api.mrf_versioned_action_on(&versioned, &deployment).await
+            } else {
+                api.mrf_versioned_action(&versioned).await
+            }
         } else {
             api.mrf_action(action).await
         }
@@ -300,7 +311,7 @@ async fn execute_with_api(
                 )
                 .await
             }
-            MrfCommands::Reconcile(args) => reconcile(&args.receipt, endpoint, api).await,
+            MrfCommands::Reconcile(args) => reconcile(&args.receipt, endpoints, api).await,
             _ => unreachable!("actions were handled above"),
         }
     };
@@ -325,7 +336,10 @@ async fn execute_with_api(
             let unknown = action.is_some()
                 && !matches!(
                     error,
-                    Error::InvalidPath(_) | Error::Auth(_) | Error::UnsupportedFeature(_)
+                    Error::InvalidPath(_)
+                        | Error::Auth(_)
+                        | Error::UnsupportedFeature(_)
+                        | Error::Conflict(_)
                 );
             if unknown {
                 recovery::error(
@@ -672,27 +686,40 @@ struct Reconciliation {
     kind: String,
     format_version: u32,
     endpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admin_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deployment_id: Option<String>,
     node_id: String,
     request: MrfActionRequest,
     #[serde(skip_serializing_if = "Option::is_none")]
     expected_revision: Option<String>,
 }
 
-fn write_reconciliation(
+async fn write_reconciliation(
     path: &Path,
-    endpoint: &str,
+    endpoints: recovery::Endpoints<'_>,
     action: &MrfAction,
     revision: &str,
-) -> Result<()> {
+    api: &dyn RecoveryApi,
+) -> Result<String> {
+    let file = recovery::prepare_receipt(path)?;
+    let owner = api
+        .mrf_get(&action.node_id, &action.request.responsibility_id)
+        .await?;
+    let deployment = recovery::require_deployment(owner.deployment_id.as_deref())?;
     let document = Reconciliation {
         kind: "mrf-reconciliation".into(),
-        format_version: 1,
-        endpoint: recovery::safe_endpoint(endpoint)?,
+        format_version: 2,
+        endpoint: recovery::safe_endpoint(endpoints.data)?,
+        admin_endpoint: Some(recovery::safe_endpoint(endpoints.admin)?),
+        deployment_id: Some(deployment.into()),
         node_id: action.node_id.clone(),
         request: action.request.clone(),
         expected_revision: Some(revision.into()),
     };
-    recovery::save_receipt(recovery::prepare_receipt(path)?, path, &document)
+    recovery::save_receipt(file, path, &document)?;
+    Ok(deployment.into())
 }
 
 fn matches_legacy_disposition(row: &MrfResponsibility, request: &MrfActionRequest) -> bool {
@@ -748,11 +775,20 @@ fn matches_legacy_disposition(row: &MrfResponsibility, request: &MrfActionReques
     }
 }
 
-async fn reconcile(path: &Path, endpoint: &str, api: &dyn RecoveryApi) -> Result<MrfObservation> {
+async fn reconcile(
+    path: &Path,
+    endpoints: recovery::Endpoints<'_>,
+    api: &dyn RecoveryApi,
+) -> Result<MrfObservation> {
     let saved: Reconciliation = recovery::read_json(path, 1024 * 1024)?;
     if saved.kind != "mrf-reconciliation"
-        || saved.format_version != 1
-        || !recovery::matches_endpoint(&saved.endpoint, endpoint)?
+        || !endpoints.matches(
+            saved.format_version,
+            &saved.endpoint,
+            saved.admin_endpoint.as_deref(),
+            saved.deployment_id.as_deref(),
+        )?
+        || (saved.format_version == 2 && saved.expected_revision.is_none())
     {
         return Err(Error::Conflict(
             "reconciliation file does not identify this deployment or supported action".into(),
@@ -783,6 +819,10 @@ async fn reconcile(path: &Path, endpoint: &str, api: &dyn RecoveryApi) -> Result
         .as_deref()
         .ok_or_else(|| Error::InvalidPath("missing saved request ID".into()))?;
     let response = api.mrf_action_receipt(node, id, request_id).await?;
+    recovery::confirm_deployment(
+        saved.deployment_id.as_deref(),
+        response.deployment_id.as_deref(),
+    )?;
     if let [node_reply] = response.nodes.as_slice()
         && let Some(MrfReply::Receipt { receipt }) = &node_reply.reply
         && let Some(action) = &receipt.action

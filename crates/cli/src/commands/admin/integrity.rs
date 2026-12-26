@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-use super::{get_admin_client, normalize_admin_alias, recovery};
+use super::{get_admin_alias, normalize_admin_alias, recovery};
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
+use rc_s3::AdminClient;
 
 #[derive(Subcommand, Debug)]
 pub enum IntegrityCommands {
@@ -156,6 +157,10 @@ struct Receipt {
     format_version: u32,
     alias: String,
     endpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admin_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deployment_id: Option<String>,
     job: IntegrityJob,
     inventory_observed_at: String,
     inventory_bucket_incarnation: String,
@@ -191,47 +196,51 @@ impl IntegrityCommands {
 }
 
 pub async fn execute(command: IntegrityCommands, formatter: &Formatter) -> ExitCode {
-    let client = match get_admin_client(command.alias(), formatter) {
-        Ok(client) => client,
+    let alias = match get_admin_alias(command.alias(), formatter) {
+        Ok(alias) => alias,
         Err(code) => return code,
     };
-    let endpoint = match recovery::safe_endpoint(client.endpoint()) {
-        Ok(endpoint) => endpoint,
+    let client = match AdminClient::new(&alias) {
+        Ok(client) => client,
         Err(error) => return recovery::error("integrity", &error, false, formatter),
     };
-    execute_with_api(&command, &endpoint, &client, formatter).await
+    let endpoints = recovery::Endpoints {
+        data: &alias.endpoint,
+        admin: client.endpoint(),
+    };
+    execute_with_api(&command, endpoints, &client, formatter).await
 }
 
 async fn execute_with_api(
     command: &IntegrityCommands,
-    endpoint: &str,
+    endpoints: recovery::Endpoints<'_>,
     api: &dyn RecoveryApi,
     formatter: &Formatter,
 ) -> ExitCode {
     let result = match command {
         IntegrityCommands::Readiness(_) => readiness(api, formatter).await,
         IntegrityCommands::Inventory(args) => inventory(args, api, formatter).await,
-        IntegrityCommands::Audit(args) => create(args, None, endpoint, api, formatter).await,
+        IntegrityCommands::Audit(args) => create(args, None, endpoints, api, formatter).await,
         IntegrityCommands::Migrate(args) => {
-            create(&args.create, Some(args), endpoint, api, formatter).await
+            create(&args.create, Some(args), endpoints, api, formatter).await
         }
-        IntegrityCommands::Job(args) => job(args, endpoint, api, formatter).await,
+        IntegrityCommands::Job(args) => job(args, endpoints, api, formatter).await,
         IntegrityCommands::Resume(args) => {
             control(
                 &args.target,
                 "resume",
                 Some(&args.receipt),
-                endpoint,
+                endpoints,
                 api,
                 formatter,
             )
             .await
         }
         IntegrityCommands::Pause(args) => {
-            control(args, "pause", None, endpoint, api, formatter).await
+            control(args, "pause", None, endpoints, api, formatter).await
         }
         IntegrityCommands::Cancel(args) => {
-            control(args, "cancel", None, endpoint, api, formatter).await
+            control(args, "cancel", None, endpoints, api, formatter).await
         }
     };
     result.unwrap_or_else(|error| recovery::error("integrity", &error, false, formatter))
@@ -423,7 +432,7 @@ fn ensure_activated(readiness: &Value) -> Result<()> {
 async fn create(
     args: &CreateArgs,
     migrate: Option<&MigrateArgs>,
-    endpoint: &str,
+    endpoints: recovery::Endpoints<'_>,
     api: &dyn RecoveryApi,
     formatter: &Formatter,
 ) -> Result<ExitCode> {
@@ -449,6 +458,8 @@ async fn create(
     } else {
         None
     };
+    let endpoint = recovery::safe_endpoint(endpoints.data)?;
+    let admin_endpoint = recovery::safe_endpoint(endpoints.admin)?;
     let file = recovery::prepare_receipt(&args.receipt)?;
     let readiness = if migrate.is_some() {
         let readiness = api.integrity_readiness().await?;
@@ -497,16 +508,23 @@ async fn create(
         args.bucket.clone(),
         created.id.clone(),
     ];
-    let query_command = query.clone();
-    query[3] = "resume".into();
     query.extend([
         "--receipt".into(),
         args.receipt.to_string_lossy().into_owned(),
     ]);
+    let query_command = query.clone();
+    let bound = created.deployment_id.is_some();
+    if bound {
+        query[3] = "resume".into();
+    } else {
+        query.clear();
+    }
     let receipt = Receipt {
-        format_version: 1,
+        format_version: if bound { 2 } else { 1 },
         alias: normalize_admin_alias(&args.alias).into(),
-        endpoint: endpoint.into(),
+        endpoint,
+        admin_endpoint: bound.then_some(admin_endpoint),
+        deployment_id: created.deployment_id.clone(),
         job: created,
         inventory_observed_at: inventory.inventory.observed_at,
         inventory_bucket_incarnation: inventory.inventory.bucket_incarnation,
@@ -538,7 +556,11 @@ async fn create(
     recovery::output(
         "integrity_create",
         "paused_receipt_saved",
-        "Paused job created and receipt saved. Review the selection and budgets, then explicitly resume. No historical MRF responsibility is verified or removed.",
+        if bound {
+            "Paused job created and receipt saved. Review the selection and budgets, then explicitly resume. No historical MRF responsibility is verified or removed."
+        } else {
+            "Paused job created. The server returned no deployment ID. The saved receipt is read-only until the deployment can be confirmed. Do not recreate the job."
+        },
         &receipt,
         formatter,
     );
@@ -548,10 +570,12 @@ async fn create(
             "Receipt: {}",
             formatter.sanitize_text(&args.receipt.display().to_string())
         ));
-        formatter.println(&format!(
-            "Resume arguments: {}",
-            serde_json::to_string(&receipt.resume_command)?
-        ));
+        if bound {
+            formatter.println(&format!(
+                "Resume arguments: {}",
+                serde_json::to_string(&receipt.resume_command)?
+            ));
+        }
     }
     Ok(ExitCode::Success)
 }
@@ -588,13 +612,13 @@ fn job_outcome(job: &IntegrityJob) -> (ExitCode, &'static str) {
 
 async fn job(
     args: &JobArgs,
-    endpoint: &str,
+    endpoints: recovery::Endpoints<'_>,
     api: &dyn RecoveryApi,
     formatter: &Formatter,
 ) -> Result<ExitCode> {
     let job = match args.receipt.as_deref() {
         Some(path) => {
-            read_job_for_receipt(&args.target, path, endpoint, api)
+            read_job_for_receipt(&args.target, path, endpoints, api)
                 .await?
                 .1
         }
@@ -629,13 +653,16 @@ async fn job(
 async fn read_job_for_receipt(
     target: &JobTarget,
     path: &Path,
-    endpoint: &str,
+    endpoints: recovery::Endpoints<'_>,
     api: &dyn RecoveryApi,
 ) -> Result<(Receipt, IntegrityJob)> {
     let receipt: Receipt = recovery::read_json(path, 1024 * 1024)?;
-    if receipt.format_version != 1
-        || !recovery::matches_endpoint(&receipt.endpoint, endpoint)?
-        || receipt.job.bucket != target.bucket
+    if !endpoints.matches(
+        receipt.format_version,
+        &receipt.endpoint,
+        receipt.admin_endpoint.as_deref(),
+        receipt.deployment_id.as_deref(),
+    )? || receipt.job.bucket != target.bucket
         || !receipt.job.id.eq_ignore_ascii_case(&target.job_id)
         || receipt.inventory_bucket_incarnation != receipt.job.bucket_incarnation
     {
@@ -645,6 +672,10 @@ async fn read_job_for_receipt(
     }
     validate_recovery_uuid(&target.job_id)?;
     let current = api.integrity_job(&target.bucket, &target.job_id).await?;
+    recovery::confirm_deployment(
+        receipt.deployment_id.as_deref(),
+        current.deployment_id.as_deref(),
+    )?;
     if current.bucket != target.bucket
         || !current.id.eq_ignore_ascii_case(&target.job_id)
         || current.bucket_incarnation != receipt.job.bucket_incarnation
@@ -661,13 +692,14 @@ async fn control(
     target: &JobTarget,
     operation: &str,
     receipt_path: Option<&PathBuf>,
-    endpoint: &str,
+    endpoints: recovery::Endpoints<'_>,
     api: &dyn RecoveryApi,
     formatter: &Formatter,
 ) -> Result<ExitCode> {
     validate_recovery_uuid(&target.job_id)?;
-    if let Some(path) = receipt_path {
-        let (receipt, current) = read_job_for_receipt(target, path, endpoint, api).await?;
+    let response = if let Some(path) = receipt_path {
+        let (receipt, current) = read_job_for_receipt(target, path, endpoints, api).await?;
+        let deployment = recovery::require_deployment(current.deployment_id.as_deref())?;
         // A receipt must not bypass the selection rules enforced by creation.
         let mut normalized = current.request.clone();
         normalized.validate_and_normalize()?;
@@ -702,11 +734,13 @@ async fn control(
             }
             ensure_activated(&api.integrity_readiness().await?)?;
         }
-    }
-    let result = match api
-        .integrity_control(&target.bucket, &target.job_id, operation)
-        .await
-    {
+        api.integrity_resume_on(&target.bucket, &target.job_id, deployment)
+            .await
+    } else {
+        api.integrity_control(&target.bucket, &target.job_id, operation)
+            .await
+    };
+    let result = match response {
         Ok(job) => job,
         Err(error) => {
             if matches!(
