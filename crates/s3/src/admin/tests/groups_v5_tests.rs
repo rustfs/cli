@@ -116,6 +116,66 @@ async fn v5_group_actions_preserve_the_opaque_etag_and_add_only_a_literal_verb()
 }
 
 #[tokio::test]
+async fn v5_group_paths_accept_255_utf8_bytes_and_reject_256_without_sending() {
+    async fn call(client: &AdminClient, id: &str, action: &str) -> Result<()> {
+        let members = ["users/alice".to_owned()];
+        match action {
+            "" => client.get_v5_group(id).await.map(drop),
+            ":addMembers" => client
+                .add_v5_group_members(id, &members, ETAG)
+                .await
+                .map(drop),
+            ":removeMembers" => client
+                .remove_v5_group_members(id, &members, ETAG)
+                .await
+                .map(drop),
+            ":enable" => client.enable_v5_group(id, ETAG).await.map(drop),
+            ":disable" => client.disable_v5_group(id, ETAG).await.map(drop),
+            _ => unreachable!(),
+        }
+    }
+    let id = "组".repeat(85);
+    let oversized = format!("{id}a");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let reject = client_at(&format!("http://{}", listener.local_addr().unwrap()));
+    for action in ["", ":addMembers", ":removeMembers", ":enable", ":disable"] {
+        let mut response = if action.is_empty() {
+            details()
+        } else {
+            json!({})
+        };
+        response["name"] = json!(format!("groups/{id}"));
+        response["status"] = json!(if action == ":disable" {
+            "DISABLED"
+        } else {
+            "ENABLED"
+        });
+        let (endpoint, requests, server) =
+            start_admin_owned_test_server("200 OK", "application/json", response.to_string());
+        call(&client_at(&endpoint), &id, action).await.unwrap();
+        assert_eq!(
+            requests.recv().unwrap().target,
+            format!(
+                "/proxy/rustfs/admin/v5/groups/{}{action}",
+                "%E7%BB%84".repeat(85)
+            )
+        );
+        server.join().unwrap();
+        let result =
+            tokio::time::timeout(Duration::from_secs(1), call(&reject, &oversized, action)).await;
+        assert!(
+            matches!(result, Ok(Err(Error::InvalidPath(_)))),
+            "action {action:?}: {result:?}"
+        );
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
 async fn v5_group_actions_require_a_revision_and_direct_nonempty_members() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();

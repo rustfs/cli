@@ -44,7 +44,8 @@ enum GroupWrite<'a> {
 }
 
 fn valid_id(id: &str) -> bool {
-    !matches!(id, "" | "." | "..")
+    id.len() <= 255
+        && !matches!(id, "" | "." | "..")
         && id.trim() == id
         && !id.contains(['/', '\\'])
         && !id.chars().any(char::is_control)
@@ -57,9 +58,7 @@ fn valid_etag(etag: &str) -> bool {
 }
 
 fn valid_member(resource: &str) -> bool {
-    resource
-        .strip_prefix("users/")
-        .is_some_and(|id| id.len() <= 255 && valid_id(id))
+    resource.strip_prefix("users/").is_some_and(valid_id)
 }
 
 fn unknown_write(operation: &str) -> Error {
