@@ -37,6 +37,9 @@ fn client_devnull_json_runs_bounded_preflight_and_upload() {
         ("200 OK", DEVNULL_RESPONSE),
     ]);
 
+    let data = std::net::TcpListener::bind("127.0.0.1:0").expect("bind data endpoint");
+    data.set_nonblocking(true).expect("set nonblocking");
+    let data_endpoint = format!("http://{}", data.local_addr().expect("data address"));
     let output = Command::new(rc_binary())
         .args([
             "--json",
@@ -53,7 +56,7 @@ fn client_devnull_json_runs_bounded_preflight_and_upload() {
             "--yes",
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(&data_endpoint))
         .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
@@ -68,6 +71,12 @@ fn client_devnull_json_runs_bounded_preflight_and_upload() {
     assert_eq!(value["schema_version"], 3);
     assert_eq!(value["type"], "admin_operations");
     assert_eq!(result["direction"], "client-to-server");
+    assert_eq!(result["measurement_scope"], "management_endpoint");
+    assert_eq!(result["measures_object_bandwidth"], false);
+    assert_eq!(
+        data.accept().expect_err("no data requests").kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     assert_eq!(result["requested_bytes"], 65_536);
     assert_eq!(result["received_bytes"], 65_536);
     assert_eq!(result["concurrency"], 1);

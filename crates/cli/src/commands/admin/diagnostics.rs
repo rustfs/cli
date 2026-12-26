@@ -29,7 +29,7 @@ pub enum DiagnosticsCommands {
     Cluster(DiagnosticsArgs),
     /// Display extension schemas and runtime capability summaries
     Extensions(DiagnosticsArgs),
-    /// Measure bounded client-to-server upload throughput without storing data
+    /// Measure bounded upload throughput to the management endpoint without storing objects
     #[command(name = "client-devnull")]
     ClientDevnull(ClientDevnullArgs),
     /// Retrieve and verify an encrypted drive-metadata archive
