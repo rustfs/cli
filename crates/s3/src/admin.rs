@@ -5,7 +5,9 @@
 
 mod delete_residue;
 mod diagnostics;
+mod groups_v5;
 pub use delete_residue::DeleteResidueClient;
+pub use groups_v5::{AdminV5Group, AdminV5GroupDetails};
 mod kms;
 mod recovery;
 
@@ -229,19 +231,6 @@ pub struct AdminV5Capabilities {
 pub struct AdminV5SupportedViews {
     pub method: String,
     pub views: Vec<String>,
-}
-
-/// The v5 creation result omits membership and policy bindings.
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-pub struct AdminV5Group {
-    pub name: String,
-    pub status: String,
-}
-
-#[derive(Serialize)]
-struct CreateGroupV5Request<'a> {
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    members: &'a [String],
 }
 
 const MAX_CONFIG_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -601,95 +590,6 @@ impl AdminClient {
             ));
         }
         Ok(capabilities)
-    }
-
-    /// Create an enabled group on the configured v5 management endpoint.
-    ///
-    /// Supply a bare group ID and direct user resource names such as
-    /// `users/alice`. An empty slice creates an empty group. An existing group
-    /// is a conflict and its membership is never modified.
-    ///
-    /// # Errors
-    ///
-    /// This operation has no request ID, automatic replay, or legacy fallback.
-    /// If the result is unknown, check the group before trying again.
-    pub async fn create_v5_group(
-        &self,
-        group_id: &str,
-        members: &[String],
-    ) -> Result<AdminV5Group> {
-        fn valid_id(id: &str, max_bytes: usize) -> bool {
-            id.len() <= max_bytes
-                && !matches!(id, "" | "." | "..")
-                && id.trim() == id
-                && !id.contains(['/', '\\'])
-                && !id.chars().any(char::is_control)
-        }
-        if !valid_id(group_id, 250) || group_id.chars().any(char::is_whitespace) {
-            return Err(Error::InvalidPath("Invalid CreateGroup group ID".into()));
-        }
-        if !members.iter().all(|member| {
-            member
-                .strip_prefix("users/")
-                .is_some_and(|id| valid_id(id, 255))
-        }) {
-            return Err(Error::InvalidPath(
-                "CreateGroup members must be direct users/<id> references".into(),
-            ));
-        }
-        let body = serde_json::to_vec(&CreateGroupV5Request { members })?;
-        if body.len() > 1024 * 1024 {
-            return Err(Error::InvalidPath(
-                "CreateGroup request exceeds 1 MiB".into(),
-            ));
-        }
-        let url = format!(
-            "{}/rustfs/admin/v5/groups?groupId={}",
-            self.endpoint,
-            urlencoding::encode(group_id)
-        );
-        let headers = self.request_headers(&body)?;
-        let signed = self
-            .sign_request(&Method::POST, &url, &headers, &body)
-            .await?;
-        let unknown = || {
-            Error::General(
-                "CreateGroup outcome is unknown. Check the group before trying again.".into(),
-            )
-        };
-        // A streaming body cannot be cloned for a transport-level retry.
-        let body = http_body_util::Full::new(Bytes::from(body));
-        let response = self
-            .http_client
-            .post(url)
-            .headers(signed)
-            .body(reqwest::Body::wrap(body))
-            .send()
-            .await
-            .map_err(|_| unknown())?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            return Err(match status {
-                StatusCode::CONFLICT => Error::Conflict("Group already exists".into()),
-                StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => {
-                    Error::Auth("Permission denied for CreateGroup".into())
-                }
-                StatusCode::BAD_REQUEST => Error::InvalidPath("Invalid CreateGroup request".into()),
-                StatusCode::NOT_FOUND => Error::NotFound("CreateGroup resource not found".into()),
-                StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
-                    Error::UnsupportedFeature("Server does not support v5 CreateGroup".into())
-                }
-                _ => unknown(),
-            });
-        }
-        let bytes = read_bounded_response_body(response, 64 * 1024, "CreateGroup")
-            .await
-            .map_err(|_| unknown())?;
-        let group: AdminV5Group = serde_json::from_slice(&bytes).map_err(|_| unknown())?;
-        if group.name != format!("groups/{group_id}") || group.status != "ENABLED" {
-            return Err(unknown());
-        }
-        Ok(group)
     }
 
     /// Read a bucket's hourly rules and revision, including an empty configuration.
@@ -6442,6 +6342,7 @@ impl ReplicationInspectionApi for AdminClient {
 
 #[cfg(test)]
 mod tests {
+    mod groups_v5_tests;
     mod kms_tests;
     mod recovery_tests;
     use super::*;
