@@ -1228,3 +1228,15 @@ async fn receipt_bound_mrf_action_is_not_replayed_after_a_transport_fault() {
         assert_eq!(result["error"]["automatic_retry"], false);
     }
 }
+
+#[tokio::test]
+async fn legacy_account_enrollment_sends_only_one_signed_post_on_transport_failure() {
+    for fault in [RecoveryFault::RefusedStream, RecoveryFault::LostResponse] {
+        let server = RecoveryFaultServer::start(fault, "/rustfs/admin/v3/account/mfa/enroll").await;
+        let output = server
+            .run(&["admin", "account", "mfa", "enroll", "local"], true)
+            .await;
+        assert!(!output.status.success());
+        assert_eq!(server.finish().await, vec![json!({})]);
+    }
+}

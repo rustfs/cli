@@ -7,6 +7,8 @@
 #![cfg(not(windows))]
 
 mod admin_support;
+#[path = "admin_account/v5.rs"]
+mod v5;
 
 use std::fs;
 use std::process::Command;

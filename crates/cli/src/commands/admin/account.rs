@@ -11,12 +11,14 @@
 //! only when the output is human-readable, the same values may be prompted for
 //! instead.
 
+mod v5;
+
 use std::path::PathBuf;
 
 use clap::Subcommand;
 use serde::Serialize;
 
-use super::get_admin_client;
+use super::{get_admin_alias, get_admin_client};
 use crate::exit_code::ExitCode;
 use crate::output::{Formatter, qr};
 use crate::private_file::write_private_file;
@@ -26,6 +28,7 @@ use rc_core::admin::{
     MfaStatus, RecoveryCodes, SecretValue,
 };
 use rc_core::{Error, Result};
+use rc_s3::AdminClient;
 
 const PASSWD_AFTER_HELP: &str = "\
 Examples:
@@ -43,6 +46,12 @@ Examples:
 Note: `rc` signs requests with the alias access key, which two-factor
 authentication does not gate. The second factor guards interactive console
 logins, so enabling it never breaks a script.";
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
+enum AccountVersion {
+    V3,
+    V5,
+}
 
 /// Self-service account subcommands
 #[derive(Subcommand, Debug)]
@@ -67,6 +76,10 @@ pub struct InfoArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct PasswdArgs {
+    /// Use the selected API only. v5 requires the advertised account method.
+    #[arg(long, value_enum, default_value = "v3")]
+    api_version: AccountVersion,
+
     /// Alias name of the server
     pub alias: String,
 
@@ -115,16 +128,41 @@ pub struct MfaStatusArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct MfaEnrollArgs {
+    /// Use the selected API only. v5 requires the advertised account method.
+    #[arg(long, value_enum, default_value = "v3")]
+    api_version: AccountVersion,
+
     /// Alias name of the server
     pub alias: String,
 
     /// Do not render the QR code; print only the setup key and URI
     #[arg(long)]
     pub no_qr: bool,
+
+    /// Replace an active v5 factor using its code from this environment variable
+    #[arg(long, value_name = "NAME")]
+    pub code_from_env: Option<String>,
+
+    /// Current account password for replacement, from this environment variable
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "code_from_env",
+        conflicts_with = "password_file"
+    )]
+    pub password_from_env: Option<String>,
+
+    /// Current account password for replacement, from the first line of this file
+    #[arg(long, value_name = "PATH", requires = "code_from_env")]
+    pub password_file: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]
 pub struct MfaCodeArgs {
+    /// Use the selected API only. v5 requires the advertised account method.
+    #[arg(long, value_enum, default_value = "v3")]
+    api_version: AccountVersion,
+
     /// Alias name of the server
     pub alias: String,
 
@@ -143,6 +181,10 @@ pub struct MfaCodeArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct MfaDisableArgs {
+    /// Use the selected API only. v5 requires the advertised account method.
+    #[arg(long, value_enum, default_value = "v3")]
+    api_version: AccountVersion,
+
     /// Alias name of the server
     pub alias: String,
 
@@ -211,7 +253,7 @@ impl From<AccountInfo> for AccountInfoOutput {
 }
 
 #[derive(Serialize)]
-struct PasswordChangeOutput {
+struct PasswordChangeOutput<T> {
     success: bool,
     /// Absent when the identity could not be read.
     ///
@@ -219,7 +261,7 @@ struct PasswordChangeOutput {
     /// for an alias called `prod` reads as an access key and is not one.
     #[serde(skip_serializing_if = "Option::is_none")]
     access_key: Option<String>,
-    sessions_revoked: u32,
+    sessions_revoked: T,
     message: String,
 }
 
@@ -393,8 +435,15 @@ fn password_immutability_hint(info: &AccountInfo) -> &'static str {
     }
 }
 
+fn write_client(alias: &str, formatter: &Formatter) -> std::result::Result<AdminClient, ExitCode> {
+    let alias = get_admin_alias(alias, formatter)?;
+    // Disable protocol retries on both versions for single-use account proofs.
+    AdminClient::for_recovery_write(&alias)
+        .map_err(|e| fail(formatter, "Failed to create admin client", e))
+}
+
 async fn execute_passwd(args: PasswdArgs, formatter: &Formatter) -> ExitCode {
-    let client = match get_admin_client(&args.alias, formatter) {
+    let client = match write_client(&args.alias, formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
@@ -427,6 +476,10 @@ async fn execute_passwd(args: PasswdArgs, formatter: &Formatter) -> ExitCode {
         Ok(value) => SecretValue::new(value.to_string()),
         Err(error) => return usage_failure(formatter, error),
     };
+
+    if args.api_version == AccountVersion::V5 {
+        return v5::password(&client, &current, &new, formatter).await;
+    }
 
     match client.account_change_password(&current, &new).await {
         Ok(result) => {
@@ -534,12 +587,50 @@ async fn execute_mfa_status(args: MfaStatusArgs, formatter: &Formatter) -> ExitC
 }
 
 async fn execute_mfa_enroll(args: MfaEnrollArgs, formatter: &Formatter) -> ExitCode {
-    let client = match get_admin_client(&args.alias, formatter) {
+    let client = match write_client(&args.alias, formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
 
-    match client.account_mfa_enroll().await {
+    let result = match args.api_version {
+        AccountVersion::V3 if args.code_from_env.is_some() => {
+            return usage_failure(
+                formatter,
+                Error::InvalidPath("Replacement proofs require --api-version v5".into()),
+            );
+        }
+        AccountVersion::V3 => client.account_mfa_enroll().await,
+        AccountVersion::V5 => {
+            let proof = if let Some(name) = args.code_from_env {
+                let password = match SecretSource::resolve(
+                    args.password_from_env,
+                    args.password_file,
+                    false,
+                    "password",
+                )
+                .and_then(|source| source.load(""))
+                {
+                    Ok(value) => SecretValue::new(value.to_string()),
+                    Err(error) => return usage_failure(formatter, error),
+                };
+                let code = match resolve_code(None, Some(name), formatter) {
+                    Ok(value) => value,
+                    Err(exit) => return exit,
+                };
+                Some((code, password))
+            } else {
+                None
+            };
+            v5::run(
+                &client,
+                "EnrollAccountMfa",
+                client
+                    .enroll_v5_account_mfa(proof.as_ref().map(|(code, password)| (code, password))),
+            )
+            .await
+        }
+    };
+    match result {
         Ok(enrollment) => {
             if formatter.is_json() {
                 // Moved, not cloned: the branches are exclusive, and the
@@ -611,7 +702,7 @@ fn group_secret(secret: &str) -> String {
 }
 
 async fn execute_mfa_activate(args: MfaCodeArgs, formatter: &Formatter) -> ExitCode {
-    let client = match get_admin_client(&args.alias, formatter) {
+    let client = match write_client(&args.alias, formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
@@ -625,14 +716,25 @@ async fn execute_mfa_activate(args: MfaCodeArgs, formatter: &Formatter) -> ExitC
         Err(exit) => return exit,
     };
 
-    match client.account_mfa_activate(&code).await {
+    let result = match args.api_version {
+        AccountVersion::V3 => client.account_mfa_activate(&code).await,
+        AccountVersion::V5 => {
+            v5::run(
+                &client,
+                "ActivateAccountMfa",
+                client.activate_v5_account_mfa(&code),
+            )
+            .await
+        }
+    };
+    match result {
         Ok(codes) => emit_recovery_codes(codes, args.output_file, formatter, true),
         Err(error) => fail(formatter, "Failed to confirm the enrollment", error),
     }
 }
 
 async fn execute_mfa_recovery_codes(args: MfaCodeArgs, formatter: &Formatter) -> ExitCode {
-    let client = match get_admin_client(&args.alias, formatter) {
+    let client = match write_client(&args.alias, formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
@@ -646,14 +748,25 @@ async fn execute_mfa_recovery_codes(args: MfaCodeArgs, formatter: &Formatter) ->
         Err(exit) => return exit,
     };
 
-    match client.account_mfa_recovery_codes(&code).await {
+    let result = match args.api_version {
+        AccountVersion::V3 => client.account_mfa_recovery_codes(&code).await,
+        AccountVersion::V5 => {
+            v5::run(
+                &client,
+                "RegenerateMfaRecoveryCodes",
+                client.regenerate_v5_mfa_recovery_codes(&code),
+            )
+            .await
+        }
+    };
+    match result {
         Ok(codes) => emit_recovery_codes(codes, args.output_file, formatter, false),
         Err(error) => fail(formatter, "Failed to generate recovery codes", error),
     }
 }
 
 async fn execute_mfa_disable(args: MfaDisableArgs, formatter: &Formatter) -> ExitCode {
-    let client = match get_admin_client(&args.alias, formatter) {
+    let client = match write_client(&args.alias, formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
@@ -683,7 +796,18 @@ async fn execute_mfa_disable(args: MfaDisableArgs, formatter: &Formatter) -> Exi
         Err(error) => return usage_failure(formatter, error),
     };
 
-    match client.account_mfa_disable(&code, &password).await {
+    let result = match args.api_version {
+        AccountVersion::V3 => client.account_mfa_disable(&code, &password).await,
+        AccountVersion::V5 => {
+            v5::run(
+                &client,
+                "DisableAccountMfa",
+                client.disable_v5_account_mfa(&code, &password),
+            )
+            .await
+        }
+    };
+    match result {
         Ok(()) => {
             let message = "Two-factor authentication is off.".to_string();
             if formatter.is_json() {
