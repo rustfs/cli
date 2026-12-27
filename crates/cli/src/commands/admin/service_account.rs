@@ -334,11 +334,15 @@ async fn execute_create(mut args: CreateArgs, formatter: &Formatter) -> ExitCode
 
     match create_result {
         Ok(sa) => {
+            // A legacy server can echo the supplied secret or issue a different one.
+            let issued_secret = sa
+                .secret_key
+                .filter(|value| !value.is_empty() && value != secret.as_str());
             if formatter.is_json() {
                 let output = ServiceAccountCreateOutput {
                     success: true,
                     access_key: sa.access_key.clone(),
-                    secret_key: sa.secret_key.clone(),
+                    secret_key: issued_secret,
                     message: "Service account created successfully".to_string(),
                 };
                 formatter.json(&output);
@@ -346,7 +350,7 @@ async fn execute_create(mut args: CreateArgs, formatter: &Formatter) -> ExitCode
                 let styled_key = formatter.style_name(&sa.access_key);
                 formatter.success("Service account created successfully.");
                 formatter.println(&format!("Access Key: {styled_key}"));
-                if let Some(secret) = &sa.secret_key {
+                if let Some(secret) = &issued_secret {
                     formatter.println(&format!("Secret Key: {secret}"));
                     formatter.println("");
                     formatter

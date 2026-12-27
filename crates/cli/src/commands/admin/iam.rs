@@ -4,20 +4,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
 use rc_core::admin::{
     IamArchiveApi, IamArchiveImportResult, IamArchiveInventory, MAX_IAM_ARCHIVE_BYTES,
 };
 use rc_core::{Error, Result};
+use rc_s3::AdminClient;
 use serde::Serialize;
 use serde_json::Value;
 use zeroize::Zeroizing;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use super::get_admin_client;
+use super::get_admin_alias;
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
 
@@ -176,8 +176,15 @@ pub async fn execute(command: IamCommands, formatter: &Formatter) -> ExitCode {
     }
 }
 
+fn archive_client(name: &str, formatter: &Formatter) -> std::result::Result<AdminClient, ExitCode> {
+    let alias = get_admin_alias(name, formatter)?;
+    // Both archive operations need an explicit new invocation after an ambiguous outcome,
+    // including a transport-level HTTP/2 reset.
+    AdminClient::for_recovery_write(&alias).map_err(|error| emit_error(&error, formatter))
+}
+
 async fn execute_export(args: ExportArgs, formatter: &Formatter) -> ExitCode {
-    let client = match get_admin_client(&args.alias, formatter) {
+    let client = match archive_client(&args.alias, formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
@@ -202,7 +209,12 @@ async fn execute_export_with_api(
             "IAM archive output already exists".to_string(),
         ));
     }
-    let raw = export_with_retry(api).await?;
+    let raw = tokio::select! {
+        result = api.export_iam_archive() => result?,
+        _ = tokio::signal::ctrl_c() => {
+            return Err(Error::Interrupted("IAM export cancelled".to_string()));
+        }
+    };
     let archive = canonicalize_archive(&raw)?;
     let bytes = archive.bytes.len();
     write_private_atomic(&args.file, &archive.bytes)?;
@@ -231,26 +243,6 @@ async fn execute_export_with_api(
     Ok(())
 }
 
-async fn export_with_retry(api: &dyn IamArchiveApi) -> Result<Vec<u8>> {
-    let mut attempt = 0_u8;
-    loop {
-        attempt += 1;
-        let result = tokio::select! {
-            result = api.export_iam_archive() => result,
-            _ = tokio::signal::ctrl_c() => {
-                return Err(Error::Interrupted("IAM export cancelled".to_string()));
-            }
-        };
-        match result {
-            Ok(archive) => return Ok(archive),
-            Err(Error::Network(_)) if attempt < 3 => {
-                tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt))).await;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 async fn execute_import(args: ImportArgs, formatter: &Formatter) -> ExitCode {
     if !args.dry_run && !args.yes {
         return emit_error(
@@ -263,7 +255,7 @@ async fn execute_import(args: ImportArgs, formatter: &Formatter) -> ExitCode {
             Ok(archive) => archive,
             Err(error) => return emit_error(&error, formatter),
         };
-    let client = match get_admin_client(&args.alias, formatter) {
+    let client = match archive_client(&args.alias, formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
@@ -835,17 +827,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_retries_read_only_failures() {
+    async fn export_requires_an_explicit_second_invocation_after_a_network_error() {
         let api = MockApi {
             exports: AtomicUsize::new(0),
             import_calls: AtomicUsize::new(0),
             archive: legacy_archive("secret"),
             conflicts: IamArchiveInventory::default(),
             result: IamArchiveImportResult::default(),
-            fail_exports: 2,
+            fail_exports: 1,
         };
-        assert!(export_with_retry(&api).await.is_ok());
-        assert_eq!(api.exports.load(Ordering::SeqCst), 3);
+        let dir = tempfile::tempdir().expect("archive directory");
+        let args = || ExportArgs {
+            alias: "test".into(),
+            file: dir.path().join("export.zip"),
+        };
+        let formatter = Formatter::new(crate::output::OutputConfig::default());
+        assert!(matches!(
+            execute_export_with_api(args(), &api, &formatter).await,
+            Err(Error::Network(_))
+        ));
+        assert_eq!(api.exports.load(Ordering::SeqCst), 1);
+        assert!(!args().file.exists());
+        execute_export_with_api(args(), &api, &formatter)
+            .await
+            .expect("manual export");
+        assert_eq!(api.exports.load(Ordering::SeqCst), 2);
+        assert!(args().file.is_file());
     }
 
     #[tokio::test]

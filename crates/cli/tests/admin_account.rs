@@ -528,6 +528,10 @@ fn user_add_reads_secret_from_environment() {
     let body: serde_json::Value =
         serde_json::from_slice(&request.body).expect("add-user body should be JSON");
     assert_eq!(body["secretKey"], "env-secret-value");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("env-secret-value"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("env-secret-value"));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON output");
+    assert!(result.get("secret_key").is_none());
     handle.join().expect("admin test server finished");
 }
 

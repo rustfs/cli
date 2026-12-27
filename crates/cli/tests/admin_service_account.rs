@@ -44,6 +44,41 @@ fn service_account_create_accepts_inline_policy_json() {
         .expect("captured admin request");
     assert_eq!(request.method, "PUT");
     assert_eq!(request.target, "/rustfs/admin/v3/add-service-accounts");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("service-secret"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("service-secret"));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON output");
+    assert!(result.get("secret_key").is_none());
+    handle.join().expect("admin test server finished");
+}
+
+#[test]
+fn service_account_create_masks_a_supplied_secret_in_text() {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+    let (endpoint, receiver, handle) = start_admin_test_server(
+        r#"{"credentials":{"accessKey":"service-key","secretKey":"service-secret"}}"#,
+    );
+    let output = Command::new(rc_binary())
+        .args([
+            "admin",
+            "service-account",
+            "create",
+            "myalias",
+            "service-key",
+            "--secret-from-env",
+            "SERVICE_ACCOUNT_SECRET",
+        ])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
+        .env("SERVICE_ACCOUNT_SECRET", "service-secret")
+        .output()
+        .expect("run rc command");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("service-key"));
+    assert!(!stdout.contains("service-secret"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("service-secret"));
+    assert_eq!(receiver.recv().expect("create account").method, "PUT");
     handle.join().expect("admin test server finished");
 }
 
@@ -280,6 +315,10 @@ fn service_account_create_reads_secret_from_environment() {
         serde_json::from_slice(&request.body).expect("create body should be JSON");
     assert_eq!(body["accessKey"], "service-key");
     assert_eq!(body["secretKey"], "create-env-secret");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("create-env-secret"));
+    assert_eq!(stdout.matches("service-secret").count(), 1);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("service-secret"));
     handle.join().expect("admin test server finished");
 }
 

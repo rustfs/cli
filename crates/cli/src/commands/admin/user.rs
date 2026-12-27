@@ -512,7 +512,7 @@ async fn execute_add(mut args: AddArgs, formatter: &Formatter) -> ExitCode {
                     success: true,
                     access_key: user.access_key.clone(),
                     message: format!("User '{}' created successfully", user.access_key),
-                    secret_key: user.secret_key,
+                    secret_key: None,
                 };
                 formatter.json(&output);
             } else {

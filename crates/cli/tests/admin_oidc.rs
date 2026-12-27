@@ -31,6 +31,8 @@ const PROVIDERS: &str = r#"{
     "claim_prefix":"",
     "role_policy":"",
     "groups_claim":"groups",
+    "allowed_groups":["ops","developers"],
+    "allowed_groups_claim":"groups_direct",
     "roles_claim":"roles",
     "email_claim":"email",
     "username_claim":"preferred_username",
@@ -337,6 +339,8 @@ fn oidc_set_creates_a_complete_provider_after_preflight() {
     assert_eq!(body["client_id"], "rustfs-console");
     assert_eq!(body["scopes"][0], "openid");
     assert!(body.get("provider_id").is_none());
+    assert!(body.get("allowed_groups").is_none());
+    assert!(body.get("allowed_groups_claim").is_none());
     assert!(body.get("client_secret").is_none());
     handle.join().expect("server");
 }
@@ -372,8 +376,16 @@ fn oidc_set_preserves_omitted_fields_and_secret() {
     assert_eq!(value["data"]["changes"].as_array().map(Vec::len), Some(1));
 
     let _get = receiver.recv().expect("GET");
-    let _validate = receiver.recv().expect("validate");
+    let validate = receiver.recv().expect("validate");
     let put = receiver.recv().expect("PUT");
+    for payload in [&validate.body, &put.body] {
+        let body: Value = serde_json::from_slice(payload).expect("provider JSON");
+        assert_eq!(
+            body["allowed_groups"],
+            serde_json::json!(["ops", "developers"])
+        );
+        assert_eq!(body["allowed_groups_claim"], "groups_direct");
+    }
     let body: Value = serde_json::from_slice(&put.body).expect("PUT JSON");
     assert_eq!(body["display_name"], "Updated Corporate");
     assert_eq!(body["config_url"], "https://idp.example");
