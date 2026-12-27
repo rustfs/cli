@@ -1,6 +1,8 @@
 #![cfg(not(windows))]
 
 mod admin_support;
+#[path = "admin_config/v5.rs"]
+mod v5;
 
 use std::process::Command;
 use std::time::Duration;

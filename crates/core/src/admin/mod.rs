@@ -59,8 +59,8 @@ pub use cluster::{
 pub use configuration::{
     ConfigApi, ConfigChange, ConfigDiff, ConfigDocument, ConfigHelp, ConfigHelpEntry,
     ConfigHistoryEntry, ConfigMutationResult, ModuleSwitches, config_document_fields,
-    config_import_diff, config_mutation_diff, redact_config_document, validate_config_directive,
-    validate_config_import,
+    config_import_diff, config_mutation_diff, is_sensitive_key as is_sensitive_config_key,
+    redact_config_document, validate_config_directive, validate_config_import,
 };
 pub use diagnostics::{
     ClientDevnullRequest, ClientDevnullResult, ClusterComponentSnapshot, ClusterComponentSnapshots,

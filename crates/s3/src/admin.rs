@@ -3,6 +3,11 @@
 //! This module provides the AdminClient that implements the AdminApi trait
 //! using HTTP requests with AWS SigV4 signing.
 
+mod config_v5;
+pub use config_v5::{
+    AdminV5ConfigField, AdminV5ConfigRevision, AdminV5ConfigRevisions, AdminV5ConfigSchema,
+    AdminV5ConfigSection, AdminV5ConfigWrite,
+};
 mod delete_residue;
 mod diagnostics;
 mod groups_v5;
@@ -6378,6 +6383,7 @@ impl ReplicationInspectionApi for AdminClient {
 
 #[cfg(test)]
 mod tests {
+    mod config_v5_tests;
     mod groups_v5_tests;
     mod kms_tests;
     mod recovery_tests;

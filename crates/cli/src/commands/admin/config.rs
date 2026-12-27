@@ -1,6 +1,8 @@
 //! RustFS server configuration commands with client-side preflight planning.
 
-use clap::{Args, Subcommand};
+mod v5;
+
+use clap::{Args, Subcommand, ValueEnum};
 use rc_core::Error;
 use rc_core::admin::{
     ConfigApi, ConfigDiff, ConfigDocument, ConfigHistoryEntry, ModuleSwitches,
@@ -18,6 +20,12 @@ use super::get_admin_client;
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
 use crate::private_file::write_private_file;
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum ConfigVersion {
+    V3,
+    V5,
+}
 
 #[derive(Subcommand, Debug)]
 #[command(disable_help_subcommand = true)]
@@ -45,12 +53,18 @@ pub enum ConfigCommands {
 
 #[derive(Args, Debug)]
 pub struct GetArgs {
+    /// Use v5 for the persisted section only, without environment overrides
+    #[arg(long, value_enum, default_value = "v3")]
+    api_version: ConfigVersion,
     pub alias: String,
     pub selector: String,
 }
 
 #[derive(Args, Debug)]
 pub struct SetArgs {
+    /// Use v5 for a conditional update of a supported section
+    #[arg(long, value_enum, default_value = "v3")]
+    api_version: ConfigVersion,
     pub alias: String,
     pub scope: String,
     /// Assignments as KEY=VALUE or KEY=@PATH for protected value-file input
@@ -62,6 +76,9 @@ pub struct SetArgs {
 
 #[derive(Args, Debug)]
 pub struct DeleteArgs {
+    /// Use v5 to reset specified keys to their server defaults
+    #[arg(long, value_enum, default_value = "v3")]
+    api_version: ConfigVersion,
     pub alias: String,
     pub scope: String,
     pub keys: Vec<String>,
@@ -71,6 +88,9 @@ pub struct DeleteArgs {
 
 #[derive(Args, Debug)]
 pub struct HelpArgs {
+    /// Use v5 to inspect the field schema of one subsystem
+    #[arg(long, value_enum, default_value = "v3")]
+    api_version: ConfigVersion,
     pub alias: String,
     pub subsystem: Option<String>,
     pub key: Option<String>,
@@ -80,6 +100,9 @@ pub struct HelpArgs {
 
 #[derive(Args, Debug)]
 pub struct HistoryArgs {
+    /// Use v5 to list revision references without historical values
+    #[arg(long, value_enum, default_value = "v3")]
+    api_version: ConfigVersion,
     pub alias: String,
     #[arg(long, default_value_t = 10, value_parser = parse_positive_usize)]
     pub count: usize,
@@ -258,7 +281,44 @@ pub async fn execute(command: ConfigCommands, formatter: &Formatter) -> ExitCode
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_with_api(command, &client, formatter).await
+    let result = match command {
+        ConfigCommands::Get(args) if args.api_version == ConfigVersion::V5 => {
+            v5::get(args, &client, formatter).await
+        }
+        ConfigCommands::Help(args) if args.api_version == ConfigVersion::V5 => {
+            v5::help(args, &client, formatter).await
+        }
+        ConfigCommands::History(args) if args.api_version == ConfigVersion::V5 => {
+            v5::history(args, &client, formatter).await
+        }
+        ConfigCommands::Set(args) if args.api_version == ConfigVersion::V5 => {
+            v5::change(
+                &client,
+                &args.scope,
+                &args.assignments,
+                false,
+                args.dry_run,
+                formatter,
+            )
+            .await
+        }
+        ConfigCommands::Delete(args) if args.api_version == ConfigVersion::V5 => {
+            v5::change(
+                &client,
+                &args.scope,
+                &args.keys,
+                true,
+                args.dry_run,
+                formatter,
+            )
+            .await
+        }
+        legacy => return execute_with_api(legacy, &client, formatter).await,
+    };
+    result.map_or_else(
+        |error| emit_error(&error, formatter),
+        |()| ExitCode::Success,
+    )
 }
 
 impl ConfigCommands {
@@ -1041,6 +1101,7 @@ mod tests {
         let api = test_api();
         let code = execute_with_api(
             ConfigCommands::Set(SetArgs {
+                api_version: ConfigVersion::V3,
                 alias: "local".to_string(),
                 scope: "scanner".to_string(),
                 assignments: vec!["speed=fast".to_string()],
@@ -1059,6 +1120,7 @@ mod tests {
         let api = test_api();
         let code = execute_with_api(
             ConfigCommands::Set(SetArgs {
+                api_version: ConfigVersion::V3,
                 alias: "local".to_string(),
                 scope: "scanner".to_string(),
                 assignments: vec!["speed=fast".to_string()],
@@ -1077,6 +1139,7 @@ mod tests {
         let api = test_api();
         let code = execute_with_api(
             ConfigCommands::Set(SetArgs {
+                api_version: ConfigVersion::V3,
                 alias: "local".to_string(),
                 scope: "scanner".to_string(),
                 assignments: vec!["speed".to_string()],
@@ -1095,6 +1158,7 @@ mod tests {
         let api = test_api();
         let success = execute_with_api(
             ConfigCommands::Delete(DeleteArgs {
+                api_version: ConfigVersion::V3,
                 alias: "local".to_string(),
                 scope: "scanner".to_string(),
                 keys: vec!["speed".to_string()],
@@ -1106,6 +1170,7 @@ mod tests {
         .await;
         let invalid = execute_with_api(
             ConfigCommands::Delete(DeleteArgs {
+                api_version: ConfigVersion::V3,
                 alias: "local".to_string(),
                 scope: ":bad".to_string(),
                 keys: Vec::new(),
@@ -1319,6 +1384,7 @@ mod tests {
 
         let code = execute_with_api(
             ConfigCommands::Set(SetArgs {
+                api_version: ConfigVersion::V3,
                 alias: "local".to_string(),
                 scope: "scanner".to_string(),
                 assignments: vec!["future_key=value".to_string()],

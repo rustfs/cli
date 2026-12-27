@@ -255,7 +255,8 @@ fn has_sensitive_keyword(key: &str) -> bool {
         || key.split('_').any(|part| part == "credential")
 }
 
-fn is_sensitive_key(key: &str) -> bool {
+/// Apply the same local redaction rules to structured and text configuration.
+pub fn is_sensitive_key(key: &str) -> bool {
     let key = key.trim().to_ascii_lowercase().replace(['-', '.'], "_");
     has_sensitive_keyword(&key) || SENSITIVE_FIELD_NAMES.contains(&key.as_str())
 }
