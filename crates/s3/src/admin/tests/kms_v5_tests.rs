@@ -312,16 +312,19 @@ async fn kms_list_keys_encodes_pagination_and_normalizes_key_info() {
 
 #[tokio::test]
 async fn kms_describe_key_encodes_path_segment() {
-    let (ep, rx, h) = start_admin_owned_test_server(
-        "200 OK",
-        "application/json",
-        KEY.replace("key-123", "archive%2Fkey%20one"),
-    );
+    let (ep, rx, h) = start_admin_sequence_server(vec![
+        ("200 OK", V5_CAPS),
+        ("200 OK", &KEY.replace("key-123", "archive%2Fkey%20one")),
+    ]);
     let v = admin_client_for_endpoint(&ep)
         .v5_kms_key(Some("archive/key one"), false)
         .await
         .unwrap();
     assert_eq!(v["name"], "kmsKeys/archive%2Fkey%20one");
+    assert_eq!(
+        rx.recv().unwrap().target,
+        "/rustfs/admin/v5/apiCapabilities"
+    );
     assert_eq!(
         rx.recv().unwrap().target,
         "/rustfs/admin/v5/kmsKeys/archive%2Fkey%20one"
@@ -410,6 +413,7 @@ async fn kms_default_key_accepts_bare_key_id_slash_provider_ids_and_optional_res
         let (ep, rx, h) = start_admin_sequence_server(vec![
             ("200 OK", kms_body),
             ("200 OK", kms_body),
+            ("200 OK", V5_CAPS),
             ("200 OK", key_body),
         ]);
         let client = admin_client_for_endpoint(&ep);
@@ -418,6 +422,10 @@ async fn kms_default_key_accepts_bare_key_id_slash_provider_ids_and_optional_res
         assert_eq!(key["name"], format!("kmsKeys/{encoded_id}"));
         assert_eq!(rx.recv().unwrap().target, "/rustfs/admin/v5/kms");
         assert_eq!(rx.recv().unwrap().target, "/rustfs/admin/v5/kms");
+        assert_eq!(
+            rx.recv().unwrap().target,
+            "/rustfs/admin/v5/apiCapabilities"
+        );
         assert_eq!(
             rx.recv().unwrap().target,
             format!("/rustfs/admin/v5/kmsKeys/{encoded_id}")
@@ -471,12 +479,17 @@ async fn kms_published_default_key_preserves_literal_resource_prefix() {
         let key = json!({"name":key_name,"state":"ENABLED","etag":"\"three\""});
         let (endpoint, requests, server) = start_admin_sequence_server(vec![
             ("200 OK", &response.to_string()),
+            ("200 OK", V5_CAPS),
             ("200 OK", &key.to_string()),
         ]);
         let result = admin_client_for_endpoint(&endpoint)
             .v5_kms_key(None, false)
             .await;
         assert_eq!(requests.recv().unwrap().target, "/rustfs/admin/v5/kms");
+        assert_eq!(
+            requests.recv().unwrap().target,
+            "/rustfs/admin/v5/apiCapabilities"
+        );
         assert_eq!(
             requests
                 .recv_timeout(std::time::Duration::from_secs(3))

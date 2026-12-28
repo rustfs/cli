@@ -77,11 +77,12 @@ impl AdminClient {
         let size = bytes.len().to_string();
         let digest = Self::sha256_hash(&bytes);
         let binding = json!({"purpose":purpose,"target":target,"sizeBytes":size,"sha256":digest});
+        let request_id = Uuid::new_v4().to_string();
         let v = self
             .v5(
                 Method::POST,
                 "uploads",
-                &[("requestId", &Uuid::new_v4().to_string())],
+                &[("requestId", &request_id)],
                 Some(binding),
             )
             .await?;
@@ -92,6 +93,7 @@ impl AdminClient {
             || v["sha256"] != digest
             || v["sizeBytes"] != size
             || v["state"] != "PENDING"
+            || (purpose == "KMS_RESTORE" && name != format!("uploads/kms-restore-{request_id}"))
         {
             return Err(bad());
         }

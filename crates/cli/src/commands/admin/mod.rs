@@ -776,17 +776,26 @@ mod tests {
             _ => panic!("Unexpected KMS restore dry-run command"),
         }
 
-        assert!(
-            TestCli::try_parse_from([
-                "rc",
-                "kms",
-                "restore",
-                "abort",
-                "local",
-                "--confirm-target-key-dir",
-                "/var/lib/kms"
-            ])
-            .is_err()
+        assert!(TestCli::try_parse_from(["rc", "kms", "restore", "abort", "local"]).is_err());
+        let local_abort = TestCli::parse_from([
+            "rc",
+            "kms",
+            "restore",
+            "abort",
+            "local",
+            "--confirm-target-key-dir",
+            "/var/lib/kms",
+        ]);
+        let AdminCommands::Kms(kms::KmsCommands::Restore(args)) = local_abort.command else {
+            panic!("Expected local restore abort")
+        };
+        let Some(kms::KmsRestoreCommands::Abort(local)) = args.command else {
+            panic!("Expected directory confirmation")
+        };
+        assert!(local.operation.is_none());
+        assert_eq!(
+            local.confirm_target_key_dir.as_deref(),
+            Some("/var/lib/kms")
         );
         let restore_abort = TestCli::parse_from([
             "rc",

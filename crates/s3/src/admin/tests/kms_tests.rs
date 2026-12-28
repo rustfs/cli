@@ -92,6 +92,7 @@ async fn kms_list_describe_and_delete_surface_unreadable_keys_impact_and_confirm
             "200 OK",
             r#"{"kmsKeys":[],"unreadableKeyIds":["damaged-key-1","damaged-key-2"],"nextPageToken":"next"}"#,
         ),
+        ("200 OK", V5_CAPS),
         (
             "200 OK",
             r#"{"name":"kmsKeys/arn%3Aaws%3Akms%3Aus-east-1%3A111%3Akey%2F1","state":"ENABLED","impact":{"completeness":"exact","references":[{"kind":"bucket"}]}}"#,
@@ -123,6 +124,7 @@ async fn kms_list_describe_and_delete_surface_unreadable_keys_impact_and_confirm
         .unwrap();
     assert_eq!(result, json!({}));
     signed(&rx, "GET", "kmsKeys?pageSize=50&pageToken=current%2Ft");
+    signed(&rx, "GET", "apiCapabilities");
     signed(
         &rx,
         "GET",
@@ -242,9 +244,12 @@ async fn kms_backup_restore_and_rekey_routes_redact_secrets_and_classify_errors(
         ),
         (
             "200 OK",
-            r#"{"name":"operations/create-kms-restore-11111111-1111-4111-8111-111111111111","done":true,"response":{"name":"kmsRestores/11111111-1111-4111-8111-111111111111","progress":{"state":"INCOMPLETE"},"etag":"\"v2\""}}"#,
+            r#"{"name":"operations/create-kms-restore-11111111-1111-4111-8111-111111111111","done":true,"metadata":{"state":"PARTIAL","target":"kmsRestores/11111111-1111-4111-8111-111111111111"},"response":{"name":"kmsRestores/11111111-1111-4111-8111-111111111111","progress":{"state":"INCOMPLETE"},"etag":"\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""}}"#,
         ),
-        ("200 OK", r#"{"accepted":true}"#),
+        (
+            "200 OK",
+            r#"{"name":"kmsRestores/11111111-1111-4111-8111-111111111111","progress":{"state":"CANCELED"},"etag":"\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\""}"#,
+        ),
         (
             "200 OK",
             r#"{"name":"operations/rekey-kms-11111111-1111-4111-8111-111111111111","done":false}"#,
@@ -283,13 +288,13 @@ async fn kms_backup_restore_and_rekey_routes_redact_secrets_and_classify_errors(
         confirm_backup_id: "bundle-1".into(),
         confirm_conflict_policy: KmsRestoreConflictPolicy::RestoreIntoEmptyTarget,
     };
-    assert_eq!(
-        client
-            .v5_kms_restore(UPLOAD, None, Some(&apply))
-            .await
-            .unwrap()["done"],
-        false
-    );
+    // A pending response from a different restore cannot confirm this write.
+    let lost = client
+        .v5_kms_restore(UPLOAD, None, Some(&apply))
+        .await
+        .unwrap_err();
+    assert!(matches!(lost, Error::Network(ref message)
+        if message.contains("operations/create-kms-restore-") && !message.contains(UPLOAD)));
     let abort = KmsRestoreAbortRequest {
         confirm_target_key_dir: "/var/lib/kms".into(),
     };
@@ -300,8 +305,8 @@ async fn kms_backup_restore_and_rekey_routes_redact_secrets_and_classify_errors(
                 &abort
             )
             .await
-            .unwrap()["accepted"],
-        true
+            .unwrap()["progress"]["state"],
+        "CANCELED"
     );
     let rekey = KmsRekeyStartRequest {
         buckets: vec!["bucket-a".into()],
@@ -349,7 +354,7 @@ async fn kms_backup_restore_and_rekey_routes_redact_secrets_and_classify_errors(
             "POST",
             "kmsRestores/11111111-1111-4111-8111-111111111111:abort"
         ),
-        json!({"etag":"\"v2\"","confirmTargetKeyDir":"/var/lib/kms"})
+        json!({"etag":"\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"","confirmTargetKeyDir":"/var/lib/kms"})
     );
     assert_eq!(
         signed(&rx, "POST", "kms:rekey"),

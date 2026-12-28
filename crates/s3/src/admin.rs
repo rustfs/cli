@@ -113,6 +113,13 @@ pub struct AdminV5Capabilities {
     pub features: Vec<String>,
 }
 
+fn valid_capability_names(names: &[String]) -> bool {
+    let mut unique = std::collections::HashSet::new();
+    names
+        .iter()
+        .all(|name| !name.is_empty() && name.trim() == name && unique.insert(name))
+}
+
 /// Views supported for a specific Admin v5 method.
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AdminV5SupportedViews {
@@ -122,7 +129,7 @@ pub struct AdminV5SupportedViews {
 
 const MAX_CONFIG_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-fn admin_signing_uri(url: &str, management_proxy_prefix: &str) -> Result<http::Uri> {
+fn checked_admin_uri(url: &str) -> Result<http::Uri> {
     let uri: http::Uri = url
         .parse()
         .map_err(|_| Error::Auth("Invalid Admin signing URI".to_string()))?;
@@ -134,9 +141,16 @@ fn admin_signing_uri(url: &str, management_proxy_prefix: &str) -> Result<http::U
         ));
     }
 
-    // MinIO signs EncodePath(URL.Path): decode the wire path once, then encode
-    // non-S3-safe bytes while retaining slashes. Never clean dot segments or
-    // decode a literal %2F twice. This URI is only for signing, not transport.
+    Ok(uri)
+}
+
+fn admin_signing_uri(
+    uri: http::Uri,
+    management_proxy_prefix: &str,
+    strict_segments: bool,
+) -> Result<http::Uri> {
+    // Decode once. Strict servers distinguish an encoded slash inside a
+    // segment from a separator. The transport still uses the original URL.
     let signing_path = uri
         .path()
         .strip_prefix(management_proxy_prefix)
@@ -144,8 +158,19 @@ fn admin_signing_uri(url: &str, management_proxy_prefix: &str) -> Result<http::U
         .ok_or_else(|| {
             Error::InvalidPath("Admin request is outside the configured proxy prefix".to_string())
         })?;
-    let decoded = urlencoding::decode_binary(signing_path.as_bytes());
-    let mut path_and_query = urlencoding::encode_binary(&decoded).replace("%2F", "/");
+    let mut path_and_query = if strict_segments {
+        signing_path
+            .split('/')
+            .map(|part| {
+                let decoded = urlencoding::decode_binary(part.as_bytes());
+                urlencoding::encode_binary(&decoded).into_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    } else {
+        let decoded = urlencoding::decode_binary(signing_path.as_bytes());
+        urlencoding::encode_binary(&decoded).replace("%2F", "/")
+    };
     if let Some(query) = uri.query() {
         path_and_query.push('?');
         path_and_query.push_str(query);
@@ -415,15 +440,32 @@ impl AdminClient {
     /// Returns transport, HTTP, or response validation errors without probing
     /// other endpoints or API versions.
     pub async fn get_v5_api_capabilities(&self) -> Result<AdminV5Capabilities> {
+        self.v5_capabilities_response()
+            .await
+            .map(|(_, document)| document)
+    }
+
+    async fn v5_capabilities_response(&self) -> Result<(StatusCode, AdminV5Capabilities)> {
         let url = format!("{}/rustfs/admin/v5/apiCapabilities", self.endpoint);
-        let capabilities: AdminV5Capabilities =
-            self.request_bounded_json_url(Method::GET, url).await?;
+        // This fixed route has no ambiguous segments. Sign it directly so
+        // discovering the path convention cannot trigger another discovery.
+        let headers = self.request_headers(&[])?;
+        let signed = self.sign_admin_request(
+            &Method::GET,
+            checked_admin_uri(&url)?,
+            &headers,
+            SignableBody::Bytes(&[]),
+            false,
+        )?;
+        let (status, capabilities): (_, AdminV5Capabilities) = self
+            .request_signed_bounded_json(Method::GET, url, signed)
+            .await?;
         if capabilities.name != "apiCapabilities" || capabilities.api_version != "v5" {
             return Err(Error::General(
                 "RustFS returned an invalid Admin v5 capability document".to_string(),
             ));
         }
-        Ok(capabilities)
+        Ok((status, capabilities))
     }
 
     /// Read a bucket's hourly rules and revision, including an empty configuration.
@@ -497,6 +539,58 @@ impl AdminClient {
         headers: &HeaderMap,
         signable_body: SignableBody<'_>,
     ) -> Result<HeaderMap> {
+        let uri = checked_admin_uri(url)?;
+        let path = uri
+            .path()
+            .strip_prefix(&self.management_proxy_prefix)
+            .unwrap_or_default();
+        let escaped = (path.starts_with("/rustfs/admin/v5/")
+            || path.starts_with("/rustfs/admin/media/v5/"))
+            && (path.contains("%2F") || path.contains("%2f"));
+        let strict_segments = if escaped {
+            let same_endpoint = url
+                .strip_prefix(&self.endpoint)
+                .is_some_and(|relative| relative.starts_with('/'));
+            if self.anonymous || !same_endpoint {
+                return Err(Error::Auth(
+                    "Admin v5 path discovery requires the authenticated management endpoint".into(),
+                ));
+            }
+            let (status, capabilities) =
+                self.v5_capabilities_response()
+                    .await
+                    .map_err(|error| match error {
+                        Error::Json(_) => {
+                            Error::General("Invalid Admin v5 path capabilities".into())
+                        }
+                        other => other,
+                    })?;
+            // An absent feature selects the default signature only when the
+            // server returned a complete, unambiguous capability document.
+            if status != StatusCode::OK
+                || !valid_capability_names(&capabilities.methods)
+                || !valid_capability_names(&capabilities.features)
+            {
+                return Err(Error::General("Invalid Admin v5 path capabilities".into()));
+            }
+            capabilities
+                .features
+                .iter()
+                .any(|feature| feature == "STRICT_PATH_SEGMENTS")
+        } else {
+            false
+        };
+        self.sign_admin_request(method, uri, headers, signable_body, strict_segments)
+    }
+
+    fn sign_admin_request(
+        &self,
+        method: &Method,
+        uri: http::Uri,
+        headers: &HeaderMap,
+        signable_body: SignableBody<'_>,
+        strict_segments: bool,
+    ) -> Result<HeaderMap> {
         if self.anonymous {
             return Ok(headers.clone());
         }
@@ -532,7 +626,7 @@ impl AdminClient {
 
         let signable_request = SignableRequest::new(
             method.as_str(),
-            admin_signing_uri(url, &self.management_proxy_prefix)?.to_string(),
+            admin_signing_uri(uri, &self.management_proxy_prefix, strict_segments)?.to_string(),
             header_pairs.into_iter(),
             signable_body,
         )
@@ -567,6 +661,17 @@ impl AdminClient {
     ) -> Result<T> {
         let headers = self.request_headers(&[])?;
         let signed_headers = self.sign_request(&method, &url, &headers, &[]).await?;
+        self.request_signed_bounded_json(method, url, signed_headers)
+            .await
+            .map(|(_, document)| document)
+    }
+
+    async fn request_signed_bounded_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: Method,
+        url: String,
+        signed_headers: HeaderMap,
+    ) -> Result<(StatusCode, T)> {
         let mut request_builder = self.http_client.request(method, &url);
         for (name, value) in signed_headers.iter() {
             request_builder = request_builder.header(name, value);
@@ -594,7 +699,7 @@ impl AdminClient {
                 },
             );
         }
-        serde_json::from_slice(&body).map_err(Error::Json)
+        Ok((status, serde_json::from_slice(&body)?))
     }
 
     pub(crate) async fn request_url<T: for<'de> Deserialize<'de>>(
@@ -3438,6 +3543,201 @@ mod tests {
         );
     }
 
+    const V5_CAPS: &str = r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[]}"#;
+    const V5_STRICT: &str = r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[],"features":["STRICT_PATH_SEGMENTS"]}"#;
+
+    fn captured_headers(request: &CapturedAdminRequest) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for line in request
+            .headers
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+        {
+            let (name, value) = line.split_once(':').unwrap();
+            headers.insert(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value.trim()).unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[tokio::test]
+    async fn test_admin_signing_negotiates_escaped_v5_segments_for_each_write() {
+        let (endpoint, requests, server) = start_admin_sequence_server(vec![
+            ("200 OK", V5_STRICT),
+            ("200 OK", "{}"),
+            ("200 OK", V5_CAPS),
+            ("200 OK", "{}"),
+        ]);
+        let alias = Alias::new("test", "http://127.0.0.1:1", "access", "secret");
+        let client = AdminClient::with_management_endpoint(
+            &alias,
+            Some(&format!("{endpoint}/gateway%20prefix")),
+        )
+        .unwrap();
+        let authority = endpoint.strip_prefix("http://").unwrap();
+        let wire = "kmsKeys/dir%2fkey%252F%20%2B%E7%94%B2:enable";
+        let query = "marker=one%2Ftwo%252F";
+        for canonical in [
+            "/rustfs/admin/v5/kmsKeys/dir%2Fkey%252F%20%2B%E7%94%B2%3Aenable",
+            "/rustfs/admin/v5/kmsKeys/dir/key%252F%20%2B%E7%94%B2%3Aenable",
+        ] {
+            let payload = serde_json::json!({"etag":"one"});
+            let result = client
+                .v5(
+                    Method::POST,
+                    wire,
+                    &[("marker", "one/two%2F")],
+                    Some(payload.clone()),
+                )
+                .await;
+            let probe = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(probe.method, "GET");
+            assert_eq!(
+                probe.target,
+                "/gateway%20prefix/rustfs/admin/v5/apiCapabilities"
+            );
+            assert!(probe.body.is_empty());
+            assert_minio_admin_signature(
+                &captured_headers(&probe),
+                "GET",
+                "/rustfs/admin/v5/apiCapabilities",
+                "",
+                b"",
+                authority,
+            );
+            result.unwrap();
+            let write = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(write.method, "POST");
+            assert_eq!(
+                write.target,
+                format!("/gateway%20prefix/rustfs/admin/v5/{wire}?{query}")
+            );
+            assert_eq!(write.body, serde_json::to_vec(&payload).unwrap());
+            assert_minio_admin_signature(
+                &captured_headers(&write),
+                "POST",
+                canonical,
+                query,
+                &write.body,
+                authority,
+            );
+        }
+        server.join().unwrap();
+        assert_eq!(requests.into_iter().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_admin_signing_rejects_failed_discovery_before_a_write() {
+        for (status, body) in [
+            ("403 Forbidden", "MUST_NOT_APPEAR"),
+            ("503 Service Unavailable", "MUST_NOT_APPEAR"),
+            (
+                "200 OK",
+                r#"{"name":"apiCapabilities","apiVersion":"v4","methods":[]}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[],"features":null}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[],"features":"MUST_NOT_APPEAR"}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"name":"other","apiVersion":"v5","methods":[]}"#,
+            ),
+        ] {
+            let (endpoint, requests, server) = start_admin_test_server(status, body);
+            let error = admin_client_for_endpoint(&endpoint)
+                .v5_post("kmsKeys/key%2Fa:disable", serde_json::json!({}))
+                .await
+                .unwrap_err();
+            assert!(!error.to_string().contains("MUST_NOT_APPEAR"));
+            server.join().unwrap();
+            let actual = requests.into_iter().collect::<Vec<_>>();
+            assert_eq!(actual.len(), 1);
+            assert_eq!(actual[0].method, "GET");
+            assert_eq!(actual[0].target, "/rustfs/admin/v5/apiCapabilities");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_signing_uses_one_identity_and_never_retries_a_denied_write() {
+        let (endpoint, requests, server) = start_admin_sequence_server(vec![
+            ("200 OK", V5_STRICT),
+            ("401 Unauthorized", "MUST_NOT_APPEAR"),
+        ]);
+        let mut client = admin_client_for_endpoint(&endpoint);
+        client.session_token = Some("session-test".into());
+        let result = client
+            .v5_post("kmsKeys/key%2Fa:rotate", serde_json::json!({}))
+            .await;
+        assert!(matches!(result, Err(Error::Auth(_))));
+        server.join().unwrap();
+        let sent = requests.into_iter().collect::<Vec<_>>();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].target, "/rustfs/admin/v5/apiCapabilities");
+        assert_eq!(sent[1].target, "/rustfs/admin/v5/kmsKeys/key%2Fa:rotate");
+        for request in sent {
+            let headers = captured_headers(&request);
+            assert_eq!(headers["x-amz-security-token"], "session-test");
+            assert!(
+                headers["authorization"]
+                    .to_str()
+                    .unwrap()
+                    .contains("Credential=access/")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_signing_refuses_anonymous_path_discovery() {
+        let client = anonymous_admin_client_for_endpoint("http://127.0.0.1:1");
+        let result = client
+            .v5_post("kmsKeys/key%2Fa:disable", serde_json::json!({}))
+            .await;
+        assert!(matches!(result, Err(Error::Auth(_))));
+    }
+
+    #[tokio::test]
+    async fn test_admin_signing_refuses_discovery_for_a_different_endpoint() {
+        let client = admin_client_for_endpoint("http://127.0.0.1:1");
+        let result = client
+            .sign_request(
+                &Method::POST,
+                "http://127.0.0.1:11/rustfs/admin/v5/kmsKeys/key%2Fa:disable",
+                &client.request_headers(&[]).unwrap(),
+                &[],
+            )
+            .await;
+        assert!(matches!(result, Err(Error::Auth(_))));
+    }
+
+    #[tokio::test]
+    async fn test_admin_signing_ignores_proxy_literal_percent_and_query_slashes() {
+        let (endpoint, requests, server) = start_admin_test_server("200 OK", "{}");
+        let result = admin_client_for_endpoint(&format!("{endpoint}/proxy%2Fprefix"))
+            .v5(
+                Method::GET,
+                "kmsKeys/literal%252F",
+                &[("marker", "a/b")],
+                None,
+            )
+            .await;
+        assert!(result.is_ok());
+        server.join().unwrap();
+        let sent = requests.into_iter().collect::<Vec<_>>();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].target,
+            "/proxy%2Fprefix/rustfs/admin/v5/kmsKeys/literal%252F?marker=a%2Fb"
+        );
+    }
+
     #[tokio::test]
     async fn test_admin_signing_preserves_minio_path_identity() {
         let endpoint = "http://127.0.0.1:9300";
@@ -3490,19 +3790,20 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_admin_signing_preserves_precomputed_payload_and_ipv6_authority() {
+    #[test]
+    fn test_admin_signing_preserves_precomputed_payload_and_ipv6_authority() {
         let client = admin_client_for_endpoint("http://[::1]:9300");
         let body = b"";
         let headers = client.request_headers(body).expect("request headers");
         let signed = client
-            .sign_request_with_body(
+            .sign_admin_request(
                 &Method::GET,
-                "http://[::1]:9300/rustfs/admin/v5/healJobs/bucket/dir%2Fkey",
+                checked_admin_uri("http://[::1]:9300/rustfs/admin/v5/healJobs/bucket/dir%2Fkey")
+                    .unwrap(),
                 &headers,
                 SignableBody::Precomputed(hex::encode(Sha256::digest(body))),
+                false,
             )
-            .await
             .expect("sign precomputed body");
         assert_minio_admin_signature(
             &signed,
@@ -3518,7 +3819,7 @@ mod tests {
     async fn test_admin_signing_rejects_transport_path_retargeting() {
         let client = admin_client_for_endpoint("http://127.0.0.1:9300");
         let headers = client.request_headers(b"").expect("request headers");
-        for suffix in [".", "..", "%2e", "%2e%2e", "dir/../key"] {
+        for suffix in [".", "..", "%2e", "%2e%2e", "dir/../key", "dir%2Fone/../key"] {
             let error = client
                 .sign_request(
                     &Method::POST,
@@ -4138,8 +4439,9 @@ mod tests {
         );
         assert_eq!(client.request_headers(&[]).unwrap()[HOST], "[::1]");
         let signing = admin_signing_uri(
-            &client.admin_url("/cluster?view=DETAIL"),
+            checked_admin_uri(&client.admin_url("/cluster?view=DETAIL")).unwrap(),
             &client.management_proxy_prefix,
+            false,
         )
         .unwrap();
         assert_eq!(signing.path(), "/rustfs/admin/v5/cluster");

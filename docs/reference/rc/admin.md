@@ -53,11 +53,11 @@ rc admin kms key <rotate|enable|disable> <ALIAS> <KEY_ID>
 rc admin kms key set-description <ALIAS> <KEY_ID> [<DESCRIPTION>|--description TEXT|--clear]
 rc admin kms key tag <ALIAS> <KEY_ID> [--tag KEY=VALUE]... [KEY=VALUE]...
 rc admin kms key untag <ALIAS> <KEY_ID> [--tag-key KEY]... [KEY]...
-rc admin kms backup status <ALIAS>
-rc admin kms backup create <ALIAS> [--backup-id BACKUP_ID]
-rc admin kms restore <ALIAS> <BUNDLE> [--observed-generation N] [--dry-run]
-rc admin kms restore <ALIAS> <BUNDLE> [--observed-generation N] [--execute] --confirm-backup-id <BACKUP_ID> --confirm-conflict-policy restore-into-empty-target
-rc admin kms restore abort <ALIAS> --operation <OPERATION> --confirm-target-key-dir <PATH>
+rc admin kms backup status <ALIAS> [--artifact]
+rc admin kms backup create <ALIAS> [--backup-id BACKUP_ID] [--artifact | --request-id UUID]
+rc admin kms restore <ALIAS> <BUNDLE> [--local] [--observed-generation N] [--dry-run]
+rc admin kms restore <ALIAS> <BUNDLE> [--local] [--observed-generation N] [--execute] --confirm-backup-id <BACKUP_ID> --confirm-conflict-policy restore-into-empty-target [--request-id UUID [--plan-id PLAN_ID]]
+rc admin kms restore abort <ALIAS> [--operation <OPERATION> | --request-id UUID] --confirm-target-key-dir <PATH>
 rc admin kms rekey start <ALIAS> [--bucket BUCKET]... [--prefix PREFIX]
 rc admin kms rekey <status|cancel> <ALIAS>
 rc admin heal <status|start|stop> <ALIAS> [OPTIONS]
@@ -567,12 +567,12 @@ KMS management uses RustFS Admin API v5. The paths below are relative to `/rustf
 | `rc admin kms stop <ALIAS> --yes` | Stop KMS after explicit confirmation. |
 | `rc admin kms roundtrip <ALIAS> <BUCKET> [--key-id KEY_ID] --yes` | Verify a real SSE-KMS object write/read cycle in an explicit existing bucket, using the configured default key when `--key-id` is omitted. |
 | `rc admin kms key list <ALIAS> [--limit N] [--marker TOKEN]` | List native RustFS KMS keys with pagination. The limit range is `1..=1000`. |
-| `rc admin kms key status <ALIAS> [KEY_ID]` | Show key metadata and lifecycle state. When `KEY_ID` is omitted, use the configured default key ID. |
+| `rc admin kms key status <ALIAS> [KEY_ID]` | Show key metadata and lifecycle state, including `origin`, `keyManager`, and RFC 3339 `createTime` when available. When `KEY_ID` is omitted, use the configured default key ID. |
 | `rc admin kms key create <ALIAS> [--name NAME] [--description TEXT] [--tag KEY=VALUE]...` | Create a key. Names are sent through RustFS's reserved `name` tag. Tags reject malformed, duplicate, reserved-name, and control-character input. |
 | `rc admin kms key delete <ALIAS> <KEY_ID> [--pending-window-days 7..30] --yes` | Schedule deletion. The pending window defaults to seven days and `--yes` is mandatory. |
 | `rc admin kms key delete <ALIAS> <KEY_ID> --immediate --yes --confirm-immediate` | Permanently destroy a key already pending deletion after two explicit confirmations. Immediate deletion cannot be cancelled. |
 | `rc admin kms key cancel-deletion <ALIAS> <KEY_ID>` | Cancel a previously scheduled deletion. |
-| `rc admin kms reload <ALIAS>` | Reload persisted cluster KMS configuration without resubmitting secrets (`POST /kms:reload`). |
+| `rc admin kms reload <ALIAS>` | Reload persisted cluster KMS configuration without resubmitting secrets (`POST /kms:reload`). A terminal `PARTIAL` result means the local reload succeeded but some peers have not confirmed it. The command succeeds with a warning and preserves `metadata.state` in JSON. |
 | `rc admin kms clear-cache <ALIAS>` | Clear the server-side KMS metadata cache (`POST /kms:clearCache`). |
 | `rc admin kms key status <ALIAS> [KEY_ID] --impact` | Include the configuration reference report (`GET /kmsKeys/{key}?includeImpact=true`) covering scanned and unscanned scopes. |
 | `rc admin kms key delete <ALIAS> <KEY_ID> --immediate --yes --confirm-key-id <KEY_ID>` | Confirm the exact key ID for irreversible deletion (`POST /kmsKeys/{key}:destroy`). |
@@ -582,10 +582,10 @@ KMS management uses RustFS Admin API v5. The paths below are relative to `/rustf
 | `rc admin kms key set-description <ALIAS> <KEY_ID> [<DESCRIPTION>\|--description TEXT\|--clear]` | Replace or clear a KMS key description (`PATCH /kmsKeys/{key}?updateMask=description`). |
 | `rc admin kms key tag <ALIAS> <KEY_ID> [--tag KEY=VALUE]... [KEY=VALUE]...` | Add or overwrite non-reserved key metadata tags (`POST /kmsKeys/{key}:addTags`). |
 | `rc admin kms key untag <ALIAS> <KEY_ID> [--tag-key KEY]... [KEY]...` | Remove non-reserved key metadata tag keys (`POST /kmsKeys/{key}:removeTags`). |
-| `rc admin kms backup status <ALIAS>` | Show non-secret KMS backup subsystem readiness (`GET /kms/backupStatus`). |
-| `rc admin kms backup create <ALIAS> [--backup-id BACKUP_ID]` | Start a backup (`POST /kmsBackups`) and return its operation. Keep the operation ID for restore. |
-| `rc admin kms restore <ALIAS> <BUNDLE> [--observed-generation N]` | Validate a backup operation ID or `kms-restore-…` upload ID with `POST /kmsRestores:validate`. This preflight leaves the target unchanged. |
-| `rc admin kms restore abort <ALIAS> --operation <OPERATION> --confirm-target-key-dir <PATH>` | Roll back an incomplete Local restore with `POST /kmsRestores/{restore}:abort` after confirming its operation and target directory. |
+| `rc admin kms backup status <ALIAS> [--artifact]` | Show local backup readiness (`GET /kms/localBackupStatus`). Use `--artifact` for downloadable archive readiness (`GET /kms/backupStatus`). |
+| `rc admin kms backup create <ALIAS> [--backup-id BACKUP_ID] [--artifact \| --request-id UUID]` | Create a named bundle under the server backup root (`POST /kmsLocalBackups`). Use `--artifact` to start a downloadable backup (`POST /kmsBackups`) and keep its operation ID for restore. |
+| `rc admin kms restore <ALIAS> <BUNDLE> [--local] [--observed-generation N]` | Validate a server-side bundle with `POST /kmsLocalRestores:validate` or an archive with `POST /kmsRestores:validate`. The preflight leaves the target unchanged. |
+| `rc admin kms restore abort <ALIAS> [--operation <OPERATION> \| --request-id UUID] --confirm-target-key-dir <PATH>` | Confirm the exact directory and abort an interrupted local restore (`POST /kmsLocalRestores:abort`). For an archive restore, supply its restore operation ID (`POST /kmsRestores/{restore}:abort`). |
 | `rc admin kms rekey start <ALIAS> [--bucket BUCKET]... [--prefix PREFIX]` | Start a cluster-scoped bulk DEK envelope rekey sweep (`POST /kms:rekey`). |
 | `rc admin kms rekey <status\|cancel> <ALIAS>` | Inspect progress or request cooperative cancellation of a bulk DEK rekey sweep (`GET /kms/rekeyStatus?view=FULL`, `POST /operations/{operation}:cancel`). |
 
@@ -593,7 +593,7 @@ KMS management uses RustFS Admin API v5. The paths below are relative to `/rustf
 
 For JSON consumers, `configure`, `reconfigure` and `roundtrip` keep the schema-v3 `kms` success envelope. Other KMS commands return v5 resources, lists, receipts, previews or operations directly. Read `kmsKeys`, `nextPageToken` and `unreadableKeyIds` from key lists. Pass the next token to `--marker`. For a pending operation, use `rc admin operation <ALIAS> <NAME>` to check completion.
 
-Key changes use the current key `etag`. Immediate destruction also requires a pending deletion, a running Local backend on one node and explicit server opt-in. Historical object references are not scanned. If the outcome is unknown, inspect the key before taking further action.
+Key changes use the current key `etag`. If the server denies `DescribeKey` when scheduling, canceling or executing deletion, the CLI can retrieve the revision of that key alone with `GET /kmsKeys?deleteRevisionFor=<KEY_ID>`. This requires `ListKeys` and `DeleteKey` for the selected key. Immediate destruction also requires a pending deletion, a running Local backend on one node and explicit server opt-in. Historical object references are not scanned. If the outcome is unknown, inspect the key before taking further action.
 
 Configuration is never accepted through field-specific command-line flags or positional JSON. Use exactly one of `--config-file PATH` or `--stdin`. Input is limited to 1 MiB and must match one strict `backend_type` request shape: `Local`, `VaultKV2`, or `VaultTransit`. Unknown fields, missing required fields, invalid URLs, relative Local key directories, zero timeout/retry/cache values, insecure production Vault transport, and unsafe Local key-file modes are rejected locally before network access. Vault addresses cannot contain URL credentials, query parameters, or fragments, which prevents hidden secrets from bypassing owned-buffer zeroization. During reconfiguration, an empty Vault Token retains the server-stored token. Initial configuration requires a non-empty token. For AppRole, both `role_id` and `secret_id` remain mandatory and partial credentials are always rejected.
 
@@ -605,7 +605,13 @@ Both configuration commands read `GET /kms/config?view=REVISION_ONLY`, then send
 
 `kms key status --impact` reports configuration references and scan coverage. An unscanned scope cannot establish that a key is unused. To check actual encryption and decryption, use `kms roundtrip`. It reads the default key from `GET /kms` when `--key-id` is omitted and uses S3 for the object operations. It never calls a data-key generation route.
 
-`kms restore` defaults to validation. When given a backup operation ID, the CLI downloads its artifact and stages a restore upload. The target must be empty and the Local KMS service stopped. Applying the validated plan with `POST /kmsRestores` requires both `--confirm-backup-id` and `--confirm-conflict-policy restore-into-empty-target`. A generic `--yes` cannot authorize restore.
+`kms restore` defaults to validation. Pass a bundle name under the server backup root for local recovery. A `create-kms-backup-<UUID>` operation ID selects a completed backup whose artifact the CLI downloads and stages for restore. A `kms-restore-<UUID>` upload ID selects an existing upload. Use `--local` when a local bundle name resembles an operation or upload ID. If validation fails or access is denied, the CLI stops without trying another source.
+
+To apply a restore, stop the Local KMS service, prepare an empty target and supply both `--confirm-backup-id` and `--confirm-conflict-policy restore-into-empty-target`. A generic `--yes` cannot authorize restore. For a new restore, the CLI validates again and sends the returned `planId` in the same invocation to `POST /kmsLocalRestores` or `POST /kmsRestores`, preserving the observed generation. To abort an interrupted restore, keep the service stopped and confirm the exact target key directory. For a `PARTIAL` archive restore, keep the operation name from the error for `--operation`. A successful archive abort returns the same restore resource in state `CANCELED` with a new `etag`.
+
+For local backup creation, confirmed restore and local abort, you can supply a lowercase UUIDv4 with `--request-id`. Otherwise the CLI generates one. If the outcome is unknown, inspect the target first. To replay, use the reported request ID with the same caller, deployment and arguments, including the original bundle, observed generation and confirmations where applicable. A new ID can create a second backup. The CLI never retries automatically.
+
+For a local restore replay, also pass the reported `--plan-id` with `--request-id`. This sends the original confirmed request directly so the server can return its receipt even if the restored target is now populated. Without a receipt, the server still checks the plan and empty target before writing. Validation and archive operations reject these local replay flags.
 
 ## OIDC Administration
 

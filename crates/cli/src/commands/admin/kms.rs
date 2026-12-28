@@ -357,14 +357,32 @@ pub struct KmsKeyUntagArgs {
 #[derive(Subcommand, Debug)]
 pub enum KmsBackupCommands {
     /// Display non-secret KMS backup readiness and status
-    Status(KmsAliasArgs),
+    Status(KmsBackupStatusArgs),
 
     /// Export a KMS backup bundle on the server
     Create(KmsBackupCreateArgs),
 }
 
 #[derive(Args, Debug)]
+pub struct KmsBackupStatusArgs {
+    /// Alias name of the server
+    pub alias: String,
+
+    /// Show downloadable archive readiness instead of local backup readiness
+    #[arg(long)]
+    pub artifact: bool,
+}
+
+#[derive(Args, Debug)]
 pub struct KmsBackupCreateArgs {
+    /// Lowercase UUIDv4 to identify this local backup across manual retries
+    #[arg(long, conflicts_with = "artifact")]
+    pub request_id: Option<String>,
+
+    /// Create a downloadable archive instead of a bundle in the server backup root
+    #[arg(long)]
+    pub artifact: bool,
+
     /// Alias name of the server
     pub alias: String,
 
@@ -383,9 +401,21 @@ pub struct KmsRestoreArgs {
     #[arg(required = true)]
     pub alias: Option<String>,
 
-    /// Backup operation ID or kms-restore upload ID
+    /// Server-side bundle name, backup operation ID, or kms-restore upload ID
     #[arg(required = true)]
     pub bundle: Option<String>,
+
+    /// Treat the identifier as a local bundle even if it resembles an operation or upload ID
+    #[arg(long)]
+    pub local: bool,
+
+    /// Lowercase UUIDv4 to identify this local restore across manual retries
+    #[arg(long, conflicts_with = "dry_run")]
+    pub request_id: Option<String>,
+
+    /// Original local plan for replaying the same confirmed restore after a lost response
+    #[arg(long, requires = "request_id")]
+    pub plan_id: Option<String>,
 
     /// Highest snapshot generation already observed by the target
     #[arg(long)]
@@ -419,14 +449,19 @@ pub enum KmsRestoreCommands {
 
 #[derive(Args, Debug)]
 pub struct KmsRestoreAbortArgs {
-    /// Operation name from the interrupted restore
+    /// Lowercase UUIDv4 to identify this local abort across manual retries
+    #[arg(long, conflicts_with = "operation")]
+    pub request_id: Option<String>,
+
+    /// Operation name for an interrupted archive restore. Omit for a local restore.
     #[arg(long)]
-    pub operation: String,
+    pub operation: Option<String>,
+
     /// Alias name of the server
     pub alias: String,
 
     /// Confirm the exact configured Local KMS key directory whose interrupted restore should be aborted
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, required = true, value_name = "PATH")]
     pub confirm_target_key_dir: Option<String>,
 }
 
@@ -884,7 +919,20 @@ async fn execute_reload(args: KmsAliasArgs, formatter: &Formatter) -> ExitCode {
         Ok(client) => client,
         Err(code) => return code,
     };
-    super::emit_v5(client.v5_kms_control("reload").await, formatter)
+    let result = client.v5_kms_control("reload").await;
+    if let Ok(receipt) = &result
+        && receipt["done"] == true
+        && receipt["metadata"]["state"] == "PARTIAL"
+    {
+        formatter.warning("KMS reloaded locally. Some nodes have not confirmed the reload.");
+        if formatter.is_json() {
+            formatter.json(receipt);
+        } else {
+            formatter.println(&format!("{receipt:#}"));
+        }
+        return ExitCode::Success;
+    }
+    super::emit_v5(result, formatter)
 }
 
 #[cfg(test)]
@@ -1378,12 +1426,17 @@ async fn execute_key_untag_with_api(
     }
 }
 
-async fn execute_backup_status(args: KmsAliasArgs, formatter: &Formatter) -> ExitCode {
+async fn execute_backup_status(args: KmsBackupStatusArgs, formatter: &Formatter) -> ExitCode {
     let client = match get_admin_client(&args.alias, formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
-    super::emit_v5(client.v5_kms_control("backupStatus").await, formatter)
+    let result = if args.artifact {
+        client.v5_kms_control("backupStatus").await
+    } else {
+        client.v5_kms_local_backup_status().await
+    };
+    super::emit_v5(result, formatter)
 }
 
 #[cfg(test)]
@@ -1420,7 +1473,14 @@ async fn execute_backup_create(args: KmsBackupCreateArgs, formatter: &Formatter)
         Ok(client) => client,
         Err(code) => return code,
     };
-    super::emit_v5(client.v5_kms_backup(&request).await, formatter)
+    let result = if args.artifact {
+        client.v5_kms_backup(&request).await
+    } else {
+        client
+            .v5_kms_local_backup(&request, args.request_id.as_deref())
+            .await
+    };
+    super::emit_v5(result, formatter)
 }
 
 #[cfg(test)]
@@ -1476,18 +1536,20 @@ async fn execute_restore(args: KmsRestoreArgs, formatter: &Formatter) -> ExitCod
         Err(code) => return code,
     };
 
-    let result = match &plan {
-        KmsRestorePlan::DryRun(r) => {
-            client
-                .v5_kms_restore(&r.bundle, r.observed_generation, None)
-                .await
-        }
-        KmsRestorePlan::Execute(r) => {
-            client
-                .v5_kms_restore(&r.bundle, r.observed_generation, Some(r))
-                .await
-        }
+    let (bundle, generation, apply) = match &plan {
+        KmsRestorePlan::DryRun(r) => (r.bundle.as_str(), r.observed_generation, None),
+        KmsRestorePlan::Execute(r) => (r.bundle.as_str(), r.observed_generation, Some(r)),
     };
+    let result = client
+        .v5_kms_restore_with_ids(
+            bundle,
+            generation,
+            apply,
+            args.local,
+            args.request_id.as_deref(),
+            args.plan_id.as_deref(),
+        )
+        .await;
     super::emit_v5(result, formatter)
 }
 
@@ -1558,10 +1620,15 @@ async fn execute_restore_abort(args: KmsRestoreAbortArgs, formatter: &Formatter)
         Ok(client) => client,
         Err(code) => return code,
     };
-    super::emit_v5(
-        client.v5_kms_abort(&args.operation, &request).await,
-        formatter,
-    )
+    let result = match args.operation.as_deref() {
+        Some(operation) => client.v5_kms_abort(operation, &request).await,
+        None => {
+            client
+                .v5_kms_local_abort(&request, args.request_id.as_deref())
+                .await
+        }
+    };
+    super::emit_v5(result, formatter)
 }
 
 #[cfg(test)]
@@ -1859,7 +1926,7 @@ fn build_restore_plan(args: &KmsRestoreArgs) -> Result<KmsRestorePlan> {
                     .to_string(),
             )
         })
-        .and_then(|value| validated_nonempty("Confirmed backup id", value))?
+        .and_then(|value| validated_text("Confirmed backup id", value))?
         .to_string();
     let policy_raw = args.confirm_conflict_policy.as_deref().ok_or_else(|| {
         Error::InvalidPath(
@@ -1899,7 +1966,7 @@ fn build_restore_abort_request(args: &KmsRestoreAbortArgs) -> Result<KmsRestoreA
         .ok_or_else(|| {
             Error::InvalidPath("KMS restore abort requires --confirm-target-key-dir".to_string())
         })
-        .and_then(|value| validated_nonempty("Confirmed target key directory", value))?
+        .and_then(|value| validated_text("Confirmed target key directory", value))?
         .to_string();
     let request = KmsRestoreAbortRequest {
         confirm_target_key_dir,

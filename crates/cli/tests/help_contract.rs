@@ -1295,14 +1295,35 @@ fn nested_subcommand_help_contract() {
             expected_tokens: &["status", "create"],
         },
         HelpCase {
+            args: &["admin", "kms", "backup", "status"],
+            usage: "Usage: rc admin kms backup status [OPTIONS] <ALIAS>",
+            expected_tokens: &["--artifact"],
+        },
+        HelpCase {
+            args: &["admin", "kms", "backup", "create"],
+            usage: "Usage: rc admin kms backup create [OPTIONS] <ALIAS>",
+            expected_tokens: &["--artifact", "--backup-id", "--request-id"],
+        },
+        HelpCase {
             args: &["admin", "kms", "restore"],
             usage: "Usage: rc admin kms restore",
-            expected_tokens: &["--confirm-backup-id", "--confirm-conflict-policy", "abort"],
+            expected_tokens: &[
+                "--local",
+                "--request-id",
+                "--plan-id",
+                "--confirm-backup-id",
+                "--confirm-conflict-policy",
+                "abort",
+            ],
         },
         HelpCase {
             args: &["admin", "kms", "restore", "abort"],
-            usage: "Usage: rc admin kms restore abort [OPTIONS] --operation <OPERATION> <ALIAS>",
-            expected_tokens: &["--confirm-target-key-dir"],
+            usage: "Usage: rc admin kms restore abort [OPTIONS] --confirm-target-key-dir <PATH> <ALIAS>",
+            expected_tokens: &[
+                "--operation <OPERATION>",
+                "--confirm-target-key-dir",
+                "--request-id",
+            ],
         },
         HelpCase {
             args: &["admin", "kms", "rekey"],

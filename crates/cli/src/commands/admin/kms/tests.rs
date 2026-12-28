@@ -707,6 +707,8 @@ async fn backup_restore_and_rekey_commands_have_multiple_exit_codes_and_strict_g
     );
 
     let create_req = build_backup_create_request(&KmsBackupCreateArgs {
+        request_id: None,
+        artifact: false,
         alias: "local".to_string(),
         backup_id: Some("bundle-001".to_string()),
     })
@@ -722,6 +724,9 @@ async fn backup_restore_and_rekey_commands_have_multiple_exit_codes_and_strict_g
 
     // Default restore without confirmation flags runs dry-run preflight.
     let dry_plan = build_restore_plan(&KmsRestoreArgs {
+        request_id: None,
+        plan_id: None,
+        local: false,
         command: None,
         alias: Some("local".to_string()),
         bundle: Some("bundle-001".to_string()),
@@ -745,6 +750,9 @@ async fn backup_restore_and_rekey_commands_have_multiple_exit_codes_and_strict_g
     // Partial or weak restore confirmations are rejected locally before network access.
     for invalid in [
         KmsRestoreArgs {
+            request_id: None,
+            plan_id: None,
+            local: false,
             command: None,
             alias: Some("local".to_string()),
             bundle: Some("bundle-001".to_string()),
@@ -755,6 +763,9 @@ async fn backup_restore_and_rekey_commands_have_multiple_exit_codes_and_strict_g
             confirm_conflict_policy: None,
         },
         KmsRestoreArgs {
+            request_id: None,
+            plan_id: None,
+            local: false,
             command: None,
             alias: Some("local".to_string()),
             bundle: Some("bundle-001".to_string()),
@@ -765,6 +776,9 @@ async fn backup_restore_and_rekey_commands_have_multiple_exit_codes_and_strict_g
             confirm_conflict_policy: None,
         },
         KmsRestoreArgs {
+            request_id: None,
+            plan_id: None,
+            local: false,
             command: None,
             alias: Some("local".to_string()),
             bundle: Some("bundle-001".to_string()),
@@ -775,6 +789,9 @@ async fn backup_restore_and_rekey_commands_have_multiple_exit_codes_and_strict_g
             confirm_conflict_policy: Some("restore-into-empty-target".to_string()),
         },
         KmsRestoreArgs {
+            request_id: None,
+            plan_id: None,
+            local: false,
             command: None,
             alias: Some("local".to_string()),
             bundle: Some("bundle-001".to_string()),
@@ -794,6 +811,9 @@ async fn backup_restore_and_rekey_commands_have_multiple_exit_codes_and_strict_g
     }
 
     let exec_plan = build_restore_plan(&KmsRestoreArgs {
+        request_id: None,
+        plan_id: None,
+        local: false,
         command: None,
         alias: Some("local".to_string()),
         bundle: Some("bundle-001".to_string()),
@@ -816,7 +836,8 @@ async fn backup_restore_and_rekey_commands_have_multiple_exit_codes_and_strict_g
 
     assert_eq!(
         build_restore_abort_request(&KmsRestoreAbortArgs {
-            operation: "create-kms-restore-test".to_string(),
+            request_id: None,
+            operation: Some("create-kms-restore-test".to_string()),
             alias: "local".to_string(),
             confirm_target_key_dir: None,
         })
@@ -825,7 +846,8 @@ async fn backup_restore_and_rekey_commands_have_multiple_exit_codes_and_strict_g
         ExitCode::UsageError.as_i32()
     );
     let abort_req = build_restore_abort_request(&KmsRestoreAbortArgs {
-        operation: "create-kms-restore-test".to_string(),
+        request_id: None,
+        operation: None,
         alias: "local".to_string(),
         confirm_target_key_dir: Some("/var/lib/kms".to_string()),
     })
