@@ -195,7 +195,8 @@ impl AdminClient {
         use rc_core::admin::AccessKeyListType;
         q.validate()?;
         let provider = q.provider.to_string();
-        let rows = if q.users.is_empty() {
+        // GET lists the caller's keys. Searching with no principals lists all visible owners.
+        let rows = if !q.all && q.users.is_empty() {
             self.pages("accessKeys", "accessKeys", &[("provider", &provider)], None)
                 .await?
         } else {

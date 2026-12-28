@@ -5,7 +5,9 @@ mod admin_support;
 use std::process::Command;
 use std::time::Duration;
 
-use admin_support::{rc_binary, rc_host_alias, start_admin_sequence_test_server};
+use admin_support::{
+    rc_binary, rc_host_alias, start_admin_sequence_test_server, start_routed_test_server,
+};
 
 const CAPS: &str = r#"{"name":"apiCapabilities","apiVersion":"v5","methods":["SearchAccessKeys"]}"#;
 const BUILTIN: &str = r#"{"accessKeys":[{"name":"accessKeys/svc-builtin","parent":"alice","kind":"SERVICE_ACCOUNT","provider":"builtin","secretKey":"secret-canary"}]}"#;
@@ -80,6 +82,83 @@ fn bulk_access_keys_dispatches_advertised_mixed_providers_with_bounded_v3_output
         );
     }
     handle.join().expect("admin test server finished");
+}
+
+fn list_all(endpoint: &str) -> std::process::Output {
+    let config_dir = tempfile::tempdir().expect("create config dir");
+    Command::new(rc_binary())
+        .args(["--json", "admin", "access-key", "ls", "myalias", "--all"])
+        .env("RC_CONFIG_DIR", config_dir.path())
+        .env("RC_HOST_myalias", rc_host_alias("http://127.0.0.1:1"))
+        .env("RC_ADMIN_ENDPOINT_myalias", endpoint)
+        .output()
+        .expect("run rc command")
+}
+
+#[test]
+fn bulk_access_keys_all_searches_every_page_for_multiple_owners() {
+    let (endpoint, receiver) = start_routed_test_server(|request| {
+        let body = match (request.method.as_str(), request.target.as_str()) {
+            ("GET", "/rustfs/admin/v5/apiCapabilities") => CAPS,
+            ("GET", "/rustfs/admin/v5/accessKeys?provider=builtin") => BUILTIN,
+            ("POST", "/rustfs/admin/v5/accessKeys:search") => {
+                let query: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                if query["pageToken"] == "second" {
+                    r#"{"accessKeys":[{"name":"accessKeys/sts-bob","parent":"bob","kind":"STS","provider":"builtin"}]}"#
+                } else {
+                    r#"{"accessKeys":[{"name":"accessKeys/svc-alice","parent":"alice","kind":"SERVICE_ACCOUNT","provider":"builtin"}],"nextPageToken":"second"}"#
+                }
+            }
+            _ => return ("400 Bad Request", "{}".into()),
+        };
+        ("200 OK", body.into())
+    });
+
+    let output = list_all(&endpoint);
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("parse key list");
+    assert_eq!(value["data"]["pagination"]["total"], 2);
+    assert_eq!(value["data"]["keys"][0]["parent_user"], "alice");
+    assert_eq!(value["data"]["keys"][1]["parent_user"], "bob");
+
+    let discovery = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(discovery.target, "/rustfs/admin/v5/apiCapabilities");
+    for expected in [
+        serde_json::json!({"provider":"builtin","principals":[]}),
+        serde_json::json!({"provider":"builtin","principals":[],"pageToken":"second"}),
+    ] {
+        let request = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/rustfs/admin/v5/accessKeys:search");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+            expected
+        );
+    }
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn bulk_access_keys_all_never_falls_back_to_self_when_denied() {
+    let (endpoint, receiver) = start_routed_test_server(|request| match request.target.as_str() {
+        "/rustfs/admin/v5/apiCapabilities" => ("200 OK", CAPS.into()),
+        "/rustfs/admin/v5/accessKeys:search" => {
+            ("403 Forbidden", r#"{"message":"denied-canary"}"#.into())
+        }
+        "/rustfs/admin/v5/accessKeys?provider=builtin" => ("200 OK", BUILTIN.into()),
+        _ => ("400 Bad Request", "{}".into()),
+    });
+
+    let output = list_all(&endpoint);
+    assert_eq!(output.status.code(), Some(4));
+    assert!(output.stdout.is_empty());
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stderr).expect("parse list failure");
+    assert_eq!(value["data"]["failures"][0]["target"], "all");
+    assert_eq!(value["data"]["failures"][0]["type"], "auth_error");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("denied-canary"));
+    assert_eq!(receiver.try_iter().count(), 2);
 }
 
 #[test]

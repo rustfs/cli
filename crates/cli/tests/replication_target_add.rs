@@ -171,9 +171,7 @@ fn kind(request: &CapturedAdminRequest) -> Kind {
         "PUT" if target.starts_with("/source-bucket") && target.contains("replication") => {
             Kind::WriteRules
         }
-        "DELETE" if target == &format!("{COLLECTION}/target-id?etag=%22r1%22") => {
-            Kind::RemoveTarget
-        }
+        "DELETE" if target == format!("{COLLECTION}/target-id?etag=%22r1%22") => Kind::RemoveTarget,
         method => panic!("unexpected request: {method} {target}"),
     }
 }

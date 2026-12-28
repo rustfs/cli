@@ -241,36 +241,45 @@ async fn bulk_access_keys_classifies_mixed_types_and_drops_secret_canaries() {
 }
 
 #[tokio::test]
-async fn bulk_access_keys_uses_advertised_federated_routes() {
-    for (provider, expected_path) in [
-        (
-            AccessKeyProvider::Ldap,
-            "/rustfs/admin/v5/accessKeys?provider=ldap",
-        ),
-        (
-            AccessKeyProvider::Openid,
-            "/rustfs/admin/v5/accessKeys?provider=openid",
-        ),
+async fn bulk_access_keys_distinguishes_self_from_all_for_each_provider() {
+    for provider in [
+        AccessKeyProvider::Builtin,
+        AccessKeyProvider::Ldap,
+        AccessKeyProvider::Openid,
     ] {
-        let (endpoint, receiver, handle) =
-            start_admin_test_server("200 OK", r#"{"accessKeys":[]}"#);
-        let client = admin_client_for_endpoint(&endpoint);
-        let result = client
-            .list_access_keys_bulk(&BulkAccessKeyQuery {
-                provider,
-                users: Vec::new(),
-                all: true,
-                list_type: rc_core::admin::AccessKeyListType::ServiceAccountsOnly,
-            })
-            .await
-            .expect("federated bulk request");
+        for all in [false, true] {
+            let (endpoint, receiver, handle) =
+                start_admin_test_server("200 OK", r#"{"accessKeys":[]}"#);
+            let client = admin_client_for_endpoint(&endpoint);
+            let result = client
+                .list_access_keys_bulk(&BulkAccessKeyQuery {
+                    provider,
+                    all,
+                    list_type: rc_core::admin::AccessKeyListType::ServiceAccountsOnly,
+                    ..Default::default()
+                })
+                .await
+                .expect("bulk request");
 
-        assert!(result.is_empty());
-        assert_eq!(
-            receiver.recv().expect("captured request").target,
-            expected_path
-        );
-        handle.join().expect("join federated route server");
+            assert!(result.is_empty());
+            let request = receiver.recv().expect("captured request");
+            if all {
+                assert_eq!(request.method, "POST");
+                assert_eq!(request.target, "/rustfs/admin/v5/accessKeys:search");
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+                    serde_json::json!({"provider": provider, "principals":[]})
+                );
+            } else {
+                assert_eq!(request.method, "GET");
+                assert_eq!(
+                    request.target,
+                    format!("/rustfs/admin/v5/accessKeys?provider={provider}")
+                );
+                assert!(request.body.is_empty());
+            }
+            handle.join().expect("join provider route server");
+        }
     }
 }
 

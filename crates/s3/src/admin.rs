@@ -3608,14 +3608,6 @@ mod tests {
 
     const CLIENT_DEVNULL_RESPONSE: &str = r#"{"kind":"client-devnull","measured":true,"aggregate_write_throughput_bytes_per_sec":2048.0,"rx_bytes":65536,"duration_secs":0.5}"#;
 
-    /// rustfs/backlog#1900: the rc.x series predates dynamic capability
-    /// advertisement but implements the beta.10 IAM admin surface, so the
-    /// pinned IAM contract must keep `rc admin policy detach` usable.
-
-    /// rustfs/backlog#1900: servers that advertise capabilities dynamically
-    /// are authoritative — advertised entries must be honored on unpinned
-    /// versions and must take precedence over pinned fallbacks.
-
     #[tokio::test]
     async fn client_devnull_streams_exact_signed_payloads_and_aggregates_measurements() {
         let (endpoint, receiver, handle) = start_admin_sequence_server(vec![
@@ -4497,7 +4489,6 @@ mod tests {
             remove: true,
             recreate: true,
             dry_run: true,
-            ..Default::default()
         };
         let v = admin_client_for_endpoint(&ep)
             .v5_heal_start(&request)
@@ -4531,7 +4522,6 @@ mod tests {
             remove: true,
             recreate: true,
             dry_run: true,
-            ..Default::default()
         };
         let v = admin_client_for_endpoint(&ep)
             .v5_heal_start(&request)
