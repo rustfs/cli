@@ -45,6 +45,15 @@ class CompatibilityManifestTests(unittest.TestCase):
                     },
                 },
                 {
+                    "id": "explicit-admin-endpoint",
+                    "surface": "admin-v5",
+                    "probe": "rc-integration",
+                    "expectations": {
+                        "1.0.0-beta.9": "supported",
+                        "1.0.0-beta.10": "supported",
+                    },
+                },
+                {
                     "id": "admin-v4-runtime-capabilities",
                     "surface": "admin-v4",
                     "probe": "signed-http",
@@ -76,6 +85,13 @@ class CompatibilityManifestTests(unittest.TestCase):
 
     def test_validate_accepts_pinned_floor_and_target(self):
         self.module.validate_manifest(self.manifest)
+
+    def test_s3_matrix_cannot_claim_implicit_admin_support(self):
+        manifest = self.manifest
+        check = next(item for item in manifest["capabilities"] if item["id"] == "explicit-admin-endpoint")
+        check["surface"] = "admin-v3"
+        with self.assertRaisesRegex(ValueError, "admin-v5"):
+            self.module.validate_manifest(manifest)
 
     def test_validate_rejects_latest_image(self):
         self.manifest["servers"][1]["image"] = "rustfs/rustfs:latest"

@@ -896,7 +896,12 @@ async fn resync_wire(op: Op, response: Vec<u8>) -> Result<serde_json::Value> {
             assert_eq!(body, serde_json::json!({"etag":"\"job1\""}));
         }
     }
-    handle.join().unwrap();
+    // The client can stop reading an oversized response before the server
+    // finishes writing. Let the runtime close the connection during the join.
+    tokio::task::spawn_blocking(move || handle.join())
+        .await
+        .unwrap()
+        .unwrap();
     result
 }
 async fn resync(op: Op, status: &str, body: &str) -> Result<serde_json::Value> {

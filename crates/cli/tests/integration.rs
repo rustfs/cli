@@ -1561,106 +1561,23 @@ mod listing_operations {
     }
 }
 
-mod admin_operations {
-    use super::*;
-
-    #[test]
-    fn test_admin_info_cluster() {
-        let config_dir = match setup_alias_only() {
-            Some(v) => v,
-            None => panic!("S3 integration test setup failed"),
-        };
-
-        let output = run_rc(
-            &["admin", "info", "cluster", "test", "--json"],
-            config_dir.path(),
-        );
-        assert!(
-            output.status.success(),
-            "Failed to run admin info cluster: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let json: serde_json::Value = serde_json::from_str(&stdout).expect("Invalid JSON output");
-        assert!(json.get("mode").is_some(), "Expected mode in output");
-        assert!(
-            json.get("deploymentId").is_some(),
-            "Expected deploymentId in output"
-        );
-    }
-
-    #[test]
-    fn test_admin_info_server() {
-        let config_dir = match setup_alias_only() {
-            Some(v) => v,
-            None => panic!("S3 integration test setup failed"),
-        };
-
-        let output = run_rc(
-            &["admin", "info", "server", "test", "--json"],
-            config_dir.path(),
-        );
-        assert!(
-            output.status.success(),
-            "Failed to run admin info server: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let json: serde_json::Value = serde_json::from_str(&stdout).expect("Invalid JSON output");
-        assert!(json.get("servers").is_some(), "Expected servers in output");
-    }
-
-    #[test]
-    fn test_admin_info_disk() {
-        let config_dir = match setup_alias_only() {
-            Some(v) => v,
-            None => panic!("S3 integration test setup failed"),
-        };
-
-        let output = run_rc(
-            &["admin", "info", "disk", "test", "--json"],
-            config_dir.path(),
-        );
-        assert!(
-            output.status.success(),
-            "Failed to run admin info disk: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let json: serde_json::Value = serde_json::from_str(&stdout).expect("Invalid JSON output");
-        assert!(json.get("disks").is_some(), "Expected disks in output");
-    }
-
-    #[test]
-    fn test_admin_heal_status() {
-        let config_dir = match setup_alias_only() {
-            Some(v) => v,
-            None => panic!("S3 integration test setup failed"),
-        };
-
-        let output = run_rc(
-            &["admin", "heal", "status", "test", "--json"],
-            config_dir.path(),
-        );
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let combined = format!("{stdout}{stderr}");
-            if combined.contains("NotImplemented") || combined.contains("Not Implemented") {
-                eprintln!("Skipping: heal status not supported by backend");
-                return;
-            }
-            panic!("Failed to run admin heal status: {stderr}");
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let json: serde_json::Value = serde_json::from_str(&stdout).expect("Invalid JSON output");
-        assert!(json.get("healId").is_some(), "Expected healId in output");
-        assert!(json.get("healing").is_some(), "Expected healing in output");
+// Both historical S3 images must work without an implicit management origin.
+#[test]
+fn admin_commands_require_an_explicit_management_endpoint() {
+    let config_dir = setup_alias_only().expect("create the S3-only test alias");
+    for args in [
+        ["admin", "info", "cluster", "test", "--json"].as_slice(),
+        ["quota", "info", "test/example", "--json"].as_slice(),
+    ] {
+        let output = Command::new(rc_binary())
+            .args(args)
+            .env("RC_CONFIG_DIR", config_dir.path())
+            .env_remove("RC_ADMIN_ENDPOINT_test")
+            .output()
+            .expect("run rc");
+        assert_eq!(output.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("RC_ADMIN_ENDPOINT_test"), "{error}");
     }
 }
 
@@ -3863,62 +3780,6 @@ mod tag_operations {
         );
 
         // Cleanup
-        cleanup_bucket(config_dir.path(), &bucket_name);
-    }
-}
-
-mod quota_operations {
-    use super::*;
-
-    #[test]
-    fn test_bucket_quota_set_info_clear() {
-        let (config_dir, bucket_name) = match setup_with_alias("quota") {
-            Some(v) => v,
-            None => panic!("S3 integration test setup failed"),
-        };
-
-        let bucket_path = format!("test/{}", bucket_name);
-
-        let output = run_rc(
-            &["quota", "set", &bucket_path, "64MiB", "--json"],
-            config_dir.path(),
-        );
-        assert!(
-            output.status.success(),
-            "Failed to set quota: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let output = run_rc(
-            &["quota", "info", &bucket_path, "--json"],
-            config_dir.path(),
-        );
-        assert!(
-            output.status.success(),
-            "Failed to get quota info: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let json: serde_json::Value = serde_json::from_str(&stdout).expect("Invalid JSON output");
-        assert_eq!(json["bucket"], bucket_name);
-        assert_eq!(json["quota"], 64 * 1024 * 1024);
-        assert_eq!(json["quotaType"], "HARD");
-
-        let output = run_rc(
-            &["quota", "clear", &bucket_path, "--json"],
-            config_dir.path(),
-        );
-        assert!(
-            output.status.success(),
-            "Failed to clear quota: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let json: serde_json::Value = serde_json::from_str(&stdout).expect("Invalid JSON output");
-        assert_eq!(json["bucket"], bucket_name);
-        assert!(json["quota"].is_null());
-        assert_eq!(json["quotaType"], "HARD");
-
         cleanup_bucket(config_dir.path(), &bucket_name);
     }
 }

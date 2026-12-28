@@ -3344,7 +3344,7 @@ mod tests {
     #[tokio::test]
     async fn bucket_quota_operations_accept_unknown_usage() {
         let quota = r#"{"name":"buckets/quota-test/quota","limitBytes":"1024","mode":"HARD","reloadState":"COMPLETE","etag":"\"version\""}"#;
-        let empty = r#"{"name":"buckets/quota-test/quota","mode":"HARD","reloadState":"COMPLETE","etag":"\"version\""}"#;
+        let empty = r#"{"name":"buckets/quota-test/quota","mode":"UNLIMITED","reloadState":"COMPLETE","etag":"\"version\""}"#;
         let (ep, rx, h) = start_admin_sequence_server(vec![
             ("200 OK", empty),
             ("200 OK", quota),
@@ -3361,6 +3361,14 @@ mod tests {
             let q = q.unwrap();
             assert_eq!(q.bucket, "quota-test");
             assert_eq!(q.quota, expected);
+            assert_eq!(
+                q.quota_type,
+                if expected.is_some() {
+                    "HARD"
+                } else {
+                    "UNLIMITED"
+                }
+            );
             assert!(q.size.is_none());
         }
         h.join().unwrap();

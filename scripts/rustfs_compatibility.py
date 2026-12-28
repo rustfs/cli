@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 ALLOWED_EXPECTATIONS = {"supported", "not-implemented", "version-dependent"}
-REQUIRED_SURFACES = {"s3", "admin-v3", "admin-v4", "streaming"}
+REQUIRED_SURFACES = {"s3", "admin-v3", "admin-v4", "admin-v5", "streaming"}
 
 
 def validate_manifest(manifest):

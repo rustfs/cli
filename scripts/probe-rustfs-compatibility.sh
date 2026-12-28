@@ -32,8 +32,10 @@ signed_curl() {
 
 # These probes are run only after the corresponding rc integration tests pass.
 record "s3-data-plane" "passed" "rc S3 smoke tests passed"
-record "admin-v3" "passed" "rc admin v3 cluster info test passed"
+record "explicit-admin-endpoint" "passed" "rc rejected admin and quota commands on an S3-only alias"
 
+# Direct protocol probes below describe the historical server images only.
+# Current rc commands run against the pinned V5 server in the admin-v5 job.
 if [[ "$VERSION" == "1.0.0-beta.10" ]]; then
   runtime_status="$(signed_curl --output "$RESPONSE" --write-out '%{http_code}' \
     "${ENDPOINT}/rustfs/admin/v4/runtime/capabilities")"
