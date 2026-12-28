@@ -32,7 +32,8 @@ signed_curl() {
 
 # These probes are run only after the corresponding rc integration tests pass.
 record "s3-data-plane" "passed" "rc S3 smoke tests passed"
-record "admin-v3" "passed" "rc admin v3 cluster info test passed"
+record "admin-v3" "passed" "rc failed closed on S3-only alias without falling back to retired admin v3"
+record "admin-v5" "not-run" "Admin API v5 is not implemented on ${VERSION}; S3-only compatibility verified"
 
 if [[ "$VERSION" == "1.0.0-beta.10" ]]; then
   runtime_status="$(signed_curl --output "$RESPONSE" --write-out '%{http_code}' \

@@ -2713,9 +2713,9 @@ impl AdminApi for AdminClient {
 
     async fn site_replication_status(
         &self,
-        _options: &SiteStatusOptions,
+        options: &SiteStatusOptions,
     ) -> Result<serde_json::Value> {
-        self.v5_site_status().await
+        self.v5_site_status(options).await
     }
 
     async fn site_replication_remove(&self, spec: &SiteRemoveSpec) -> Result<serde_json::Value> {
@@ -2846,6 +2846,7 @@ mod tests {
     mod kms_v5_tests;
     mod recovery_tests;
     mod site_v5_tests;
+    mod tier_v5_tests;
     use super::*;
     use rc_core::admin::{ClientDevnullRequest, DiagnosticApi};
     use std::io::{Read, Write};

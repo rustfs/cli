@@ -244,6 +244,26 @@ pub struct StatusArgs {
     /// Include replication metrics
     #[arg(long)]
     pub metrics: bool,
+
+    /// Filter drift and health to one exact site ID or `replicationSites/<id>`
+    #[arg(long)]
+    pub site: Option<String>,
+
+    /// Filter drift to one exact bucket name or `buckets/<name>`
+    #[arg(long)]
+    pub bucket: Option<String>,
+
+    /// Filter drift to one exact policy name or `policies/<name>`
+    #[arg(long)]
+    pub policy: Option<String>,
+
+    /// Filter drift to one exact user name or `users/<name>`
+    #[arg(long)]
+    pub user: Option<String>,
+
+    /// Filter drift to one exact group name or `groups/<name>`
+    #[arg(long)]
+    pub group: Option<String>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -1316,6 +1336,11 @@ async fn execute_status(args: StatusArgs, formatter: &Formatter) -> ExitCode {
         metrics: args.metrics,
         peer_state: false,
         ilm_expiry_rules: false,
+        site: args.site,
+        bucket: args.bucket,
+        policy: args.policy,
+        user: args.user,
+        group: args.group,
     };
 
     match client.site_replication_status(&options).await {

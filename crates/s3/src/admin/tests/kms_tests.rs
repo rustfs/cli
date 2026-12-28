@@ -323,7 +323,7 @@ async fn kms_backup_restore_and_rekey_routes_redact_secrets_and_classify_errors(
     }
     signed(&rx, "GET", "kms/backupStatus");
     assert_eq!(
-        signed(&rx, "POST", "kmsBackups"),
+        signed(&rx, "POST", "kmsBackups?requestId="),
         json!({"backupId":"bundle-1"})
     );
     assert_eq!(
@@ -368,5 +368,21 @@ async fn kms_backup_restore_and_rekey_routes_redact_secrets_and_classify_errors(
     for _ in 0..3 {
         signed(&rx, "GET", "kms/backupStatus");
     }
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn kms_backup_sends_request_id_in_query_and_omits_unset_backup_id() {
+    let (endpoint, rx, handle) = start_admin_sequence_server(vec![(
+        "200 OK",
+        r#"{"name":"operations/create-kms-backup-11111111-1111-4111-8111-111111111111","done":false}"#,
+    )]);
+    let client = management(&endpoint);
+    let result = client
+        .v5_kms_backup(&KmsBackupCreateRequest { backup_id: None })
+        .await
+        .unwrap();
+    assert_eq!(result["done"], false);
+    assert_eq!(signed(&rx, "POST", "kmsBackups?requestId="), json!({}));
     handle.join().unwrap();
 }

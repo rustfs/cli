@@ -153,9 +153,8 @@ jobs:
           set -euo pipefail
           TESTS=(
             "object_operations::test_upload_and_download_small_file"
-            "admin_operations::test_admin_info_cluster"
+            "admin_operations::test_admin_requires_management_endpoint_for_s3_only_alias"
             "object_operations::test_move_recursive_prefix_s3_to_s3"
-            "quota_operations::test_bucket_quota_set_info_clear"
             "option_behavior_operations::test_cp_dry_run_does_not_create_target_object"
             "option_behavior_operations::test_head_bytes_returns_prefix_bytes"
             "option_behavior_operations::test_find_print_outputs_full_remote_path"
@@ -257,7 +256,17 @@ jobs:
           exit 1
 
       - name: Run full integration suite
-        run: cargo test --package rustfs-cli --test integration --features integration -- --test-threads=1
+        # RustFS 1.0.0-beta.10 exposes the S3 data plane only (no Admin API v5).
+        # Skip the Admin v5-requiring tests on this pre-v5 target while still
+        # running all S3 data-plane tests and the fail-closed S3-only admin check.
+        run: >-
+          cargo test --package rustfs-cli --test integration --features integration --
+          --test-threads=1
+          --skip admin_operations::test_admin_info_cluster
+          --skip admin_operations::test_admin_info_server
+          --skip admin_operations::test_admin_info_disk
+          --skip admin_operations::test_admin_heal_status
+          --skip quota_operations::test_bucket_quota_set_info_clear
 
       - name: Run S3 golden tests
         run: cargo test --package rustfs-cli --test golden --features golden,integration -- --test-threads=1

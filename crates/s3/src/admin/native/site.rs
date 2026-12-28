@@ -202,7 +202,6 @@ impl AdminClient {
         if aliases.len() != inputs.len() || aliases.is_empty() {
             return Err(Error::Config("Each site needs one configured alias".into()));
         }
-        let topology = self.v5_site_info().await?;
         let rows = aliases
             .iter()
             .zip(inputs)
@@ -215,6 +214,12 @@ impl AdminClient {
                 let admin = alias
                     .resolve_admin_endpoint(None)?
                     .ok_or_else(|| Error::Config("Missing management endpoint".into()))?;
+                if admin.path() != "/" {
+                    return Err(Error::Config(format!(
+                        "Site replication management endpoint for alias '{}' must be an origin without a path prefix",
+                        alias.name
+                    )));
+                }
                 let mut creds = json!({"accessKey":site.access_key,"secretKey":site.secret_key});
                 if !site.ca_cert_pem.is_empty() {
                     creds["dataCaCertPem"] = json!(site.ca_cert_pem)
@@ -227,6 +232,7 @@ impl AdminClient {
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
+        let topology = self.v5_site_info().await?;
         let body = json!({
             "sites":rows,
             "etag":revision(&topology)?,
@@ -386,8 +392,30 @@ impl AdminClient {
         }
         operation(self.v5_post("siteReplication:repair", body).await?)
     }
-    pub(in crate::admin) async fn v5_site_status(&self) -> Result<Value> {
-        let mut status = self.v5_get("siteReplication/status").await?;
+    pub(in crate::admin) async fn v5_site_status(
+        &self,
+        options: &SiteStatusOptions,
+    ) -> Result<Value> {
+        let mut base_query: Vec<(&str, &str)> = Vec::new();
+        for (key, value) in [
+            ("site", options.site.as_deref()),
+            ("bucket", options.bucket.as_deref()),
+            ("policy", options.policy.as_deref()),
+            ("user", options.user.as_deref()),
+            ("group", options.group.as_deref()),
+        ] {
+            if let Some(value) = value {
+                if value.is_empty() {
+                    return Err(Error::Config(format!(
+                        "Site replication status filter '{key}' must not be empty"
+                    )));
+                }
+                base_query.push((key, value));
+            }
+        }
+        let mut status = self
+            .v5(Method::GET, "siteReplication/status", &base_query, None)
+            .await?;
         let mut seen = std::collections::HashSet::new();
         while let Some(token) = status
             .get("nextPageToken")
@@ -397,13 +425,10 @@ impl AdminClient {
             if !seen.insert(token.to_owned()) || seen.len() > 1024 {
                 return Err(bad());
             }
+            let mut page_query = base_query.clone();
+            page_query.push(("pageToken", token));
             let mut page = self
-                .v5(
-                    Method::GET,
-                    "siteReplication/status",
-                    &[("pageToken", token)],
-                    None,
-                )
+                .v5(Method::GET, "siteReplication/status", &page_query, None)
                 .await?;
             status["drift"]
                 .as_array_mut()

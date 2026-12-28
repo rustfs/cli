@@ -135,6 +135,46 @@ fn replicate_status_uses_the_same_v5_report_for_sections() {
     check(&r[0], "GET", "siteReplication/status");
     assert_eq!(v["state"], "READY");
 }
+#[test]
+fn replicate_status_forwards_v5_exact_filter_flags_across_pages() {
+    let (v, r) = success(
+        &[
+            "status",
+            "myalias",
+            "--site",
+            "replicationSites/west",
+            "--bucket",
+            "photos",
+            "--policy",
+            "read+only",
+            "--user",
+            "alice",
+            "--group",
+            "ops",
+        ],
+        vec![
+            (
+                "200 OK",
+                json!({"name":"siteReplication/status","state":"DRIFT","drift":[{"reason":"ONE"}],"nextPageToken":"p/2"}),
+            ),
+            (
+                "200 OK",
+                json!({"name":"siteReplication/status","state":"DRIFT","drift":[{"reason":"TWO"}]}),
+            ),
+        ],
+    );
+    check(
+        &r[0],
+        "GET",
+        "siteReplication/status?site=replicationSites%2Fwest&bucket=photos&policy=read%2Bonly&user=alice&group=ops",
+    );
+    check(
+        &r[1],
+        "GET",
+        "siteReplication/status?site=replicationSites%2Fwest&bucket=photos&policy=read%2Bonly&user=alice&group=ops&pageToken=p%2F2",
+    );
+    assert_eq!(v["drift"].as_array().unwrap().len(), 2);
+}
 
 const SITE_A_ID: &str = "550e8400-e29b-41d4-a716-446655440001";
 const SITE_B_ID: &str = "550e8400-e29b-41d4-a716-446655440002";

@@ -867,6 +867,16 @@ pub struct SiteStatusOptions {
     pub metrics: bool,
     pub peer_state: bool,
     pub ilm_expiry_rules: bool,
+    /// Optional Admin v5 exact site ID or `replicationSites/<id>` filter.
+    pub site: Option<String>,
+    /// Optional Admin v5 exact bucket name or `buckets/<name>` filter.
+    pub bucket: Option<String>,
+    /// Optional Admin v5 exact policy name or `policies/<name>` filter.
+    pub policy: Option<String>,
+    /// Optional Admin v5 exact user name or `users/<name>` filter.
+    pub user: Option<String>,
+    /// Optional Admin v5 exact group name or `groups/<name>` filter.
+    pub group: Option<String>,
 }
 
 /// Request body for `site-replication/remove`.

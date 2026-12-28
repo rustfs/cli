@@ -6,8 +6,13 @@ import json
 from pathlib import Path
 
 
-ALLOWED_EXPECTATIONS = {"supported", "not-implemented", "version-dependent"}
-REQUIRED_SURFACES = {"s3", "admin-v3", "admin-v4", "streaming"}
+ALLOWED_EXPECTATIONS = {
+    "supported",
+    "unsupported",
+    "not-implemented",
+    "version-dependent",
+}
+REQUIRED_SURFACES = {"s3", "admin-v3", "admin-v4", "admin-v5", "streaming"}
 
 
 def validate_manifest(manifest):
@@ -45,6 +50,16 @@ def validate_manifest(manifest):
         invalid = set(expectations.values()) - ALLOWED_EXPECTATIONS
         if invalid:
             raise ValueError(f"{capability['id']} has invalid expectations: {sorted(invalid)}")
+
+    admin_v3 = next(
+        (capability for capability in capabilities if capability.get("id") == "admin-v3"),
+        None,
+    )
+    if admin_v3 is not None and any(
+        expectation != "unsupported"
+        for expectation in admin_v3["expectations"].values()
+    ):
+        raise ValueError("admin-v3 is retired in rc and must remain unsupported")
 
     batch = next(
         (capability for capability in capabilities if capability.get("id") == "batch-jobs"),
