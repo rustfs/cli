@@ -117,7 +117,7 @@ pub struct RemoveTierArgs {
     /// Alias name
     pub alias: String,
 
-    /// Force removal even if tier is in use
+    /// Retired option. Admin API v5 rejects forced deletion.
     #[arg(long)]
     pub force: bool,
 }
@@ -165,8 +165,8 @@ struct TierStatsCounters {
     total_size: u64,
     #[serde(alias = "num_objects")]
     num_objects: u64,
-    #[serde(alias = "num_versions")]
-    num_versions: u64,
+    #[serde(alias = "num_versions", skip_serializing_if = "Option::is_none")]
+    num_versions: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,6 +435,56 @@ fn extract_tier_stats(
         return Err("unexpected tier-stats response format".to_string());
     };
 
+    if obj.contains_key("entries") || obj.get("name").is_some_and(|v| v == "tierStats") {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Inventory {
+            name: String,
+            entries: Vec<Entry>,
+            sample_time: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Entry {
+            prefix: String,
+            size_bytes: String,
+            objects: String,
+        }
+        let malformed = || "Invalid V5 tier inventory".to_string();
+        let data: Inventory = serde_json::from_value(raw.clone()).map_err(|_| malformed())?;
+        if data.name != "tierStats" || data.entries.len() > 1 {
+            return Err(malformed());
+        }
+        let inventory = if let Some(row) = data.entries.first() {
+            if !row.prefix.eq_ignore_ascii_case(tier_name) {
+                return Err(malformed());
+            }
+            Some(TierStatsCounters {
+                total_size: row.size_bytes.parse().map_err(|_| malformed())?,
+                num_objects: row.objects.parse().map_err(|_| malformed())?,
+                num_versions: None,
+            })
+        } else {
+            None
+        };
+        return Ok(Some(TierInfoStats {
+            contract_version: 5,
+            inventory_status: Some(TierInventoryStatus {
+                status: if inventory.is_some() {
+                    "accounted"
+                } else {
+                    "unavailable"
+                }
+                .into(),
+                updated_at: data.sample_time,
+                detail: None,
+            }),
+            inventory,
+            activity_status: None,
+            transitions_last24h: None,
+            transitions_updated_at: None,
+        }));
+    }
     if obj.contains_key("contractVersion") || obj.contains_key("tiers") {
         let payload: TierStatsV2Payload = serde_json::from_value(raw.clone())
             .map_err(|error| format!("failed to parse tier-stats v2 response: {error}"))?;
@@ -521,7 +571,9 @@ fn format_tier_info_lines(
                 inv.total_size
             ));
             lines.push(format!("  Objects: {}", inv.num_objects));
-            lines.push(format!("  Versions: {}", inv.num_versions));
+            if let Some(versions) = inv.num_versions {
+                lines.push(format!("  Versions: {versions}"));
+            }
         } else if status.status == "accounted" {
             lines.push("  Usage: no inventory recorded for this tier yet".to_string());
         }
@@ -542,7 +594,9 @@ fn format_tier_info_lines(
             transitions.total_size
         ));
         lines.push(format!("  Objects: {}", transitions.num_objects));
-        lines.push(format!("  Versions: {}", transitions.num_versions));
+        if let Some(versions) = transitions.num_versions {
+            lines.push(format!("  Versions: {versions}"));
+        }
     }
 
     lines
@@ -593,6 +647,10 @@ fn display_or_dash(value: &str) -> &str {
 async fn execute_remove(args: RemoveTierArgs, output_config: OutputConfig) -> ExitCode {
     let formatter = Formatter::new(output_config);
 
+    if args.force {
+        formatter.error("Admin API v5 does not support forced tier deletion");
+        return ExitCode::UsageError;
+    }
     let client = match get_admin_client(&args.alias, &formatter) {
         Ok(client) => client,
         Err(code) => return code,
@@ -967,7 +1025,7 @@ mod tests {
             Some(TierStatsCounters {
                 total_size: 2048,
                 num_objects: 5,
-                num_versions: 7,
+                num_versions: Some(7),
             })
         );
         assert_eq!(
@@ -975,7 +1033,7 @@ mod tests {
             Some(TierStatsCounters {
                 total_size: 512,
                 num_objects: 1,
-                num_versions: 2,
+                num_versions: Some(2),
             })
         );
 
@@ -1091,7 +1149,7 @@ mod tests {
             Some(TierStatsCounters {
                 total_size: 4096,
                 num_objects: 3,
-                num_versions: 4,
+                num_versions: Some(4),
             })
         );
     }

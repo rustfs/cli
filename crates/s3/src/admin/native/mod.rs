@@ -34,7 +34,9 @@ pub(super) fn resource(collection: &str, name: &str) -> Result<String> {
     Ok(format!("{collection}/{}", urlencoding::encode(name)))
 }
 pub(super) fn revision(v: &Value) -> Result<&str> {
-    let etag = field(v, "etag")?;
+    checked_etag(field(v, "etag")?)
+}
+fn checked_etag(etag: &str) -> Result<&str> {
     if etag.len() < 3
         || !etag.starts_with('"')
         || !etag.ends_with('"')
@@ -164,8 +166,19 @@ impl AdminClient {
         path: &str,
         key: &str,
         query: &[(&str, &str)],
-        mut body: Option<Value>,
+        body: Option<Value>,
     ) -> Result<Vec<Value>> {
+        Ok(self.pages_with_snapshot(path, key, query, body).await?.0)
+    }
+
+    async fn pages_with_snapshot(
+        &self,
+        path: &str,
+        key: &str,
+        query: &[(&str, &str)],
+        mut body: Option<Value>,
+    ) -> Result<(Vec<Value>, Option<String>)> {
+        let mut snapshot = None;
         let mut rows = Vec::new();
         let mut tokens = std::collections::HashSet::new();
         let mut token = String::new();
@@ -190,13 +203,29 @@ impl AdminClient {
                     body.clone(),
                 )
                 .await?;
+            if path == "pools" {
+                let current = page
+                    .get("snapshotEtag")
+                    .map(|_| {
+                        field(&page, "snapshotEtag")
+                            .and_then(checked_etag)
+                            .map(str::to_owned)
+                    })
+                    .transpose()?;
+                if !token.is_empty() && snapshot != current {
+                    return Err(Error::Conflict(
+                        "Pool topology changed during pagination".into(),
+                    ));
+                }
+                snapshot = current;
+            }
             rows.append(page[key].as_array_mut().ok_or_else(bad)?);
             if rows.len() > 100_000 {
                 return Err(bad());
             }
             match page.get("nextPageToken") {
-                None => return Ok(rows),
-                Some(Value::String(t)) if t.is_empty() => return Ok(rows),
+                None => return Ok((rows, snapshot)),
+                Some(Value::String(t)) if t.is_empty() => return Ok((rows, snapshot)),
                 Some(Value::String(t)) if t.len() <= 16384 && tokens.insert(t.clone()) => {
                     token = t.clone()
                 }

@@ -4787,12 +4787,14 @@ mod tests {
         h.join().unwrap();
     }
 
+    const DECOMMISSION_TASK: &str =
+        "decommissions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
     #[tokio::test]
     async fn test_decommission_status_uses_status_route() {
         let key = "b".repeat(64);
-        let read=serde_json::json!({"snapshotEtag":"\"topology\"","decommissions":[{"name":"decommissions/task","pools":[format!("pools/{key}")],"etag":"\"one\""}]}).to_string();
-        let (ep, rx, h) =
-            start_admin_sequence_server(vec![("200 OK", Box::leak(read.into_boxed_str()))]);
+        let read=serde_json::json!({"snapshotEtag":"\"topology\"","decommissions":[{"name":DECOMMISSION_TASK,"pools":[format!("pools/{key}")],"etag":"\"one\""}]}).to_string();
+        let (ep, rx, h) = start_admin_sequence_server(vec![("200 OK", &read)]);
         let v = admin_client_for_endpoint(&ep)
             .v5_decommission(None, "status")
             .await
@@ -4800,16 +4802,15 @@ mod tests {
         let r = rx.recv().unwrap();
         assert_eq!(r.method, "GET");
         assert_eq!(r.target, "/rustfs/admin/v5/decommissions");
-        assert_eq!(v["decommissions"][0]["name"], "decommissions/task");
+        assert_eq!(v["decommissions"][0]["name"], DECOMMISSION_TASK);
         h.join().unwrap();
     }
 
     #[tokio::test]
     async fn test_decommission_status_uses_status_route_with_by_id_query() {
         let key = "b".repeat(64);
-        let read=serde_json::json!({"snapshotEtag":"\"topology\"","decommissions":[{"name":"decommissions/task","pools":[format!("pools/{key}")],"etag":"\"one\""}]}).to_string();
-        let (ep, rx, h) =
-            start_admin_sequence_server(vec![("200 OK", Box::leak(read.into_boxed_str()))]);
+        let read=serde_json::json!({"snapshotEtag":"\"topology\"","decommissions":[{"name":DECOMMISSION_TASK,"pools":[format!("pools/{key}")],"etag":"\"one\""}]}).to_string();
+        let (ep, rx, h) = start_admin_sequence_server(vec![("200 OK", &read)]);
         let v = admin_client_for_endpoint(&ep)
             .v5_decommission(Some(&key), "status")
             .await
@@ -4820,17 +4821,17 @@ mod tests {
             r.target,
             format!("/rustfs/admin/v5/decommissions?pool=pools%2F{key}")
         );
-        assert_eq!(v["decommissions"][0]["name"], "decommissions/task");
+        assert_eq!(v["decommissions"][0]["name"], DECOMMISSION_TASK);
         h.join().unwrap();
     }
 
     #[tokio::test]
     async fn test_decommission_start_posts_pool_query() {
         let key = "b".repeat(64);
-        let read=serde_json::json!({"snapshotEtag":"\"topology\"","decommissions":[{"name":"decommissions/task","pools":[format!("pools/{key}")],"etag":"\"one\""}]}).to_string();
+        let read=serde_json::json!({"snapshotEtag":"\"topology\"","pools":[{"name":format!("pools/{key}")}]}).to_string();
         let (ep, rx, h) = start_admin_sequence_server(vec![
-            ("200 OK", Box::leak(read.into_boxed_str())),
-            ("200 OK", r#"{"name":"decommissions/task"}"#),
+            ("200 OK", &read),
+            ("200 OK", &serde_json::json!({"name":DECOMMISSION_TASK,"pools":[format!("pools/{key}")],"etag":"\"two\"","progress":{"state":"RUNNING"}}).to_string()),
         ]);
         let v = admin_client_for_endpoint(&ep)
             .v5_decommission(Some(&key), "start")
@@ -4839,10 +4840,14 @@ mod tests {
         let r = rx.recv().unwrap();
         assert_eq!(r.method, "GET");
         assert_eq!(r.target, "/rustfs/admin/v5/pools?view=OPERATIONS");
-        assert_eq!(v["name"], "decommissions/task");
+        assert_eq!(v["name"], DECOMMISSION_TASK);
         let r = rx.recv().unwrap();
         assert_eq!(r.method, "POST");
-        assert_eq!(r.target, "/rustfs/admin/v5/decommissions");
+        let id = r
+            .target
+            .strip_prefix("/rustfs/admin/v5/decommissions?requestId=")
+            .unwrap();
+        assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
         let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(body["etag"], "\"topology\"");
         h.join().unwrap();
@@ -4860,10 +4865,10 @@ mod tests {
     #[tokio::test]
     async fn test_decommission_cancel_posts_pool_cancel_route_with_by_id_query() {
         let key = "b".repeat(64);
-        let read=serde_json::json!({"snapshotEtag":"\"topology\"","decommissions":[{"name":"decommissions/task","pools":[format!("pools/{key}")],"etag":"\"one\""}]}).to_string();
+        let read=serde_json::json!({"snapshotEtag":"\"topology\"","decommissions":[{"name":DECOMMISSION_TASK,"pools":[format!("pools/{key}")],"etag":"\"one\""}]}).to_string();
         let (ep, rx, h) = start_admin_sequence_server(vec![
-            ("200 OK", Box::leak(read.into_boxed_str())),
-            ("200 OK", r#"{"name":"decommissions/task"}"#),
+            ("200 OK", &read),
+            ("200 OK", &serde_json::json!({"name":DECOMMISSION_TASK,"pools":[format!("pools/{key}")],"etag":"\"two\"","progress":{"state":"CANCELLED"}}).to_string()),
         ]);
         let v = admin_client_for_endpoint(&ep)
             .v5_decommission(Some(&key), "cancel")
@@ -4875,23 +4880,29 @@ mod tests {
             r.target,
             format!("/rustfs/admin/v5/decommissions?pool=pools%2F{key}")
         );
-        assert_eq!(v["name"], "decommissions/task");
+        assert_eq!(v["name"], DECOMMISSION_TASK);
         let r = rx.recv().unwrap();
         assert_eq!(r.method, "POST");
-        assert_eq!(r.target, "/rustfs/admin/v5/decommissions/task:cancel");
+        assert_eq!(
+            r.target,
+            format!("/rustfs/admin/v5/{DECOMMISSION_TASK}:cancel")
+        );
         let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(body["etag"], "\"one\"");
+        assert_eq!(
+            uuid::Uuid::parse_str(body["requestId"].as_str().unwrap())
+                .unwrap()
+                .get_version_num(),
+            4
+        );
         h.join().unwrap();
     }
 
     #[tokio::test]
     async fn test_decommission_clear_posts_pool_clear_route_with_by_id_query() {
         let key = "b".repeat(64);
-        let read=serde_json::json!({"snapshotEtag":"\"topology\"","decommissions":[{"name":"decommissions/task","pools":[format!("pools/{key}")],"etag":"\"one\""}]}).to_string();
-        let (ep, rx, h) = start_admin_sequence_server(vec![
-            ("200 OK", Box::leak(read.into_boxed_str())),
-            ("200 OK", r#"{"name":"decommissions/task"}"#),
-        ]);
+        let read=serde_json::json!({"snapshotEtag":"\"topology\"","decommissions":[{"name":DECOMMISSION_TASK,"pools":[format!("pools/{key}")],"etag":"\"one\""}]}).to_string();
+        let (ep, rx, h) = start_admin_sequence_server(vec![("200 OK", &read), ("200 OK", "{}")]);
         let v = admin_client_for_endpoint(&ep)
             .v5_decommission(Some(&key), "clear")
             .await
@@ -4902,12 +4913,21 @@ mod tests {
             r.target,
             format!("/rustfs/admin/v5/decommissions?pool=pools%2F{key}")
         );
-        assert_eq!(v["name"], "decommissions/task");
+        assert_eq!(v, serde_json::json!({}));
         let r = rx.recv().unwrap();
         assert_eq!(r.method, "POST");
-        assert_eq!(r.target, "/rustfs/admin/v5/decommissions/task:clear");
+        assert_eq!(
+            r.target,
+            format!("/rustfs/admin/v5/{DECOMMISSION_TASK}:clear")
+        );
         let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(body["etag"], "\"one\"");
+        assert_eq!(
+            uuid::Uuid::parse_str(body["requestId"].as_str().unwrap())
+                .unwrap()
+                .get_version_num(),
+            4
+        );
         h.join().unwrap();
     }
 

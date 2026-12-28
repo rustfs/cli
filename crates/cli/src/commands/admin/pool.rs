@@ -59,7 +59,12 @@ async fn execute_status(args: StatusArgs, formatter: &Formatter) -> ExitCode {
         Ok(c) => c,
         Err(code) => return code,
     };
-    super::emit_v5(client.v5_pool(args.pool.as_deref()).await, formatter)
+    super::emit_v5(
+        client
+            .v5_pool_target(args.pool.as_deref(), args.by_id)
+            .await,
+        formatter,
+    )
 }
 
 #[cfg(test)]

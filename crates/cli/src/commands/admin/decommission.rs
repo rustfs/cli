@@ -90,7 +90,9 @@ async fn execute_start(args: StartArgs, formatter: &Formatter) -> ExitCode {
         Err(code) => return code,
     };
     super::emit_v5(
-        client.v5_decommission(Some(&args.pool), "start").await,
+        client
+            .v5_decommission_target(Some(&args.pool), args.by_id, "start")
+            .await,
         formatter,
     )
 }
@@ -101,7 +103,9 @@ async fn execute_status(args: StatusArgs, formatter: &Formatter) -> ExitCode {
         Err(code) => return code,
     };
     super::emit_v5(
-        client.v5_decommission(args.pool.as_deref(), "status").await,
+        client
+            .v5_decommission_target(args.pool.as_deref(), args.by_id, "status")
+            .await,
         formatter,
     )
 }
@@ -112,7 +116,9 @@ async fn execute_cancel(args: CancelArgs, formatter: &Formatter) -> ExitCode {
         Err(code) => return code,
     };
     super::emit_v5(
-        client.v5_decommission(Some(&args.pool), "cancel").await,
+        client
+            .v5_decommission_target(Some(&args.pool), args.by_id, "cancel")
+            .await,
         formatter,
     )
 }
@@ -123,7 +129,9 @@ async fn execute_clear(args: ClearArgs, formatter: &Formatter) -> ExitCode {
         Err(code) => return code,
     };
     super::emit_v5(
-        client.v5_decommission(Some(&args.pool), "clear").await,
+        client
+            .v5_decommission_target(Some(&args.pool), args.by_id, "clear")
+            .await,
         formatter,
     )
 }

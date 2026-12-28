@@ -39,7 +39,16 @@ pub fn run(args: &[&str], steps: Vec<(&str, String, Value)>) -> (Value, Vec<Capt
     );
     for (request, (method, path, _)) in requests.iter().zip(steps) {
         assert_eq!(request.method, method);
-        assert_eq!(request.target, format!("/rustfs/admin/v5/{path}"));
+        if path.ends_with("requestId=") {
+            let uuid = request
+                .target
+                .strip_prefix(&format!("/rustfs/admin/v5/{path}"))
+                .unwrap();
+            rc_core::admin::recovery::validate_recovery_uuid(uuid).unwrap();
+            assert_eq!(&uuid[14..15], "4");
+        } else {
+            assert_eq!(request.target, format!("/rustfs/admin/v5/{path}"));
+        }
         assert!(
             request
                 .headers

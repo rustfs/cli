@@ -1153,3 +1153,143 @@ fn tier_status_propagates_not_found_and_rejects_mismatched_receipts() {
         handle.join().expect("finish mock server");
     }
 }
+
+#[test]
+fn tier_info_accepts_directory_names_and_decimal_inventory() {
+    let config = tempfile::tempdir().unwrap();
+    let replies = [
+        serde_json::json!({"tiers":[{"name":"COLD","provider":"s3","endpoint":"https://s3.example.org","bucket":"archive","etag":"\"v1\""}]}),
+        serde_json::json!({"name":"tierStats","entries":[{"prefix":"COLD","objects":"19","sizeBytes":"330"}],"sampleTime":"2026-02-01T00:00:00Z"}),
+    ];
+    let (endpoint, rx, handle) = admin_support::start_admin_binary_sequence_test_server(
+        replies
+            .into_iter()
+            .map(|r| ("200 OK", "application/json", r.to_string().into_bytes()))
+            .collect(),
+    );
+    let output = Command::new(rc_binary())
+        .args(["--json", "ilm", "tier", "info", "COLD", "local"])
+        .env("RC_CONFIG_DIR", config.path())
+        .env("RC_HOST_local", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_local", &endpoint)
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(view["config"]["s3"]["bucket"], "archive");
+    assert_eq!(
+        view["stats"]["inventory"],
+        serde_json::json!({"totalSize":330,"numObjects":19})
+    );
+    assert_eq!(
+        view["stats"]["inventoryStatus"]["updatedAt"],
+        "2026-02-01T00:00:00Z"
+    );
+    for path in ["tiers?view=WITH_STATS", "tierStats?tier=COLD"] {
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap().target,
+            format!("/rustfs/admin/v5/{path}")
+        );
+    }
+    handle.join().unwrap();
+}
+
+#[test]
+fn tier_writes_bind_request_id_and_target_without_replaying() {
+    for (action, wrong) in [
+        ("add", false),
+        ("edit", false),
+        ("remove", false),
+        ("edit", true),
+        ("remove", true),
+    ] {
+        let config = tempfile::tempdir().unwrap();
+        let (endpoint, rx) = admin_support::start_routed_test_server(move |req| {
+            let body = match req.method.as_str() {
+                "GET" => {
+                    serde_json::json!({"tiers":[{"name":"COLD","provider":"s3","etag":"\"prior\""}]})
+                }
+                "DELETE" => {
+                    let id = if wrong {
+                        "other"
+                    } else {
+                        req.target.split("requestId=").nth(1).unwrap_or_default()
+                    };
+                    serde_json::json!({"name":format!("operations/tier-change-{id}"),"metadata":{"state":"SUCCEEDED","target":"tiers"},"done":true,"response":{}})
+                }
+                _ => {
+                    serde_json::json!({"name":if wrong{"tiers/OTHER"}else{"tiers/COLD"},"state":"ACTIVE","credentialsConfigured":true,"etag":"\"new\""})
+                }
+            };
+            ("200 OK", body.to_string())
+        });
+        let mut args = vec!["--json", "ilm", "tier", action];
+        if action == "add" {
+            args.push("s3");
+        }
+        args.extend(["COLD", "local"]);
+        if action == "add" {
+            args.extend([
+                "--endpoint",
+                "https://s3.example.org",
+                "--bucket",
+                "archive",
+            ]);
+        }
+        if action != "remove" {
+            args.extend([
+                "--access-key",
+                "test-access",
+                "--secret-key",
+                "fixture-secret",
+            ]);
+        }
+        let out = Command::new(rc_binary())
+            .args(args)
+            .env("RC_CONFIG_DIR", config.path())
+            .env("RC_HOST_local", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_local", &endpoint)
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .output()
+            .unwrap();
+        let calls = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(calls.len(), if action == "add" { 1 } else { 2 }, "{action}");
+        if action != "add" {
+            assert_eq!(calls[0].target, "/rustfs/admin/v5/tiers?view=WITH_STATS");
+        }
+        let req = calls.last().unwrap();
+        let (method, path) = match action {
+            "add" => ("POST", "tiers?tierId=COLD"),
+            "edit" => ("PATCH", "tiers/COLD?updateMask=credentials"),
+            _ => ("DELETE", "tiers/COLD?etag=%22prior%22"),
+        };
+        assert_eq!(req.method, method);
+        let id = req
+            .target
+            .strip_prefix(&format!("/rustfs/admin/v5/{path}&requestId="))
+            .unwrap();
+        rc_core::admin::recovery::validate_recovery_uuid(id).unwrap();
+        assert_eq!(&id[14..15], "4");
+        if action == "edit" {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["etag"], "\"prior\"");
+            assert_eq!(body["name"], "tiers/COLD");
+        }
+        assert_eq!(
+            out.status.success(),
+            !wrong,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if wrong {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("outcome is unknown"));
+        }
+    }
+}

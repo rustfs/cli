@@ -3,6 +3,17 @@ use rc_core::admin::{
     BackfillStartRequest, OnDemandMigrationConfigRequest, SkipExisting, TierConfig, TierCreds,
 };
 
+fn check_tier_write(value: Value, path: &str) -> Result<Value> {
+    if value["name"] != path
+        || value["state"] != "ACTIVE"
+        || value["credentialsConfigured"] != true
+        || revision(&value).is_err()
+    {
+        return Err(unknown_write());
+    }
+    Ok(value)
+}
+
 impl AdminClient {
     pub async fn v5_migration_set(
         &self,
@@ -159,16 +170,32 @@ impl AdminClient {
         }
     }
     async fn v5_tier_rows(&self) -> Result<Vec<Value>> {
-        self.pages("tiers", "tiers", &[], None).await
+        let rows = self
+            .pages("tiers", "tiers", &[("view", "WITH_STATS")], None)
+            .await?;
+        let mut names = std::collections::HashSet::new();
+        for row in &rows {
+            let name = field(row, "name")?;
+            resource("tiers", name)?;
+            if !names.insert(name) {
+                return Err(bad());
+            }
+        }
+        Ok(rows)
     }
     pub(in crate::admin) async fn v5_tiers(&self) -> Result<Vec<TierConfig>> {
         self.v5_tier_rows()
             .await?
             .into_iter()
             .map(|mut row| {
-                let provider = field(&row, "provider")?.to_string();
-                let name = id(field(&row, "name")?, "tiers")?.to_owned();
-                row["name"] = json!(name);
+                let provider = field(&row, "provider")?.to_ascii_lowercase();
+                let name = field(&row, "name")?.to_owned();
+                row.as_object_mut().ok_or_else(bad)?.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "name" | "endpoint" | "bucket" | "prefix" | "region"
+                    )
+                });
                 let mut config: TierConfig =
                     serde_json::from_value(json!({"type":provider,(provider):row}))
                         .map_err(|_| bad())?;
@@ -194,36 +221,60 @@ impl AdminClient {
             source["options"] = json!({"storageClass":class})
         }
         source["provider"] = json!(provider);
-        self.v5(
-            Method::POST,
-            "tiers",
-            &[("tierId", c.tier_name())],
-            Some(json!({"source":source,"credentials":creds})),
-        )
-        .await
-        .map(|_| ())
+        let path = resource("tiers", c.tier_name())?;
+        let value = self
+            .v5(
+                Method::POST,
+                "tiers",
+                &[
+                    ("tierId", c.tier_name()),
+                    ("requestId", &uuid::Uuid::new_v4().to_string()),
+                ],
+                Some(json!({"source":source,"credentials":creds})),
+            )
+            .await?;
+        check_tier_write(value, &path).map(|_| ())
     }
     pub async fn v5_change_tier(&self, name: &str, creds: Option<&TierCreds>) -> Result<Value> {
         let path = resource("tiers", name)?;
         let tiers = self.v5_tier_rows().await?;
         let row = tiers
             .iter()
-            .find(|v| v["name"] == path)
+            .find(|v| v["name"] == name)
             .ok_or_else(|| Error::NotFound("Tier".into()))?;
         let etag = revision(row)?;
+        let request_id = uuid::Uuid::new_v4().to_string();
         if let Some(creds) = creds {
-            self.v5(
-                Method::PATCH,
-                &path,
-                &[("updateMask", "credentials")],
-                Some(json!({"name":path,"etag":etag,"credentials":creds})),
-            )
-            .await
+            let value = self
+                .v5(
+                    Method::PATCH,
+                    &path,
+                    &[("updateMask", "credentials"), ("requestId", &request_id)],
+                    Some(json!({"name":path,"etag":etag,"credentials":creds})),
+                )
+                .await?;
+            check_tier_write(value, &path)
         } else {
-            operation(
-                self.v5(Method::DELETE, &path, &[("etag", etag)], None)
-                    .await?,
-            )
+            let value = self
+                .v5(
+                    Method::DELETE,
+                    &path,
+                    &[("etag", etag), ("requestId", &request_id)],
+                    None,
+                )
+                .await?;
+            if value["name"] != format!("operations/tier-change-{request_id}")
+                || value["metadata"]["target"] != "tiers"
+            {
+                return Err(unknown_write());
+            }
+            let value = operation(value)?;
+            if value["done"] == true
+                && (value["metadata"]["state"] != "SUCCEEDED" || value["response"] != json!({}))
+            {
+                return Err(unknown_write());
+            }
+            Ok(value)
         }
     }
     pub async fn v5_tier_mutation(

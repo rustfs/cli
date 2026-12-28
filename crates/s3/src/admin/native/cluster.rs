@@ -2,12 +2,64 @@ use super::*;
 
 fn pool_id(name: &str) -> Result<&str> {
     let key = name.strip_prefix("pools/").unwrap_or(name);
-    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if key.len() != 64
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
         return Err(Error::InvalidPath(
             "Use a stable pools/<id> from admin pool list".into(),
         ));
     }
     Ok(key)
+}
+
+fn select_pool<'a>(rows: &'a [Value], selector: &str, by_id: bool) -> Result<&'a Value> {
+    let (key, expected) = if let Ok(id) = pool_id(selector) {
+        ("name", json!(format!("pools/{id}")))
+    } else if by_id {
+        (
+            "poolIndex",
+            json!(
+                selector
+                    .parse::<usize>()
+                    .map_err(|_| Error::InvalidPath("Expected a zero-based pool index".into()))?
+            ),
+        )
+    } else {
+        (
+            "endpointSetHash",
+            json!(format!(
+                "sha256:{}",
+                hex::encode(Sha256::digest(selector.as_bytes()))
+            )),
+        )
+    };
+    let mut matches = rows.iter().filter(|row| row[key] == expected);
+    let row = matches
+        .next()
+        .ok_or_else(|| Error::NotFound("Pool".into()))?;
+    if matches.next().is_some() {
+        return Err(Error::Conflict("Ambiguous pool selector".into()));
+    }
+    pool_id(id(field(row, "name")?, "pools")?)?;
+    Ok(row)
+}
+
+fn check_decommission(value: Value, pool: &str, task: Option<&str>) -> Result<Value> {
+    let name = field(&value, "name").map_err(|_| unknown_write())?;
+    let state = value["progress"]["state"].as_str();
+    if id(name, "decommissions").and_then(pool_id).is_err()
+        || value["pools"] != json!([pool])
+        || revision(&value).is_err()
+        || match task {
+            Some(expected) => name != expected || state != Some("CANCELLED"),
+            None => !matches!(state, Some("RUNNING" | "QUEUED" | "COMPLETE")),
+        }
+    {
+        return Err(unknown_write());
+    }
+    Ok(value)
 }
 
 pub(in crate::admin) fn operation(v: Value) -> Result<Value> {
@@ -54,20 +106,67 @@ impl AdminClient {
         }
         Ok(json!({"pools":self.pages("pools","pools",&[("view","OPERATIONS")],None).await?}))
     }
+
+    pub async fn v5_pool_target(&self, pool: Option<&str>, by_id: bool) -> Result<Value> {
+        let Some(target) = pool.filter(|s| pool_id(s).is_err()) else {
+            return self.v5_pool(pool).await;
+        };
+        let rows = self
+            .pages("pools", "pools", &[("view", "OPERATIONS")], None)
+            .await?;
+        Ok(select_pool(&rows, target, by_id)?.clone())
+    }
+
     pub async fn v5_decommission(&self, pool: Option<&str>, action: &str) -> Result<Value> {
-        let name = pool.map(pool_id).transpose()?.map(|p| format!("pools/{p}"));
-        if action == "start" {
-            let name = name.ok_or_else(bad)?;
-            let topology = self
-                .v5(Method::GET, "pools", &[("view", "OPERATIONS")], None)
-                .await?;
-            return self
-                .v5_post(
-                    "decommissions",
-                    json!({"pools":[name],"etag":field(&topology,"snapshotEtag")?}),
-                )
-                .await;
+        if let Some(p) = pool {
+            pool_id(p)?;
         }
+        self.v5_decommission_target(pool, false, action).await
+    }
+
+    pub async fn v5_decommission_target(
+        &self,
+        pool: Option<&str>,
+        by_id: bool,
+        action: &str,
+    ) -> Result<Value> {
+        if action == "start" {
+            let selectors = pool.ok_or_else(bad)?;
+            let (rows, snapshot) = self
+                .pages_with_snapshot("pools", "pools", &[("view", "OPERATIONS")], None)
+                .await?;
+            let etag = snapshot.ok_or_else(bad)?;
+            let mut names = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for part in selectors.split(',') {
+                if part.is_empty() {
+                    return Err(Error::InvalidPath("Empty pool selector".into()));
+                }
+                let name = field(select_pool(&rows, part, by_id)?, "name")?;
+                if !seen.insert(name) {
+                    return Err(Error::InvalidPath("Duplicate pool selector".into()));
+                }
+                names.push(name);
+            }
+            // The server reserves the whole batch atomically and returns the first source's progress.
+            let value = self
+                .v5(
+                    Method::POST,
+                    "decommissions",
+                    &[("requestId", &uuid::Uuid::new_v4().to_string())],
+                    Some(json!({"pools":names,"etag":etag})),
+                )
+                .await?;
+            return check_decommission(value, names[0], None);
+        }
+        let name = match pool {
+            None => None,
+            Some(p) => Some(if let Ok(key) = pool_id(p) {
+                format!("pools/{key}")
+            } else {
+                field(&self.v5_pool_target(Some(p), by_id).await?, "name")?.to_owned()
+            }),
+        };
         let q = name.as_deref().map(|n| [("pool", n)]);
         let records = self
             .pages(
@@ -77,6 +176,12 @@ impl AdminClient {
                 None,
             )
             .await?;
+        for record in &records {
+            pool_id(id(field(record, "name")?, "decommissions")?)?;
+            if name.as_ref().is_some_and(|n| record["pools"] != json!([n])) {
+                return Err(bad());
+            }
+        }
         if action == "status" {
             return Ok(json!({"decommissions":records}));
         }
@@ -85,20 +190,27 @@ impl AdminClient {
                 "Expected exactly one decommission for this pool".into(),
             ));
         };
-        if !matches!(action, "clear" | "cancel")
-            || record["pools"] != json!([name.ok_or_else(bad)?])
-        {
+        if !matches!(action, "clear" | "cancel") || name.is_none() {
             return Err(bad());
         }
         let path = resource(
             "decommissions",
             id(field(record, "name")?, "decommissions")?,
         )?;
-        self.v5_post(
-            &format!("{path}:{action}"),
-            json!({"etag":revision(record)?}),
-        )
-        .await
+        let receipt = self
+            .v5_post(
+                &format!("{path}:{action}"),
+                json!({"etag":revision(record)?,"requestId":uuid::Uuid::new_v4().to_string()}),
+            )
+            .await?;
+        if action == "clear" {
+            return if receipt == json!({}) {
+                Ok(receipt)
+            } else {
+                Err(unknown_write())
+            };
+        }
+        check_decommission(receipt, name.as_deref().ok_or_else(bad)?, Some(&path))
     }
     pub async fn v5_rebalance(&self, action: &str) -> Result<Value> {
         match action {

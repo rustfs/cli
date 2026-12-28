@@ -57,3 +57,21 @@ fn pool_status_dispatches_by_id_pool_json() {
         json!({"name": "pools/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "state": "CONFIGURED", "erasureSets": 1, "stripeWidth": 4, "standardParity": 2, "rrsParity": 1, "totalBytes": "100", "usedBytes": "20", "etag": "\"p\""})
     );
 }
+
+#[test]
+fn pool_status_resolves_zero_based_index_and_command_line_from_snapshot() {
+    let row = json!({"name":format!("pools/{}", "b".repeat(64)), "poolIndex":2, "endpointSetHash":"sha256:d5091f6da56ee2831bf82ae4226e28ed67825e2e935fad7a3b719be47d764503"});
+    for selector in [vec!["2", "--by-id"], vec!["/data2"]] {
+        let mut args = vec!["pool", "status", "myalias"];
+        args.extend(selector);
+        let (out, _) = run(
+            &args,
+            vec![(
+                "GET",
+                "pools?view=OPERATIONS".into(),
+                json!({"snapshotEtag":"\"snapshot\"","pools":[row]}),
+            )],
+        );
+        assert_eq!(out, row);
+    }
+}
