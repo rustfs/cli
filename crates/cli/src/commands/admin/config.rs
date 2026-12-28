@@ -1,6 +1,8 @@
 //! RustFS server configuration commands with client-side preflight planning.
 
-use clap::{Args, Subcommand};
+mod v5;
+
+use clap::{Args, Subcommand, ValueEnum};
 use rc_core::Error;
 use rc_core::admin::{
     ConfigApi, ConfigDiff, ConfigDocument, ConfigHistoryEntry, ModuleSwitches,
@@ -19,10 +21,15 @@ use crate::exit_code::ExitCode;
 use crate::output::Formatter;
 use crate::private_file::write_private_file;
 
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum ConfigVersion {
+    V5,
+}
+
 #[derive(Subcommand, Debug)]
 #[command(disable_help_subcommand = true)]
 pub enum ConfigCommands {
-    /// Read persisted settings and environment overrides for a subsystem or target
+    /// Read persisted settings for a subsystem or target
     Get(GetArgs),
     /// Set one or more keys after showing a preflight diff
     Set(SetArgs),
@@ -45,12 +52,18 @@ pub enum ConfigCommands {
 
 #[derive(Args, Debug)]
 pub struct GetArgs {
+    /// Use v5 for the persisted section only, without environment overrides
+    #[arg(long, value_enum)]
+    api_version: Option<ConfigVersion>,
     pub alias: String,
     pub selector: String,
 }
 
 #[derive(Args, Debug)]
 pub struct SetArgs {
+    /// Use v5 for a conditional update of a supported section
+    #[arg(long, value_enum)]
+    api_version: Option<ConfigVersion>,
     pub alias: String,
     pub scope: String,
     /// Assignments as KEY=VALUE or KEY=@PATH for protected value-file input
@@ -62,6 +75,9 @@ pub struct SetArgs {
 
 #[derive(Args, Debug)]
 pub struct DeleteArgs {
+    /// Use v5 to reset specified keys to their server defaults
+    #[arg(long, value_enum)]
+    api_version: Option<ConfigVersion>,
     pub alias: String,
     pub scope: String,
     pub keys: Vec<String>,
@@ -71,6 +87,9 @@ pub struct DeleteArgs {
 
 #[derive(Args, Debug)]
 pub struct HelpArgs {
+    /// Use v5 to inspect the field schema of one subsystem
+    #[arg(long, value_enum, default_value = "v5")]
+    api_version: ConfigVersion,
     pub alias: String,
     pub subsystem: Option<String>,
     pub key: Option<String>,
@@ -80,6 +99,9 @@ pub struct HelpArgs {
 
 #[derive(Args, Debug)]
 pub struct HistoryArgs {
+    /// Use v5 to list revision references without historical values
+    #[arg(long, value_enum, default_value = "v5")]
+    api_version: ConfigVersion,
     pub alias: String,
     #[arg(long, default_value_t = 10, value_parser = parse_positive_usize)]
     pub count: usize,
@@ -258,7 +280,76 @@ pub async fn execute(command: ConfigCommands, formatter: &Formatter) -> ExitCode
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_with_api(command, &client, formatter).await
+    let result = match command {
+        ConfigCommands::ModuleSwitch(ModuleSwitchCommands::Get(_)) => {
+            return match client.v5_module_switches(None, false).await {
+                Ok(v) => super::emit_v5(Ok(v), formatter),
+                Err(Error::NotFound(_)) => emit_error(
+                    &Error::UnsupportedFeature(
+                        "Server does not advertise module switch operations".into(),
+                    ),
+                    formatter,
+                ),
+                Err(e) => emit_error(&e, formatter),
+            };
+        }
+        ConfigCommands::ModuleSwitch(ModuleSwitchCommands::Set(args)) => {
+            return super::emit_v5(
+                client
+                    .v5_module_switches(Some((args.notify, args.audit)), args.dry_run)
+                    .await,
+                formatter,
+            );
+        }
+        ConfigCommands::Restore(args) => {
+            if !args.dry_run && !args.yes {
+                return formatter
+                    .fail(ExitCode::UsageError, "To restore configuration, pass --yes");
+            }
+            return super::emit_v5(
+                client
+                    .v5_config_restore(&args.restore_id, args.dry_run)
+                    .await,
+                formatter,
+            );
+        }
+        ConfigCommands::Get(args) if args.api_version.is_some() => {
+            v5::get(args, &client, formatter).await
+        }
+        ConfigCommands::Help(args) if args.api_version == ConfigVersion::V5 => {
+            v5::help(args, &client, formatter).await
+        }
+        ConfigCommands::History(args) if args.api_version == ConfigVersion::V5 => {
+            v5::history(args, &client, formatter).await
+        }
+        ConfigCommands::Set(args) if args.api_version.is_some() => {
+            v5::change(
+                &client,
+                &args.scope,
+                &args.assignments,
+                false,
+                args.dry_run,
+                formatter,
+            )
+            .await
+        }
+        ConfigCommands::Delete(args) if args.api_version.is_some() => {
+            v5::change(
+                &client,
+                &args.scope,
+                &args.keys,
+                true,
+                args.dry_run,
+                formatter,
+            )
+            .await
+        }
+        directives => return execute_with_api(directives, &client, formatter).await,
+    };
+    result.map_or_else(
+        |error| emit_error(&error, formatter),
+        |()| ExitCode::Success,
+    )
 }
 
 impl ConfigCommands {
@@ -320,13 +411,20 @@ async fn set(args: SetArgs, api: &dyn ConfigApi, formatter: &Formatter) -> rc_co
     let assignments = resolve_assignments(&args.assignments)?;
     let directive = format!("{} {}", args.scope, assignments.join(" "));
     validate_config_directive(&directive, false)?;
+    validate_config_import(&directive)?;
     let warning = validate_server_keys(api, &args.scope).await?;
-    let current = api.get_config(&args.scope).await?;
+    let current = api
+        .get_config(args.scope.split(':').next().unwrap_or(&args.scope))
+        .await?;
     let diff = config_mutation_diff(&current.content, &directive, false)?;
     let applied = if args.dry_run {
         None
     } else {
-        Some(api.set_config(&directive).await?.applied_dynamically)
+        Some(
+            api.set_config(&directive, &current.etag)
+                .await?
+                .applied_dynamically,
+        )
     };
     emit_mutation(
         "config.set",
@@ -357,7 +455,11 @@ async fn delete(
     let applied = if args.dry_run {
         None
     } else {
-        Some(api.delete_config(&directive).await?.applied_dynamically)
+        Some(
+            api.delete_config(&directive, &current.etag)
+                .await?
+                .applied_dynamically,
+        )
     };
     emit_mutation(
         "config.delete",
@@ -525,7 +627,11 @@ async fn import(
     let current = api.get_full_config().await?;
     let diff = config_import_diff(&current.content, &content)?;
     if !args.dry_run {
-        api.import_config(&ConfigDocument { content }).await?;
+        api.import_config(&ConfigDocument {
+            content,
+            etag: current.etag,
+        })
+        .await?;
     }
     emit_mutation(
         "config.import",
@@ -639,6 +745,9 @@ fn emit_mutation(
     output(formatter, changed, &data, || {
         if let Some(warning) = &data.warning {
             formatter.warning(warning);
+        }
+        if changed && data.applied_dynamically == Some(false) {
+            formatter.warning("Live reload is unconfirmed. A restart may be required.");
         }
         formatter.println(if dry_run {
             "Preflight diff:"
@@ -933,12 +1042,14 @@ mod tests {
     impl ConfigApi for TestApi {
         async fn get_config(&self, _selector: &str) -> rc_core::Result<ConfigDocument> {
             Ok(ConfigDocument {
+                etag: "test".into(),
                 content: "scanner speed=default cycle=10".to_string(),
             })
         }
 
         async fn get_full_config(&self) -> rc_core::Result<ConfigDocument> {
             Ok(ConfigDocument {
+                etag: "test".into(),
                 content:
                     "scanner speed=default cycle=10\nidentity_openid client_secret=super-secret"
                         .to_string(),
@@ -948,6 +1059,7 @@ mod tests {
         async fn set_config(
             &self,
             _directive: &str,
+            _etag: &str,
         ) -> rc_core::Result<rc_core::admin::ConfigMutationResult> {
             self.mutations.fetch_add(1, Ordering::SeqCst);
             Ok(rc_core::admin::ConfigMutationResult {
@@ -958,6 +1070,7 @@ mod tests {
         async fn delete_config(
             &self,
             _directive: &str,
+            _etag: &str,
         ) -> rc_core::Result<rc_core::admin::ConfigMutationResult> {
             self.mutations.fetch_add(1, Ordering::SeqCst);
             Ok(rc_core::admin::ConfigMutationResult {
@@ -1038,6 +1151,7 @@ mod tests {
         let api = test_api();
         let code = execute_with_api(
             ConfigCommands::Set(SetArgs {
+                api_version: None,
                 alias: "local".to_string(),
                 scope: "scanner".to_string(),
                 assignments: vec!["speed=fast".to_string()],
@@ -1056,6 +1170,7 @@ mod tests {
         let api = test_api();
         let code = execute_with_api(
             ConfigCommands::Set(SetArgs {
+                api_version: None,
                 alias: "local".to_string(),
                 scope: "scanner".to_string(),
                 assignments: vec!["speed=fast".to_string()],
@@ -1074,6 +1189,7 @@ mod tests {
         let api = test_api();
         let code = execute_with_api(
             ConfigCommands::Set(SetArgs {
+                api_version: None,
                 alias: "local".to_string(),
                 scope: "scanner".to_string(),
                 assignments: vec!["speed".to_string()],
@@ -1092,6 +1208,7 @@ mod tests {
         let api = test_api();
         let success = execute_with_api(
             ConfigCommands::Delete(DeleteArgs {
+                api_version: None,
                 alias: "local".to_string(),
                 scope: "scanner".to_string(),
                 keys: vec!["speed".to_string()],
@@ -1103,6 +1220,7 @@ mod tests {
         .await;
         let invalid = execute_with_api(
             ConfigCommands::Delete(DeleteArgs {
+                api_version: None,
                 alias: "local".to_string(),
                 scope: ":bad".to_string(),
                 keys: Vec::new(),
@@ -1316,6 +1434,7 @@ mod tests {
 
         let code = execute_with_api(
             ConfigCommands::Set(SetArgs {
+                api_version: None,
                 alias: "local".to_string(),
                 scope: "scanner".to_string(),
                 assignments: vec!["future_key=value".to_string()],

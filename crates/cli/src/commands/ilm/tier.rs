@@ -5,7 +5,7 @@
 use clap::{Args, Subcommand};
 use comfy_table::{ContentArrangement, Table};
 use rc_core::admin::recovery::validate_recovery_uuid;
-use rc_core::admin::{AdminApi, TierConfig, TierCreds, TierMutationStatus, TierType};
+use rc_core::admin::{AdminApi, TierConfig, TierCreds, TierType};
 use serde::{Deserialize, Serialize};
 
 use crate::exit_code::ExitCode;
@@ -598,23 +598,10 @@ async fn execute_remove(args: RemoveTierArgs, output_config: OutputConfig) -> Ex
         Err(code) => return code,
     };
 
-    match client.remove_tier(&args.tier_name, args.force).await {
-        Ok(()) => {
-            if formatter.is_json() {
-                formatter.json(&TierOperationOutput {
-                    tier_name: args.tier_name,
-                    action: "removed".to_string(),
-                });
-            } else {
-                formatter.success(&format!("Tier '{}' removed successfully.", args.tier_name));
-            }
-            ExitCode::Success
-        }
-        Err(error) => {
-            formatter.error(&format!("Failed to remove tier: {error}"));
-            ExitCode::GeneralError
-        }
-    }
+    crate::commands::admin::emit_v5(
+        client.v5_change_tier(&args.tier_name, None).await,
+        &formatter,
+    )
 }
 
 async fn execute_tier_status(args: TierStatusArgs, output_config: OutputConfig) -> ExitCode {
@@ -624,11 +611,11 @@ async fn execute_tier_status(args: TierStatusArgs, output_config: OutputConfig) 
         Err(code) => return code,
     };
 
-    render_tier_mutation(
-        &formatter,
+    crate::commands::admin::emit_v5(
         client
-            .tier_mutation_status(&args.target.tier_name, args.mutation_id.as_deref())
+            .v5_tier_mutation(&args.target.tier_name, args.mutation_id.as_deref(), false)
             .await,
+        &formatter,
     )
 }
 
@@ -642,36 +629,12 @@ async fn execute_tier_cancel(
         Err(code) => return code,
     };
 
-    render_tier_mutation(
-        &formatter,
+    crate::commands::admin::emit_v5(
         client
-            .cancel_tier_mutation(&args.target.tier_name, &args.mutation_id)
+            .v5_tier_mutation(&args.target.tier_name, Some(&args.mutation_id), true)
             .await,
+        &formatter,
     )
-}
-
-fn render_tier_mutation(
-    formatter: &Formatter,
-    result: rc_core::Result<TierMutationStatus>,
-) -> ExitCode {
-    let status = match result {
-        Ok(status) => status,
-        Err(error) => {
-            let code = crate::commands::exit_code_for_core_error(&error);
-            return formatter.fail(code, &error.to_string());
-        }
-    };
-    if formatter.is_json() {
-        formatter.json(&status);
-    } else {
-        formatter.println(&format!("Tier {}", formatter.sanitize_text(&status.tier)));
-        formatter.println(&format!("Mutation {}", status.mutation_id));
-        formatter.println(&format!("Kind {}", formatter.sanitize_text(&status.kind)));
-        formatter.println(&format!("State {}", formatter.sanitize_text(&status.state)));
-        formatter.println(&format!("Progress sequence {}", status.progress_seq));
-        formatter.println(&format!("Idle time {} ms", status.idle_millis));
-    }
-    ExitCode::Success
 }
 
 // ==================== Helpers ====================

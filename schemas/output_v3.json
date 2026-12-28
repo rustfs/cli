@@ -2607,8 +2607,20 @@
         "query_command",
         "resume_command"
       ],
+      "oneOf": [
+        {
+          "properties": {"format_version": {"const": 1}},
+          "not": {"anyOf": [{"required": ["admin_endpoint"]}, {"required": ["deployment_id"]}]}
+        },
+        {
+          "properties": {"format_version": {"const": 2}},
+          "required": ["admin_endpoint", "deployment_id"]
+        }
+      ],
       "properties": {
-        "format_version": {"const": 1},
+        "format_version": {"type": "integer"},
+        "admin_endpoint": {"type": "string", "minLength": 1},
+        "deployment_id": {"type": "string", "format": "uuid"},
         "alias": {"type": "string"},
         "endpoint": {"type": "string"},
         "job": {"$ref": "#/definitions/integrityJob"},

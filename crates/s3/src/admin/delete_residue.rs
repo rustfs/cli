@@ -14,10 +14,7 @@ pub struct DeleteResidueClient(AdminClient);
 
 impl DeleteResidueClient {
     pub fn new(alias: &Alias) -> Result<Self> {
-        Ok(Self(AdminClient::with_builder(
-            alias,
-            reqwest::Client::builder().retry(reqwest::retry::never()),
-        )?))
+        Ok(Self(AdminClient::for_recovery_write(alias)?))
     }
 
     async fn request<T: DeserializeOwned>(
@@ -29,7 +26,7 @@ impl DeleteResidueClient {
     ) -> Result<T> {
         let request = self.0.request_bounded_bytes_url(
             method,
-            self.0.admin_v4_url(path),
+            format!("{}/rustfs/admin/v5{path}", self.0.endpoint),
             Some(query),
             body,
             BoundedJsonResponse {
@@ -115,13 +112,17 @@ impl DeleteResidueApi for DeleteResidueClient {
             return Err(Error::InvalidPath("limit must be between 1 and 64".into()));
         }
         let limit_arg = limit.to_string();
-        let mut query = vec![("bucket", bucket), ("limit", limit_arg.as_str())];
+        let mut query = vec![
+            ("view", "DETAIL"),
+            ("bucket", bucket),
+            ("limit", limit_arg.as_str()),
+        ];
         if let Some(cursor) = cursor {
             validate_recovery_uuid(cursor)?;
             query.push(("cursor", cursor));
         }
         let page: DeleteResiduePage = self
-            .request(Method::GET, "/heal/delete-residue", &query, None)
+            .request(Method::GET, "/deleteResidues", &query, None)
             .await?;
         if page.bucket != bucket
             || validate_recovery_uuid(&page.incarnation).is_err()
@@ -147,21 +148,7 @@ impl DeleteResidueApi for DeleteResidueClient {
     }
 
     async fn inspect(&self, target: &DeleteResidueTarget) -> Result<DeleteResidueInspection> {
-        validate_target(target)?;
-        let pool = target.pool.to_string();
-        let set = target.set.to_string();
-        let query = [
-            ("bucket", target.bucket.as_str()),
-            ("object", target.object.as_str()),
-            ("pool", &pool),
-            ("set", &set),
-        ];
-        validate_observation(
-            self.request(Method::GET, "/heal/delete-residue/inspect", &query, None)
-                .await?,
-            target,
-            false,
-        )
+        self.inspection(target).await.map(|(report, _)| report)
     }
 
     async fn discard(
@@ -173,27 +160,64 @@ impl DeleteResidueApi for DeleteResidueClient {
         if !valid_digest(expected_fingerprint) {
             return Err(Error::InvalidPath("expected-fingerprint must be the 64-character lowercase hex fingerprint from inspection".into()));
         }
-        #[derive(serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Discard<'a> {
-            #[serde(flatten)]
-            target: &'a DeleteResidueTarget,
-            expected_fingerprint: &'a str,
+        let (report, name) = self.inspection(target).await?;
+        let name = name
+            .ok_or_else(|| Error::Conflict("No delete residue is available to discard".into()))?;
+        if report.fingerprint.as_deref() != Some(expected_fingerprint) {
+            return Err(Error::Conflict(
+                "Delete residue changed since inspection".into(),
+            ));
         }
-        let body = serde_json::to_vec(&Discard {
-            target,
-            expected_fingerprint,
-        })?;
+        let body = serde_json::to_vec(
+            &serde_json::json!({"expectedFingerprint":expected_fingerprint,"requestId":uuid::Uuid::new_v4().to_string()}),
+        )?;
         validate_observation(
             self.request(
                 Method::POST,
-                "/heal/delete-residue/discard",
-                &[],
+                &format!("/{name}:discard"),
+                &[("view", "DETAIL")],
                 Some(&body),
             )
             .await?,
             target,
             true,
         )
+    }
+}
+impl DeleteResidueClient {
+    async fn inspection(
+        &self,
+        target: &DeleteResidueTarget,
+    ) -> Result<(DeleteResidueInspection, Option<String>)> {
+        validate_target(target)?;
+        let pool = target.pool.to_string();
+        let set = target.set.to_string();
+        let query = [
+            ("bucket", target.bucket.as_str()),
+            ("object", target.object.as_str()),
+            ("pool", &pool),
+            ("set", &set),
+        ];
+
+        let mut response: serde_json::Value = self
+            .request(Method::GET, "/deleteResidueInspection", &query, None)
+            .await?;
+        let path = response
+            .get("name")
+            .map(|name| {
+                super::native::resource(
+                    "deleteResidues",
+                    super::native::id(
+                        name.as_str().ok_or_else(super::native::bad)?,
+                        "deleteResidues",
+                    )?,
+                )
+            })
+            .transpose()?;
+        let fields = response.as_object_mut().ok_or_else(super::native::bad)?;
+        fields.remove("name");
+        fields.remove("etag");
+        let report = serde_json::from_value(response).map_err(|_| super::native::bad())?;
+        Ok((validate_observation(report, target, false)?, path))
     }
 }

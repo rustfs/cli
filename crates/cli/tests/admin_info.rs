@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use admin_support::{rc_binary, rc_host_alias, start_admin_test_server};
 
-const BETA9_INFO_RESPONSE: &str = r#"{"info":{"mode":"distributed","deploymentID":"deployment-123","servers":[{"endpoint":"http://node1:9000","state":"online","version":"1.0.0-beta.9","drives":[{"endpoint":"http://node1:9000/data1","path":"/data1","state":"ok","totalspace":100,"usedspace":40,"availspace":60,"pool_index":1,"set_index":2,"disk_index":3}]}]},"admin_discovery":{"runtimeCapabilities":"/rustfs/admin/v4/runtime/capabilities","clusterSnapshot":"/rustfs/admin/v4/cluster/snapshot","extensionsCatalog":"/rustfs/admin/v4/extensions/catalog"}}"#;
+const BETA9_INFO_RESPONSE: &str = r#"{"info":{"mode":"distributed","deploymentID":"deployment-123","servers":[{"endpoint":"http://node1:9000","state":"online","version":"1.0.0-beta.9","drives":[{"endpoint":"http://node1:9000/data1","path":"/data1","state":"ok","totalspace":100,"usedspace":40,"availspace":60,"pool_index":1,"set_index":2,"disk_index":3}]}]},"admin_discovery":{"runtimeCapabilities":"/rustfs/admin/v5/runtimeCapabilities","clusterSnapshot":"/rustfs/admin/v5/clusterSnapshot?view=DETAIL","extensionsCatalog":"/rustfs/admin/v5/extensions?view=DETAIL"}}"#;
 const UNAVAILABLE_STATS_INFO_RESPONSE: &str = r#"{"info":{"mode":"distributed","deploymentID":"deployment-123","buckets":{"count":0,"error":"data usage snapshot unavailable"},"objects":{"count":0,"error":"data usage snapshot unavailable"},"servers":[]}}"#;
 
 #[test]
@@ -19,6 +19,7 @@ fn cluster_info_displays_disk_location_indexes_from_snake_case_fields() {
         .args(["admin", "info", "cluster", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -47,7 +48,7 @@ fn cluster_info_displays_disk_location_indexes_from_snake_case_fields() {
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
     assert_eq!(request.method, "GET");
-    assert_eq!(request.target, "/rustfs/admin/v3/info");
+    assert_eq!(request.target, "/rustfs/admin/v5/cluster?view=DETAIL");
 
     handle.join().expect("admin test server finished");
 }
@@ -61,6 +62,7 @@ fn cluster_info_marks_unavailable_counts_instead_of_reporting_zero() {
         .args(["admin", "info", "cluster", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -86,7 +88,7 @@ fn cluster_info_marks_unavailable_counts_instead_of_reporting_zero() {
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
     assert_eq!(request.method, "GET");
-    assert_eq!(request.target, "/rustfs/admin/v3/info");
+    assert_eq!(request.target, "/rustfs/admin/v5/cluster?view=DETAIL");
 
     handle.join().expect("admin test server finished");
 }
@@ -100,6 +102,7 @@ fn server_info_reads_servers_from_beta9_info_response() {
         .args(["admin", "info", "server", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -117,7 +120,7 @@ fn server_info_reads_servers_from_beta9_info_response() {
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
     assert_eq!(request.method, "GET");
-    assert_eq!(request.target, "/rustfs/admin/v3/info");
+    assert_eq!(request.target, "/rustfs/admin/v5/cluster?view=DETAIL");
 
     handle.join().expect("admin test server finished");
 }
@@ -131,6 +134,7 @@ fn disk_info_reads_disks_from_beta9_info_response() {
         .args(["admin", "info", "disk", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -149,7 +153,7 @@ fn disk_info_reads_disks_from_beta9_info_response() {
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
     assert_eq!(request.method, "GET");
-    assert_eq!(request.target, "/rustfs/admin/v3/info");
+    assert_eq!(request.target, "/rustfs/admin/v5/cluster?view=DETAIL");
 
     handle.join().expect("admin test server finished");
 }

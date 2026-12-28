@@ -1,31 +1,33 @@
 //! Site replication commands (`rc admin replicate`).
 //!
-//! Mirrors `mc admin replicate` against the RustFS native admin API
-//! (`/rustfs/admin/v3/site-replication/*`). Peer sites are given as
+//! Uses the RustFS Admin API v5. Peer sites are given as
 //! configured alias names; their endpoints and credentials are resolved
 //! from the local alias store.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use serde::Serialize;
+#[cfg(test)]
 use serde_json::Value;
 
 use super::{get_admin_client, normalize_admin_alias};
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
 use rc_core::admin::{
-    AdminApi, PeerSiteSpec, ReplicateEditStatus, SiteRemoveSpec, SiteRemoveV2Spec,
-    SiteReplicationInfo, SiteReplicationPeer, SiteReplicationRepairApi,
-    SiteReplicationRepairOperationStatus, SiteReplicationRepairPreflight,
-    SiteReplicationResyncOperation, SiteReplicationResyncStatus, SiteStatusOptions,
-    validate_site_replication_ca_bundle, validate_site_replication_repair_operation_id,
-    validate_site_replication_repair_token,
+    AdminApi, PeerSiteSpec, ReplicateEditStatus, SiteReplicationPeer,
+    SiteReplicationResyncOperation, SiteStatusOptions, validate_site_replication_ca_bundle,
+    validate_site_replication_repair_operation_id,
 };
-use rc_core::{AliasManager, Error};
+#[cfg(test)]
+use rc_core::admin::{SiteReplicationInfo, SiteReplicationResyncStatus};
+use rc_core::{Alias, AliasManager, Error};
 use rc_s3::AdminClient;
+
+mod admin_endpoints;
 
 /// Site replication subcommands
 #[derive(Subcommand, Debug)]
@@ -58,6 +60,10 @@ pub struct AddArgs {
     /// Alias names of the sites to link (first is the request target)
     #[arg(required = true, num_args = 2..)]
     pub aliases: Vec<String>,
+
+    /// Replicate lifecycle expiration rules across the sites
+    #[arg(long)]
+    pub replicate_ilm_expiry: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -78,6 +84,10 @@ pub struct EditArgs {
     /// Replace the peer endpoint with a safe HTTP(S) origin
     #[arg(long)]
     pub endpoint: Option<String>,
+
+    /// Alias holding the selected peer's management address and credentials
+    #[arg(long)]
+    pub peer_alias: Option<String>,
 
     /// Rename the selected peer
     #[arg(long)]
@@ -154,10 +164,10 @@ pub struct RepairArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum RepairCommands {
-    /// Create a local-only repair plan and preflight token
+    /// Preview repairs without applying them
     DryRun(RepairDryRunArgs),
 
-    /// Execute or resume a repair using the exact preflight token and operation ID
+    /// Execute or resume a repair using a stable request UUID
     Execute(RepairExecuteArgs),
 
     /// Read a durable repair snapshot from a fresh process
@@ -175,8 +185,8 @@ pub struct RepairExecuteArgs {
     /// Alias name of the server
     pub alias: String,
 
-    /// Complete server-issued preflight token from a separate dry-run
-    #[arg(long)]
+    /// Retired legacy option, rejected before sending a request
+    #[arg(long, hide = true, default_value = "")]
     pub preflight_token: String,
 
     /// Stable UUID retained and reused for retries
@@ -279,10 +289,7 @@ pub async fn execute(cmd: ReplicateCommands, formatter: &Formatter) -> ExitCode 
     }
 }
 
-fn resolve_peer_sites(
-    aliases: &[String],
-    formatter: &Formatter,
-) -> Result<Vec<PeerSiteSpec>, ExitCode> {
+fn resolve_peer_aliases(aliases: &[String], formatter: &Formatter) -> Result<Vec<Alias>, ExitCode> {
     let alias_manager = match AliasManager::new() {
         Ok(am) => am,
         Err(e) => {
@@ -291,7 +298,7 @@ fn resolve_peer_sites(
         }
     };
 
-    let mut sites = Vec::with_capacity(aliases.len());
+    let mut peers = Vec::with_capacity(aliases.len());
     for name in aliases {
         let alias = match alias_manager.get(name) {
             Ok(a) => a,
@@ -306,49 +313,49 @@ fn resolve_peer_sites(
             ));
             return Err(ExitCode::GeneralError);
         }
-        sites.push(PeerSiteSpec {
+        peers.push(alias);
+    }
+    Ok(peers)
+}
+
+async fn execute_add(args: AddArgs, formatter: &Formatter) -> ExitCode {
+    let aliases = match resolve_peer_aliases(&args.aliases, formatter) {
+        Ok(aliases) => aliases,
+        Err(code) => return code,
+    };
+    let client = match get_admin_client(&args.aliases[0], formatter) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let mut sites = aliases
+        .iter()
+        .map(|alias| PeerSiteSpec {
             name: alias.name.clone(),
             endpoint: alias.endpoint.clone(),
             access_key: alias.access_key.clone(),
             secret_key: alias.secret_key.clone(),
             skip_tls_verify: alias.insecure,
             ca_cert_pem: String::new(),
-        });
-    }
-    Ok(sites)
-}
-
-async fn execute_add(args: AddArgs, formatter: &Formatter) -> ExitCode {
-    let sites = match resolve_peer_sites(&args.aliases, formatter) {
-        Ok(s) => s,
-        Err(code) => return code,
+        })
+        .collect::<Vec<_>>();
+    let registration = match admin_endpoints::has_split_endpoints(&aliases) {
+        Ok(true) => admin_endpoints::register_add_sites(&aliases, &mut sites).await,
+        Ok(false) => Ok(()),
+        Err(error) => Err(error),
     };
-
-    let client = match get_admin_client(&args.aliases[0], formatter) {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
-
-    match client.site_replication_add(&sites).await {
-        Ok(result) => {
-            if formatter.is_json() {
-                formatter.json(&result);
-            } else {
-                formatter.success(&format!(
-                    "Site replication configured across: {}",
-                    args.aliases.join(", ")
-                ));
-                if let Some(status) = result.get("status").and_then(|v| v.as_str()) {
-                    formatter.println(&format!("  Status: {status}"));
-                }
-            }
-            ExitCode::Success
-        }
-        Err(e) => {
-            formatter.error(&format!("Failed to add site replication: {e}"));
-            ExitCode::GeneralError
-        }
+    if let Err(error) = registration {
+        formatter.error(&format!(
+            "Failed to register site replication endpoints: {error}"
+        ));
+        return ExitCode::from_i32(error.exit_code()).unwrap_or(ExitCode::GeneralError);
     }
+
+    super::emit_v5(
+        client
+            .v5_add_sites(&aliases, &sites, args.replicate_ilm_expiry)
+            .await,
+        formatter,
+    )
 }
 
 async fn execute_info(args: InfoArgs, formatter: &Formatter) -> ExitCode {
@@ -357,36 +364,7 @@ async fn execute_info(args: InfoArgs, formatter: &Formatter) -> ExitCode {
         Err(error) => return emit_admin_error(formatter, &error, "site_replication_info", false),
     };
 
-    match client.site_replication_info().await {
-        Ok(info) => {
-            let safe_info = SafeSiteReplicationInfo::from(&info);
-            if formatter.is_json() {
-                formatter.json(&admin_success_output(
-                    "site_replication_info",
-                    info_resource(&info, &args.alias),
-                    false,
-                    safe_info,
-                ));
-            } else {
-                if !info.enabled {
-                    formatter.println("Site replication is not configured.");
-                } else {
-                    if !info.name.is_empty() {
-                        formatter
-                            .println(&format!("Cluster: {}", formatter.sanitize_text(&info.name)));
-                    }
-                    formatter.println("Sites:");
-                    for site in &info.sites {
-                        let name = formatter.sanitize_text(site.name().unwrap_or("-"));
-                        let endpoint = formatter.sanitize_text(site.endpoint().unwrap_or("-"));
-                        formatter.println(&format!("  {name}  {endpoint}"));
-                    }
-                }
-            }
-            ExitCode::Success
-        }
-        Err(e) => emit_admin_error(formatter, &e, "site_replication_info", false),
-    }
+    super::emit_v5(client.v5_site_info().await, formatter)
 }
 
 async fn execute_edit(args: EditArgs, formatter: &Formatter) -> ExitCode {
@@ -400,6 +378,7 @@ async fn execute_edit(args: EditArgs, formatter: &Formatter) -> ExitCode {
         );
     }
     if args.endpoint.is_none()
+        && args.peer_alias.is_none()
         && args.name.is_none()
         && !args.skip_tls_verify
         && !args.verify_tls
@@ -439,12 +418,20 @@ async fn execute_edit(args: EditArgs, formatter: &Formatter) -> ExitCode {
         }
     };
 
-    let client = match load_admin_client(&args.alias) {
-        Ok(client) => client,
+    let (client, coordinator) = match load_admin_client_with_alias(&args.alias) {
+        Ok(context) => context,
         Err(error) => {
             return emit_admin_error(formatter, &error, "site_replication_edit", true);
         }
     };
+    if (args.skip_tls_verify || args.verify_tls || args.clear_ca_cert || args.ca_cert.is_some())
+        && args.peer_alias.is_none()
+    {
+        return formatter.fail(
+            ExitCode::UsageError,
+            "Use --peer-alias for verified peer certificate changes",
+        );
+    }
     let info = match client.site_replication_info().await {
         Ok(info) => info,
         Err(error) => {
@@ -501,7 +488,8 @@ async fn execute_edit(args: EditArgs, formatter: &Formatter) -> ExitCode {
         );
     }
 
-    if edited_semantics == original_semantics {
+    let peer_changed = edited_semantics != original_semantics;
+    if !peer_changed && args.peer_alias.is_none() {
         return emit_admin_message_error(
             formatter,
             ExitCode::UsageError,
@@ -511,7 +499,47 @@ async fn execute_edit(args: EditArgs, formatter: &Formatter) -> ExitCode {
         );
     }
 
-    match client.site_replication_edit(&edited).await {
+    if let Some(peer_alias_name) = &args.peer_alias {
+        let registration = async {
+            if edited_semantics.skip_tls_verify {
+                return Err(Error::Config(
+                    "Site registration requires peer TLS certificate verification".to_string(),
+                ));
+            }
+            let peer_alias = AliasManager::new()?.get(normalize_admin_alias(peer_alias_name))?;
+            admin_endpoints::register_edited_site(
+                &coordinator,
+                &peer_alias,
+                &info,
+                &edited_semantics.deployment_id,
+                &edited_semantics.endpoint,
+                edited.ca_cert_pem().unwrap_or_default(),
+            )
+            .await
+        }
+        .await;
+        if let Err(error) = registration {
+            return emit_admin_error(
+                formatter,
+                &error,
+                "site_replication_edit",
+                mutation_was_attempted(true, &error),
+            );
+        }
+    }
+    if args.peer_alias.is_some() {
+        edited.set_ca_cert_pem(String::new());
+    }
+    let status = if peer_changed {
+        client.site_replication_edit(&edited).await
+    } else {
+        Ok(ReplicateEditStatus {
+            success: true,
+            status: "Management endpoint updated".to_string(),
+            ..Default::default()
+        })
+    };
+    match status {
         Ok(status) => {
             let resource = edited
                 .deployment_id()
@@ -592,7 +620,7 @@ async fn execute_resync_request(
     formatter: &Formatter,
 ) -> ExitCode {
     let operation_name = resync_operation_name(operation);
-    let mutation = operation.is_mutation();
+
     if selector.trim().is_empty() {
         return emit_admin_message_error(
             formatter,
@@ -602,68 +630,13 @@ async fn execute_resync_request(
             "Site selector must not be empty".to_string(),
         );
     }
-    let (client, local_endpoint) = match load_admin_client_with_endpoint(alias_name) {
+    let client = match load_admin_client(alias_name) {
         Ok(context) => context,
         Err(error) => {
             return emit_admin_error(formatter, &error, operation_name, false);
         }
     };
-    let info = match client.site_replication_info().await {
-        Ok(info) => info,
-        Err(error) => {
-            return emit_admin_error(formatter, &error, operation_name, false);
-        }
-    };
-    let selected = match info.resolve_peer(selector) {
-        Ok(peer) => peer,
-        Err(error) => {
-            return emit_admin_error(formatter, &error, operation_name, false);
-        }
-    };
-    let endpoint = match selected
-        .endpoint()
-        .filter(|endpoint| !endpoint.trim().is_empty())
-        .map(validate_site_endpoint)
-        .transpose()
-    {
-        Ok(Some(endpoint)) => endpoint,
-        Ok(None) | Err(_) => {
-            return emit_admin_message_error(
-                formatter,
-                ExitCode::Conflict,
-                operation_name,
-                false,
-                "Selected site has no valid endpoint".to_string(),
-            );
-        }
-    };
-    if mutation && validate_site_endpoint(&local_endpoint).is_ok_and(|local| local == endpoint) {
-        return emit_admin_message_error(
-            formatter,
-            ExitCode::Conflict,
-            operation_name,
-            false,
-            "Cannot resync a site replication peer to itself".to_string(),
-        );
-    }
-
-    // RustFS expects the complete PeerInfo object. In legacy snapshots the
-    // endpoint may be stored as `endpoints`; inserting the singular field lets
-    // current servers consume it while all opaque fields remain intact.
-    let mut peer = selected.clone();
-    peer.set_endpoint(endpoint);
-    let resource = selected
-        .deployment_id()
-        .filter(|deployment_id| !deployment_id.trim().is_empty())
-        .unwrap_or_else(|| peer.endpoint().unwrap_or(selector))
-        .to_string();
-    match client.site_replication_resync(operation, &peer).await {
-        Ok(status) => emit_resync_status(formatter, operation, operation_name, resource, status),
-        Err(error) => {
-            let mutation_attempted = mutation_was_attempted(mutation, &error);
-            emit_admin_error(formatter, &error, operation_name, mutation_attempted)
-        }
-    }
+    super::emit_v5(client.v5_site_resync(selector, operation).await, formatter)
 }
 
 async fn execute_repair(args: RepairArgs, formatter: &Formatter) -> ExitCode {
@@ -681,10 +654,6 @@ async fn repair_client(
 ) -> Result<AdminClient, ExitCode> {
     let client = load_admin_client(alias)
         .map_err(|error| emit_admin_error(formatter, &error, operation, false))?;
-    client
-        .site_replication_repair_capability()
-        .await
-        .map_err(|error| emit_admin_error(formatter, &error, operation, false))?;
     Ok(client)
 }
 
@@ -694,17 +663,17 @@ async fn execute_repair_dry_run(args: RepairDryRunArgs, formatter: &Formatter) -
         Ok(client) => client,
         Err(code) => return code,
     };
-    match client.site_replication_repair_dry_run().await {
-        Ok(preflight) => {
-            emit_repair_preflight(formatter, &args.alias, preflight);
-            ExitCode::Success
-        }
-        Err(error) => emit_admin_error(formatter, &error, OPERATION, false),
-    }
+    super::emit_v5(client.v5_site_repair(None).await, formatter)
 }
 
 async fn execute_repair_execute(args: RepairExecuteArgs, formatter: &Formatter) -> ExitCode {
     const OPERATION: &str = "site_replication_repair_execute";
+    if !args.preflight_token.is_empty() {
+        return formatter.fail(
+            ExitCode::UsageError,
+            "Legacy preflight tokens are not accepted",
+        );
+    }
     if !args.yes {
         return emit_admin_message_error(
             formatter,
@@ -714,9 +683,6 @@ async fn execute_repair_execute(args: RepairExecuteArgs, formatter: &Formatter) 
             "Site replication repair execute requires --yes confirmation".to_string(),
         );
     }
-    if let Err(error) = validate_site_replication_repair_token(&args.preflight_token) {
-        return emit_admin_error(formatter, &error, OPERATION, false);
-    }
     if let Err(error) = validate_site_replication_repair_operation_id(&args.operation_id) {
         return emit_admin_error(formatter, &error, OPERATION, false);
     }
@@ -724,18 +690,10 @@ async fn execute_repair_execute(args: RepairExecuteArgs, formatter: &Formatter) 
         Ok(client) => client,
         Err(code) => return code,
     };
-    match client
-        .site_replication_repair_execute(&args.preflight_token, &args.operation_id)
-        .await
-    {
-        Ok(status) => emit_repair_operation(formatter, OPERATION, &args.alias, true, status),
-        Err(error) => emit_admin_error(
-            formatter,
-            &error,
-            OPERATION,
-            mutation_was_attempted(true, &error),
-        ),
-    }
+    super::emit_v5(
+        client.v5_site_repair(Some(&args.operation_id)).await,
+        formatter,
+    )
 }
 
 async fn execute_repair_status(args: RepairStatusArgs, formatter: &Formatter) -> ExitCode {
@@ -747,118 +705,12 @@ async fn execute_repair_status(args: RepairStatusArgs, formatter: &Formatter) ->
         Ok(client) => client,
         Err(code) => return code,
     };
-    match client
-        .site_replication_repair_status(&args.operation_id)
-        .await
-    {
-        Ok(status) => emit_repair_operation(formatter, OPERATION, &args.alias, false, status),
-        Err(error) => emit_admin_error(formatter, &error, OPERATION, false),
-    }
-}
-
-fn emit_repair_preflight(
-    formatter: &Formatter,
-    alias: &str,
-    preflight: SiteReplicationRepairPreflight,
-) {
-    if formatter.is_json() {
-        formatter.json(&admin_success_output(
-            "site_replication_repair_dry_run",
-            alias.to_string(),
-            false,
-            preflight,
-        ));
-        return;
-    }
-    formatter.println("Site replication repair plan:");
-    formatter.println(&format!(
-        "  Preflight token: {}",
-        formatter.sanitize_text(&preflight.preflight_token)
-    ));
-    formatter.println(&format!("  Retry events: {}", preflight.retry_events));
-    emit_repair_sites_human(formatter, &preflight.sites);
-}
-
-fn emit_repair_operation(
-    formatter: &Formatter,
-    operation: &'static str,
-    alias: &str,
-    changed: bool,
-    status: SiteReplicationRepairOperationStatus,
-) -> ExitCode {
-    let failed = status.has_failure();
-    let state = if failed {
-        "failed"
-    } else if status.status == "success" {
-        "succeeded"
-    } else if status.status == "running" {
-        "running"
-    } else {
-        "unknown"
-    };
-    if formatter.is_json() {
-        formatter.json(&admin_operation_output(
-            operation,
-            alias.to_string(),
-            state,
-            Some(status.operation_id.clone()),
-            changed,
-            status,
-        ));
-    } else {
-        formatter.println(&format!(
-            "Site replication repair: status={}, operation ID={}",
-            formatter.sanitize_text(&status.status),
-            formatter.sanitize_text(&status.operation_id)
-        ));
-        emit_repair_sites_human(formatter, &status.sites);
-        if failed {
-            formatter.error(
-                "Repair is partial or failed; retry execute with the same operation ID and preflight token",
-            );
-        }
-    }
-    if failed {
-        ExitCode::GeneralError
-    } else {
-        ExitCode::Success
-    }
-}
-
-fn emit_repair_sites_human(
-    formatter: &Formatter,
-    sites: &BTreeMap<String, rc_core::admin::SiteReplicationRepairSiteStatus>,
-) {
-    for site in sites.values() {
-        formatter.println(&format!(
-            "  Site {} ({})",
-            formatter.sanitize_text(&site.name),
-            formatter.sanitize_text(&site.deployment_id)
-        ));
-        for (name, family) in &site.families {
-            formatter.println(&format!(
-                "    {}: planned={}, succeeded={}, failed={}, retry-events={}",
-                formatter.sanitize_text(name),
-                family.planned,
-                family.succeeded,
-                family.failed,
-                family.retry_events
-            ));
-            for task in &family.tasks {
-                let error = task
-                    .error
-                    .as_deref()
-                    .map(|value| format!(", error={}", formatter.sanitize_text(value)))
-                    .unwrap_or_default();
-                formatter.println(&format!(
-                    "      {}: {}{}",
-                    formatter.sanitize_text(&task.task_id),
-                    formatter.sanitize_text(&task.status),
-                    error
-                ));
-            }
-        }
-    }
+    super::emit_v5(
+        client
+            .v5_operation(&format!("repair-site-replication-{}", args.operation_id))
+            .await,
+        formatter,
+    )
 }
 
 fn mutation_was_attempted(mutation: bool, error: &Error) -> bool {
@@ -873,100 +725,26 @@ const fn resync_operation_name(operation: SiteReplicationResyncOperation) -> &'s
     }
 }
 
-fn emit_resync_status(
-    formatter: &Formatter,
-    requested: SiteReplicationResyncOperation,
-    operation_name: &'static str,
-    resource: String,
-    status: SiteReplicationResyncStatus,
-) -> ExitCode {
-    if requested == SiteReplicationResyncOperation::Status && status.is_not_found() {
-        return emit_admin_message_error(
-            formatter,
-            ExitCode::Conflict,
-            operation_name,
-            false,
-            "No persisted resync operation snapshot exists for the selected site".to_string(),
-        );
-    }
-
-    let failed = status.has_failure();
-    let state = if requested == SiteReplicationResyncOperation::Status {
-        "unknown"
-    } else if failed {
-        "failed"
-    } else {
-        "succeeded"
-    };
-    let operation_id = (!status.resync_id.is_empty()).then(|| status.resync_id.clone());
-    let result = SafeSiteReplicationResyncResult::new(requested, &status);
-    if formatter.is_json() {
-        formatter.json(&admin_operation_output(
-            operation_name,
-            resource,
-            state,
-            operation_id,
-            requested.is_mutation(),
-            result,
-        ));
-    } else {
-        let snapshot = if requested == SiteReplicationResyncOperation::Status {
-            "persisted last-operation snapshot"
-        } else {
-            "mutation response snapshot"
-        };
-        formatter.println(&format!(
-            "Site resync {snapshot} for {}: operation={}, status={}, lifecycle=unknown",
-            formatter.sanitize_text(&resource),
-            formatter.sanitize_text(&status.operation),
-            formatter.sanitize_text(&status.status)
-        ));
-        if !status.resync_id.is_empty() {
-            formatter.println(&format!(
-                "  Operation ID: {}",
-                formatter.sanitize_text(&status.resync_id)
-            ));
-        }
-        if !status.error_detail.is_empty() {
-            formatter.println(&format!(
-                "  Error detail: {}",
-                formatter.sanitize_text(&status.error_detail)
-            ));
-        }
-        for bucket in &status.buckets {
-            formatter.println(&format!(
-                "  {}  {}{}",
-                formatter.sanitize_text(&bucket.bucket),
-                formatter.sanitize_text(&bucket.status),
-                if bucket.error_detail.is_empty() {
-                    String::new()
-                } else {
-                    format!("  {}", formatter.sanitize_text(&bucket.error_detail))
-                }
-            ));
-        }
-    }
-    if failed {
-        ExitCode::GeneralError
-    } else {
-        ExitCode::Success
-    }
-}
-
 fn load_admin_client(alias_name: &str) -> Result<AdminClient, Error> {
     let alias_manager = AliasManager::new()?;
     let alias = alias_manager.get(normalize_admin_alias(alias_name))?;
     AdminClient::new(&alias)
 }
 
-fn load_admin_client_with_endpoint(alias_name: &str) -> Result<(AdminClient, String), Error> {
+fn load_admin_client_with_alias(alias_name: &str) -> Result<(AdminClient, Alias), Error> {
     let alias_manager = AliasManager::new()?;
     let alias = alias_manager.get(normalize_admin_alias(alias_name))?;
-    let endpoint = alias.endpoint.clone();
-    Ok((AdminClient::new(&alias)?, endpoint))
+    let client = AdminClient::new(&alias)?;
+    Ok((client, alias))
 }
 
 fn validate_site_endpoint(endpoint: &str) -> Result<String, Error> {
+    Ok(parse_site_endpoint(endpoint)?
+        .origin()
+        .ascii_serialization())
+}
+
+fn parse_site_endpoint(endpoint: &str) -> Result<url::Url, Error> {
     let url = url::Url::parse(endpoint)
         .map_err(|_| Error::InvalidPath("Site endpoint must be a valid URL".to_string()))?;
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
@@ -984,7 +762,7 @@ fn validate_site_endpoint(endpoint: &str) -> Result<String, Error> {
             "Site endpoint must be an origin without a path, query, or fragment".to_string(),
         ));
     }
-    Ok(url.origin().ascii_serialization())
+    Ok(url)
 }
 
 fn validate_site_name(name: &str) -> Result<String, Error> {
@@ -1123,6 +901,7 @@ fn admin_operation_output<T: Serialize>(
     }
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct SafeSiteReplicationInfo {
     enabled: bool,
@@ -1132,6 +911,7 @@ struct SafeSiteReplicationInfo {
     api_version: String,
 }
 
+#[cfg(test)]
 impl From<&SiteReplicationInfo> for SafeSiteReplicationInfo {
     fn from(info: &SiteReplicationInfo) -> Self {
         Self {
@@ -1147,6 +927,7 @@ impl From<&SiteReplicationInfo> for SafeSiteReplicationInfo {
     }
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct SafeSiteReplicationPeer {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1174,6 +955,7 @@ struct SafeSiteReplicationPeer {
     api_version: Option<String>,
 }
 
+#[cfg(test)]
 impl From<&SiteReplicationPeer> for SafeSiteReplicationPeer {
     fn from(peer: &SiteReplicationPeer) -> Self {
         Self {
@@ -1193,6 +975,7 @@ impl From<&SiteReplicationPeer> for SafeSiteReplicationPeer {
     }
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct SafeSiteReplicationBandwidth {
     #[serde(
@@ -1206,6 +989,7 @@ struct SafeSiteReplicationBandwidth {
     updated_at: Option<String>,
 }
 
+#[cfg(test)]
 impl SafeSiteReplicationBandwidth {
     fn from_value(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
@@ -1241,6 +1025,7 @@ impl SafeSiteReplicationEditResult {
     }
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct SafeSiteReplicationResyncResult {
     snapshot_kind: &'static str,
@@ -1254,6 +1039,7 @@ struct SafeSiteReplicationResyncResult {
     future: BTreeMap<String, Value>,
 }
 
+#[cfg(test)]
 impl SafeSiteReplicationResyncResult {
     fn new(
         requested: SiteReplicationResyncOperation,
@@ -1279,6 +1065,7 @@ impl SafeSiteReplicationResyncResult {
     }
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct SafeSiteReplicationResyncBucket {
     bucket: String,
@@ -1289,6 +1076,7 @@ struct SafeSiteReplicationResyncBucket {
     future: BTreeMap<String, Value>,
 }
 
+#[cfg(test)]
 impl From<&rc_core::admin::SiteReplicationResyncBucketStatus> for SafeSiteReplicationResyncBucket {
     fn from(bucket: &rc_core::admin::SiteReplicationResyncBucketStatus) -> Self {
         Self {
@@ -1300,6 +1088,7 @@ impl From<&rc_core::admin::SiteReplicationResyncBucketStatus> for SafeSiteReplic
     }
 }
 
+#[cfg(test)]
 fn safe_resync_future_fields(fields: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
     fields
         .iter()
@@ -1310,6 +1099,7 @@ fn safe_resync_future_fields(fields: &BTreeMap<String, Value>) -> BTreeMap<Strin
         .collect()
 }
 
+#[cfg(test)]
 fn safe_resync_future_value(value: &Value) -> Option<Value> {
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Some(value.clone()),
@@ -1328,6 +1118,7 @@ fn safe_resync_future_value(value: &Value) -> Option<Value> {
     }
 }
 
+#[cfg(test)]
 fn safe_resync_future_field_name(name: &str) -> bool {
     matches!(
         name,
@@ -1344,14 +1135,6 @@ fn safe_resync_future_field_name(name: &str) -> bool {
             | "state"
             | "phase"
     )
-}
-
-fn info_resource(info: &SiteReplicationInfo, alias: &str) -> String {
-    if info.name.is_empty() {
-        alias.to_string()
-    } else {
-        info.name.clone()
-    }
 }
 
 #[derive(Serialize)]
@@ -1611,95 +1394,12 @@ async fn execute_remove(args: RemoveArgs, formatter: &Formatter) -> ExitCode {
     };
 
     if args.force {
-        let mut request = SiteRemoveV2Spec {
-            mode: "dry-run".to_string(),
-            sites: args.sites,
-            all: args.all,
-            decommissioned_sites: args.decommissioned_sites,
-            operation_id: args.operation_id,
-            preflight_token: None,
-        };
-        let preview = match client.site_replication_remove_v2(&request).await {
-            Ok(preview) => preview,
-            Err(err) => {
-                return emit_admin_error(formatter, &err, "site-replication-decommission", false);
-            }
-        };
-        if !formatter.is_json() {
-            formatter.println(&format!(
-                "Removal deployments: {}",
-                preview.removed_deployment_ids.join(", ")
-            ));
-            formatter.println(&format!(
-                "Decommissioned deployments: {}",
-                preview.decommissioned_deployment_ids.join(", ")
-            ));
-            formatter.println(&format!("Operation ID: {}", preview.operation_id));
-        }
-        request.mode = "execute".to_string();
-        request.operation_id = Some(preview.operation_id.clone());
-        request.preflight_token = Some(preview.preflight_token);
-        return match client.site_replication_remove_v2(&request).await {
-            Ok(result) => {
-                let complete = result.status == "success";
-                if formatter.is_json() {
-                    formatter.json(&result);
-                } else {
-                    formatter.println(&format!("Site decommissioning: {}", result.status));
-                    formatter.println(&format!("Operation ID: {}", result.operation_id));
-                    formatter
-                        .println("Configuration cleanup is independent of object-version cleanup.");
-                    for error in &result.errors {
-                        formatter.error(error);
-                    }
-                    if !complete {
-                        formatter.println("Resume with the same selectors and --operation-id.");
-                    }
-                }
-                if complete {
-                    ExitCode::Success
-                } else {
-                    ExitCode::Conflict
-                }
-            }
-            Err(err) => {
-                let code = ExitCode::from_i32(err.exit_code()).unwrap_or(ExitCode::GeneralError);
-                let id = request.operation_id.as_deref().unwrap_or("unknown");
-                emit_admin_message_error(
-                    formatter,
-                    code,
-                    "site-replication-decommission",
-                    true,
-                    format!(
-                        "{err}; operation ID: {id}; inspect or resume with the same selectors and --operation-id {id}"
-                    ),
-                )
-            }
-        };
+        return formatter.fail(ExitCode::UsageError,"V5 removal requires all peers to acknowledge cleanup. Forced retirement is unavailable.");
     }
-
-    let spec = SiteRemoveSpec {
-        site_names: args.sites.clone(),
-        remove_all: args.all,
-    };
-
-    match client.site_replication_remove(&spec).await {
-        Ok(result) => {
-            if formatter.is_json() {
-                formatter.json(&result);
-            } else {
-                formatter.success("Site replication removal requested.");
-                if let Some(status) = result.get("status").and_then(|v| v.as_str()) {
-                    formatter.println(&format!("  Status: {status}"));
-                }
-            }
-            ExitCode::Success
-        }
-        Err(e) => {
-            formatter.error(&format!("Failed to remove site replication: {e}"));
-            ExitCode::GeneralError
-        }
-    }
+    super::emit_v5(
+        client.v5_remove_sites(&args.sites, args.all).await,
+        formatter,
+    )
 }
 
 #[cfg(test)]

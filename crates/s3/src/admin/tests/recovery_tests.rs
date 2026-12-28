@@ -50,7 +50,53 @@ fn job() -> String {
 }
 
 #[tokio::test]
-async fn recovery_summary_uses_v4_with_signed_encoded_cursor() {
+async fn recovery_identity_uses_one_canonical_response_header_and_requires_write_confirmation() {
+    for status in [
+        "200 OK\r\nx-rustfs-deployment-id: invalid",
+        "200 OK\r\nx-rustfs-deployment-id: 00000000-0000-0000-0000-000000000000",
+        "200 OK\r\nx-rustfs-deployment-id: 00000000-0000-4000-8000-00000000000A",
+        "200 OK\r\nx-rustfs-deployment-id: 00000000-0000-4000-8000-000000000001\r\nx-rustfs-deployment-id: 00000000-0000-4000-8000-000000000001",
+    ] {
+        let (endpoint, _received, handle) =
+            start_admin_owned_test_server(status, "application/json", job());
+        assert!(
+            recovery_client(&endpoint)
+                .integrity_job("bucket", ID)
+                .await
+                .is_err()
+        );
+        handle.join().expect("server stopped");
+    }
+    for status in [
+        "200 OK",
+        "200 OK\r\nx-rustfs-deployment-id: 00000000-0000-4000-8000-000000000002",
+    ] {
+        let (endpoint, received, handle) =
+            start_admin_owned_test_server(status, "application/json", job());
+        assert!(
+            recovery_client(&endpoint)
+                .integrity_resume_on("bucket", ID, ID)
+                .await
+                .is_err()
+        );
+        assert_eq!(received.recv().expect("deployment preflight").method, "GET");
+        handle.join().expect("server stopped");
+    }
+    let mut forged: Value = serde_json::from_str(&job()).expect("job fixture");
+    forged["deployment_id"] = json!(ID);
+    forged["deploymentId"] = json!(ID);
+    let (endpoint, _received, handle) =
+        start_admin_owned_test_server("200 OK", "application/json", forged.to_string());
+    let observed = recovery_client(&endpoint)
+        .integrity_job("bucket", ID)
+        .await
+        .expect("ordinary job read");
+    assert!(observed.deployment_id.is_none());
+    handle.join().expect("server stopped");
+}
+
+#[tokio::test]
+async fn recovery_summary_uses_v5_with_signed_encoded_cursor() {
     let (endpoint, received, handle) =
         start_admin_owned_test_server("200 OK", "application/json", observation(summary()));
     let result = recovery_client(&endpoint)
@@ -63,7 +109,7 @@ async fn recovery_summary_uses_v4_with_signed_encoded_cursor() {
     let request = received.recv().expect("captured request");
     assert_eq!(
         request.target,
-        "/rustfs/admin/v4/heal/mrf/cluster?cursor=a%2B%3D%26"
+        "/rustfs/admin/v5/healResponsibilities?view=SUMMARY&cursor=a%2B%3D%26"
     );
     assert!(
         request
@@ -93,17 +139,21 @@ async fn recovery_get_and_action_are_bound_to_exact_node_and_id() {
     );
     assert_eq!(
         received.recv().expect("request").target,
-        format!("/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{node}/{ID}")
+        format!("/rustfs/admin/v5/nodes/{node}/healResponsibilities/{ID}?view=DETAIL")
     );
     handle.join().expect("server stopped");
 
-    let (endpoint, received, handle) = start_admin_owned_test_server(
-        "200 OK",
-        "application/json",
-        observation(
-            json!({"result":"action","action":{"responsibilityId":ID,"state":"refreshed","dataVerified":false,"durableResponsibilityRetained":true}}),
-        ),
+    let observed = observation(
+        json!({"result":"get","observation":{"contractVersion":1,"observedAtMs":10,"revision":"b".repeat(64),"responsibility":{"responsibilityId":ID,"bucket":"bucket","object":"key","status":"held"}}}),
     );
+    let receipt = observation(
+        json!({"result":"receipt","receipt":{"contractVersion":1,"responsibilityId":ID,"requestId":ID,"action":{"responsibilityId":ID,"state":"refreshed","dataVerified":false,"durableResponsibilityRetained":true}}}),
+    );
+    let (endpoint, received, handle) = start_admin_sequence_server(vec![
+        ("200 OK", Box::leak(observed.into_boxed_str())),
+        ("200 OK", "{}"),
+        ("200 OK", Box::leak(receipt.into_boxed_str())),
+    ]);
     let action = MrfAction {
         node_id: node,
         request: MrfActionRequest {
@@ -115,18 +165,33 @@ async fn recovery_get_and_action_are_bound_to_exact_node_and_id() {
             acknowledge_bucket_incarnation_mismatch: None,
             reason: None,
             reference: None,
-            request_id: None,
+            request_id: Some(ID.into()),
         },
     };
     recovery_client(&endpoint)
         .mrf_action(&action)
         .await
         .expect("action receipt");
+    assert_eq!(received.recv().unwrap().method, "GET");
     let request = received.recv().expect("request");
+    assert_eq!(
+        request.target,
+        format!(
+            "/rustfs/admin/v5/nodes/{}/healResponsibilities/{ID}:refresh",
+            action.node_id
+        )
+    );
+    assert_eq!(
+        received.recv().unwrap().target,
+        format!(
+            "/rustfs/admin/v5/nodes/{}/healResponsibilities/{ID}?view=RECEIPT&requestId={ID}",
+            action.node_id
+        )
+    );
     assert_eq!(request.method, "POST");
     assert_eq!(
         serde_json::from_slice::<Value>(&request.body).expect("body"),
-        serde_json::to_value(action).expect("action")
+        json!({"expectedRevision":"b".repeat(64),"requestId":ID})
     );
     handle.join().expect("server stopped");
 }
@@ -175,7 +240,7 @@ async fn recovery_receipt_rejects_a_different_request_id_on_the_same_node() {
     assert_eq!(
         request.target,
         format!(
-            "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{node}/{ID}?view=receipt&request_id={requested}"
+            "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{ID}?view=RECEIPT&requestId={requested}"
         )
     );
     handle.join().expect("server stopped");
@@ -210,17 +275,20 @@ async fn recovery_versioned_action_does_not_fallback_after_a_missing_route() {
     assert_eq!(request.method, "POST");
     assert_eq!(
         request.target,
-        "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions?version=2"
+        format!(
+            "/rustfs/admin/v5/nodes/{}/healResponsibilities/{ID}:refresh",
+            action.node_id
+        )
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&request.body).unwrap(),
-        serde_json::to_value(action).unwrap()
+        json!({"expectedRevision":action.expected_revision,"requestId":ID})
     );
     handle.join().expect("server stopped");
 }
 
 #[tokio::test]
-async fn recovery_create_normalizes_digest_preserves_null_slot_and_uses_v3() {
+async fn recovery_create_normalizes_digest_preserves_null_slot_and_uses_v5() {
     let (endpoint, received, handle) =
         start_admin_owned_test_server("201 Created", "application/json", job());
     let result = recovery_client(&endpoint)
@@ -229,7 +297,10 @@ async fn recovery_create_normalizes_digest_preserves_null_slot_and_uses_v3() {
         .expect("paused job");
     assert_eq!(result.state, "paused");
     let request = received.recv().expect("request");
-    assert_eq!(request.target, "/rustfs/admin/v3/integrity/bucket/jobs");
+    assert_eq!(
+        request.target,
+        "/rustfs/admin/v5/buckets/bucket/integrityJobs:createFromManifest"
+    );
     let body: Value = serde_json::from_slice(&request.body).expect("body");
     assert_eq!(body["items"][0]["version_id"], "null");
     assert_eq!(
@@ -263,7 +334,7 @@ async fn recovery_inventory_obeys_server_limit_and_encodes_markers() {
     let target = received.recv().expect("request").target;
     assert!(
         target.contains("prefix=a%26")
-            && target.contains("key-marker=k%2B")
+            && target.contains("keyMarker=k%2B")
             && target.contains("limit=100")
     );
     handle.join().expect("server stopped");
@@ -347,10 +418,11 @@ async fn recovery_total_deadline_covers_stalled_and_dripping_bodies_without_retr
         let error = recovery_client(&endpoint)
             .recovery_json_with_budget::<Value>(
                 Method::POST,
-                (false, "/integrity/bucket/jobs"),
+                "/buckets/bucket/integrityJobs:createFromManifest",
                 &[],
                 Some(b"{}".to_vec()),
                 Duration::from_millis(100),
+                None,
             )
             .await
             .expect_err("total deadline");

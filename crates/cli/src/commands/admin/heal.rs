@@ -8,12 +8,15 @@ use serde::Serialize;
 use super::get_admin_client;
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
+#[cfg(test)]
+use rc_core::admin::HealTaskRequest;
 use rc_core::admin::{
     AdminApi, BackgroundHealCoverage, HealRuntimeState, HealScanMode, HealStartRequest, HealStatus,
-    HealTaskRequest,
 };
 
+#[cfg(test)]
 const HEAL_STOP_SUCCESS_MESSAGE: &str = "Heal operation stopped successfully";
+#[cfg(test)]
 const HEAL_STOP_STILL_RUNNING_MESSAGE: &str =
     "Heal stop request was accepted, but heal status is still in progress";
 
@@ -167,6 +170,7 @@ impl From<&HealStatus> for HealStatusOutput {
     }
 }
 
+#[cfg(test)]
 fn has_heal_status_details(status: &HealStatus) -> bool {
     status.healing
         || status.state.is_some()
@@ -190,6 +194,7 @@ fn has_heal_status_details(status: &HealStatus) -> bool {
         || status.last_update.is_some()
 }
 
+#[cfg(test)]
 /// JSON output for heal operations
 #[derive(Serialize)]
 struct HealOperationOutput {
@@ -201,6 +206,7 @@ struct HealOperationOutput {
     status: Option<HealStatusOutput>,
 }
 
+#[cfg(test)]
 fn heal_stop_output(status: &HealStatus) -> (ExitCode, HealOperationOutput) {
     let success = !status.healing;
     let message = if success {
@@ -280,23 +286,20 @@ async fn execute_status(args: StatusArgs, formatter: &Formatter) -> ExitCode {
         Ok(c) => c,
         Err(code) => return code,
     };
-
-    let task_request = match heal_task_request(
-        args.bucket.clone(),
-        args.prefix.clone(),
-        args.client_token.clone(),
-        formatter,
-    ) {
-        Ok(request) => request,
-        Err(code) => return code,
-    };
-
-    let result = if let Some(request) = task_request {
-        client.heal_task_status(request).await
-    } else {
-        client.heal_status().await
-    };
-
+    if args.client_token.is_some() || args.bucket.is_some() || args.prefix.is_some() {
+        return super::emit_v5(
+            client
+                .v5_heal(
+                    args.client_token.as_deref(),
+                    args.bucket.as_deref(),
+                    args.prefix.as_deref(),
+                    false,
+                )
+                .await,
+            formatter,
+        );
+    }
+    let result = client.heal_status().await;
     match result {
         Ok(status) => {
             if formatter.is_json() {
@@ -455,39 +458,7 @@ async fn execute_start(args: StartArgs, formatter: &Formatter) -> ExitCode {
         dry_run: args.dry_run,
     };
 
-    match client.heal_start(request).await {
-        Ok(status) => {
-            let status_output =
-                has_heal_status_details(&status).then(|| HealStatusOutput::from(&status));
-
-            if formatter.is_json() {
-                let output = HealOperationOutput {
-                    success: true,
-                    message: "Heal operation started successfully".to_string(),
-                    client_token: (!status.heal_id.is_empty()).then(|| status.heal_id.clone()),
-                    status: status_output,
-                };
-                formatter.json(&output);
-            } else {
-                if args.dry_run {
-                    formatter.success("Heal operation started (DRY RUN mode).");
-                } else {
-                    formatter.success("Heal operation started successfully.");
-                }
-                if !status.heal_id.is_empty() {
-                    formatter.println(&format!("  Client Token:  {}", status.heal_id));
-                }
-                if let Some(ref started) = status.started {
-                    formatter.println(&format!("  Started:       {}", started));
-                }
-            }
-            ExitCode::Success
-        }
-        Err(e) => {
-            formatter.error(&format!("Failed to start heal operation: {e}"));
-            ExitCode::GeneralError
-        }
-    }
+    super::emit_v5(client.v5_heal_start(&request).await, formatter)
 }
 
 async fn execute_stop(args: StopArgs, formatter: &Formatter) -> ExitCode {
@@ -495,72 +466,20 @@ async fn execute_stop(args: StopArgs, formatter: &Formatter) -> ExitCode {
         Ok(c) => c,
         Err(code) => return code,
     };
-
-    let task_request = match heal_task_request(
-        args.bucket.clone(),
-        args.prefix.clone(),
-        args.client_token.clone(),
+    super::emit_v5(
+        client
+            .v5_heal(
+                args.client_token.as_deref(),
+                args.bucket.as_deref(),
+                args.prefix.as_deref(),
+                true,
+            )
+            .await,
         formatter,
-    ) {
-        Ok(request) => request,
-        Err(code) => return code,
-    };
-
-    if let Some(request) = task_request {
-        return match client.heal_task_stop(request).await {
-            Ok(status) => {
-                let (exit_code, mut output) = heal_stop_output(&status);
-                output.client_token = (!status.heal_id.is_empty()).then(|| status.heal_id.clone());
-
-                if formatter.is_json() {
-                    formatter.json(&output);
-                } else if output.success {
-                    formatter.success(&format!("{}.", output.message));
-                } else {
-                    formatter.error(&format!("{}.", output.message));
-                    formatter.println("");
-                    print_heal_status(&status, formatter);
-                }
-                exit_code
-            }
-            Err(e) => {
-                formatter.error(&format!("Failed to stop heal operation: {e}"));
-                ExitCode::GeneralError
-            }
-        };
-    }
-
-    match client.heal_stop().await {
-        Ok(()) => {
-            let status = match client.heal_status().await {
-                Ok(status) => status,
-                Err(e) => {
-                    formatter.error(&format!(
-                        "Heal stop request was accepted, but failed to verify heal status: {e}"
-                    ));
-                    return ExitCode::GeneralError;
-                }
-            };
-            let (exit_code, output) = heal_stop_output(&status);
-
-            if formatter.is_json() {
-                formatter.json(&output);
-            } else if output.success {
-                formatter.success(&format!("{}.", output.message));
-            } else {
-                formatter.error(&format!("{}.", output.message));
-                formatter.println("");
-                print_heal_status(&status, formatter);
-            }
-            exit_code
-        }
-        Err(e) => {
-            formatter.error(&format!("Failed to stop heal operation: {e}"));
-            ExitCode::GeneralError
-        }
-    }
+    )
 }
 
+#[cfg(test)]
 fn heal_task_request(
     bucket: Option<String>,
     prefix: Option<String>,

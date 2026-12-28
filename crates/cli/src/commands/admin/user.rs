@@ -12,7 +12,7 @@ use crate::confirm::{Confirmation, confirm};
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
 use crate::secret_input::{SecretSource, can_prompt};
-use rc_core::admin::{AdminApi, SecretValue, User, UserCredentialApi, UserStatus};
+use rc_core::admin::{AdminApi, SecretValue, User, UserStatus};
 
 const ADD_USER_AFTER_HELP: &str = "\
 Examples:
@@ -249,25 +249,6 @@ pub async fn execute(cmd: UserCommands, formatter: &Formatter) -> ExitCode {
     }
 }
 
-/// JSON output for a password reset
-#[derive(Serialize)]
-struct UserPasswordOutput {
-    success: bool,
-    access_key: String,
-    sessions_revoked: u32,
-    message: String,
-}
-
-/// JSON output for a user's two-factor state
-#[derive(Serialize)]
-struct UserMfaStatusOutput {
-    access_key: String,
-    enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    activated_at: Option<String>,
-    recovery_codes_remaining: u32,
-}
-
 async fn execute_passwd(args: PasswdArgs, formatter: &Formatter) -> ExitCode {
     let client = match get_admin_client(&args.alias, formatter) {
         Ok(client) => client,
@@ -296,34 +277,10 @@ async fn execute_passwd(args: PasswdArgs, formatter: &Formatter) -> ExitCode {
         Err(error) => return formatter.fail(ExitCode::UsageError, &error.to_string()),
     };
 
-    match client.set_user_secret_key(&args.access_key, &secret).await {
-        Ok(result) => {
-            let message = if result.sessions_revoked > 0 {
-                format!(
-                    "Password reset for '{}'. {} session(s) were signed out.",
-                    args.access_key, result.sessions_revoked
-                )
-            } else {
-                format!("Password reset for '{}'.", args.access_key)
-            };
-
-            if formatter.is_json() {
-                formatter.json(&UserPasswordOutput {
-                    success: true,
-                    access_key: args.access_key,
-                    sessions_revoked: result.sessions_revoked,
-                    message,
-                });
-            } else {
-                formatter.println(&message);
-            }
-            ExitCode::Success
-        }
-        Err(error) => {
-            let code = ExitCode::from_i32(error.exit_code()).unwrap_or(ExitCode::GeneralError);
-            formatter.fail(code, &format!("Failed to reset the password: {error}"))
-        }
-    }
+    super::emit_v5(
+        client.v5_reset_secret(&args.access_key, &secret).await,
+        formatter,
+    )
 }
 
 async fn execute_user_mfa(cmd: UserMfaCommands, formatter: &Formatter) -> ExitCode {
@@ -339,41 +296,7 @@ async fn execute_user_mfa_status(args: UserMfaStatusArgs, formatter: &Formatter)
         Err(code) => return code,
     };
 
-    match client.user_mfa_status(&args.access_key).await {
-        Ok(status) => {
-            if formatter.is_json() {
-                formatter.json(&UserMfaStatusOutput {
-                    access_key: status.access_key,
-                    enabled: status.enabled,
-                    activated_at: status.activated_at,
-                    recovery_codes_remaining: status.recovery_codes_remaining,
-                });
-            } else {
-                formatter.println(&format!(
-                    "{}: two-factor authentication {}",
-                    formatter.style_name(&status.access_key),
-                    if status.enabled { "on" } else { "off" }
-                ));
-                if status.enabled {
-                    if let Some(activated) = &status.activated_at {
-                        formatter.println(&format!(
-                            "  Enabled on: {}",
-                            formatter.sanitize_text(activated)
-                        ));
-                    }
-                    formatter.println(&format!(
-                        "  Recovery:   {} code(s) remaining",
-                        status.recovery_codes_remaining
-                    ));
-                }
-            }
-            ExitCode::Success
-        }
-        Err(error) => {
-            let code = ExitCode::from_i32(error.exit_code()).unwrap_or(ExitCode::GeneralError);
-            formatter.fail(code, &format!("Failed to read two-factor state: {error}"))
-        }
-    }
+    super::emit_v5(client.v5_user_mfa(&args.access_key, false).await, formatter)
 }
 
 async fn execute_user_mfa_reset(args: UserMfaResetArgs, formatter: &Formatter) -> ExitCode {
@@ -387,32 +310,7 @@ async fn execute_user_mfa_reset(args: UserMfaResetArgs, formatter: &Formatter) -
         return formatter.fail(code, &error.to_string());
     }
 
-    match client.user_mfa_reset(&args.access_key).await {
-        Ok(()) => {
-            let message = format!(
-                "Two-factor authentication cleared for '{}'. The account is now protected by its password alone.",
-                args.access_key
-            );
-            if formatter.is_json() {
-                formatter.json(&UserOperationOutput {
-                    success: true,
-                    access_key: args.access_key,
-                    message,
-                    secret_key: None,
-                });
-            } else {
-                formatter.println(&message);
-            }
-            ExitCode::Success
-        }
-        Err(error) => {
-            let code = ExitCode::from_i32(error.exit_code()).unwrap_or(ExitCode::GeneralError);
-            formatter.fail(
-                code,
-                &format!("Failed to clear two-factor authentication: {error}"),
-            )
-        }
-    }
+    super::emit_v5(client.v5_user_mfa(&args.access_key, true).await, formatter)
 }
 
 /// Confirm a break-glass reset, naming the target.
@@ -512,7 +410,7 @@ async fn execute_add(mut args: AddArgs, formatter: &Formatter) -> ExitCode {
                     success: true,
                     access_key: user.access_key.clone(),
                     message: format!("User '{}' created successfully", user.access_key),
-                    secret_key: user.secret_key,
+                    secret_key: None,
                 };
                 formatter.json(&output);
             } else {

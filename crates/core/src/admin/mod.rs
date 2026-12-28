@@ -59,8 +59,8 @@ pub use cluster::{
 pub use configuration::{
     ConfigApi, ConfigChange, ConfigDiff, ConfigDocument, ConfigHelp, ConfigHelpEntry,
     ConfigHistoryEntry, ConfigMutationResult, ModuleSwitches, config_document_fields,
-    config_import_diff, config_mutation_diff, redact_config_document, validate_config_directive,
-    validate_config_import,
+    config_import_diff, config_mutation_diff, is_sensitive_key as is_sensitive_config_key,
+    redact_config_document, validate_config_directive, validate_config_import,
 };
 pub use diagnostics::{
     ClientDevnullRequest, ClientDevnullResult, ClusterComponentSnapshot, ClusterComponentSnapshots,
@@ -149,7 +149,8 @@ pub use site::{
     MAX_SITE_REPLICATION_CA_CERT_BYTES, MAX_SITE_REPLICATION_ERROR_RESPONSE_BYTES,
     MAX_SITE_REPLICATION_REPAIR_RESPONSE_BYTES, MAX_SITE_REPLICATION_REQUEST_BYTES,
     MAX_SITE_REPLICATION_SUCCESS_RESPONSE_BYTES, PeerSiteSpec, ReplicateEditStatus,
-    SITE_REPLICATION_REPAIR_CAPABILITY, ServiceActionResult, SiteRemoveSpec, SiteRemoveV2Spec,
+    SITE_REPLICATION_REPAIR_CAPABILITY, ServiceActionResult, SiteAdminEndpointBinding,
+    SiteAdminEndpointRequest, SiteAdminEndpointRevision, SiteRemoveSpec, SiteRemoveV2Spec,
     SiteRemoveV2Status, SiteReplicationInfo, SiteReplicationPeer, SiteReplicationRepairApi,
     SiteReplicationRepairCapabilityContract, SiteReplicationRepairFamilyStatus,
     SiteReplicationRepairOperationStatus, SiteReplicationRepairPreflight,
@@ -411,7 +412,7 @@ pub trait AdminApi: Send + Sync {
         bucket: &str,
     ) -> Result<Vec<crate::replication::BucketTarget>>;
 
-    /// Remove a remote replication target
+    /// Remove a remote replication target, succeeding if it is already absent.
     async fn remove_remote_target(&self, bucket: &str, arn: &str) -> Result<()>;
 
     // ==================== Service Control Operations ====================

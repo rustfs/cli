@@ -214,7 +214,7 @@ pub struct AddArgs {
     pub id: Option<String>,
 
     /// Health check interval in seconds. A new target defaults to 60
-    #[arg(long, value_name = "SECONDS")]
+    #[arg(long, value_name = "SECONDS",value_parser=clap::value_parser!(u64).range(..=18_446_744_073))]
     pub healthcheck_seconds: Option<u64>,
 
     /// Disable replication proxy
@@ -272,7 +272,7 @@ pub struct UpdateArgs {
     pub prefix: Option<String>,
 
     /// Health check interval in seconds
-    #[arg(long, value_name = "SECONDS")]
+    #[arg(long, value_name = "SECONDS",value_parser=clap::value_parser!(u64).range(..=18_446_744_073))]
     pub healthcheck_seconds: Option<u64>,
 
     /// Disable replication proxy
@@ -965,7 +965,8 @@ async fn execute_add(args: AddArgs, output_config: OutputConfig) -> ExitCode {
         storage_class: storage_class.clone(),
         health_check_duration: args
             .healthcheck_seconds
-            .unwrap_or(DEFAULT_HEALTH_CHECK_SECONDS),
+            .unwrap_or(DEFAULT_HEALTH_CHECK_SECONDS)
+            * 1_000_000_000,
         disable_proxy: args.disable_proxy,
         ..Default::default()
     };
@@ -1122,7 +1123,7 @@ async fn add_remote_target(
                 &format!("Failed to set remote target: {error}"),
             )
         })?;
-    let Some(mut stored) = targets.into_iter().find(|target| target.arn == arn) else {
+    let Some(stored) = targets.into_iter().find(|target| target.arn == arn) else {
         return Ok((arn.clone(), RemoteTargetUndo::Remove(arn)));
     };
 
@@ -1132,8 +1133,8 @@ async fn add_remote_target(
     let mut updated = stored.clone();
     let groups = apply_added_target_settings(&mut updated, &requested, args);
     if groups.contains(&RemoteTargetUpdateGroup::Connection) {
-        // Listings omit the secret key, which restoring the group needs too.
-        stored.credentials = requested.credentials;
+        // A failed rule write cannot restore a connection from a redacted listing.
+        return Err(formatter.fail(ExitCode::Conflict,"Changing the connection of an existing target requires an explicit update with its credentials and TLS settings."));
     }
     if !groups.is_empty() {
         update_remote_target(admin_client, bucket, updated, &groups, formatter).await?;
@@ -1159,11 +1160,9 @@ fn apply_added_target_settings(
         groups.push(RemoteTargetUpdateGroup::Sync);
     }
     // Listings report the interval in nanoseconds.
-    let seconds = requested.health_check_duration;
-    if args.healthcheck_seconds.is_some()
-        && ![seconds, seconds.saturating_mul(1_000_000_000)].contains(&target.health_check_duration)
-    {
-        target.health_check_duration = seconds;
+    let nanos = requested.health_check_duration;
+    if args.healthcheck_seconds.is_some() && nanos != target.health_check_duration {
+        target.health_check_duration = nanos;
         groups.push(RemoteTargetUpdateGroup::HealthCheck);
     }
     if args.disable_proxy && !target.disable_proxy {
@@ -3063,7 +3062,7 @@ fn apply_target_updates(
         groups.push(RemoteTargetUpdateGroup::Sync);
     }
     if let Some(healthcheck_seconds) = args.healthcheck_seconds {
-        target.health_check_duration = healthcheck_seconds;
+        target.health_check_duration = healthcheck_seconds * 1_000_000_000;
         groups.push(RemoteTargetUpdateGroup::HealthCheck);
     }
     if let Some(disable_proxy) = args.disable_proxy {

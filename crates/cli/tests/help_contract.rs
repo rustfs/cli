@@ -739,8 +739,8 @@ fn nested_subcommand_help_contract() {
         },
         HelpCase {
             args: &["admin", "replicate", "repair", "execute"],
-            usage: "Usage: rc admin replicate repair execute [OPTIONS] --preflight-token <PREFLIGHT_TOKEN> --operation-id <OPERATION_ID> <ALIAS>",
-            expected_tokens: &["--preflight-token", "--operation-id", "--yes"],
+            usage: "Usage: rc admin replicate repair execute [OPTIONS] --operation-id <OPERATION_ID> <ALIAS>",
+            expected_tokens: &["--operation-id", "--yes", "stable request UUID"],
         },
         HelpCase {
             args: &["admin", "replicate", "repair", "status"],
@@ -1301,7 +1301,7 @@ fn nested_subcommand_help_contract() {
         },
         HelpCase {
             args: &["admin", "kms", "restore", "abort"],
-            usage: "Usage: rc admin kms restore abort [OPTIONS] <ALIAS>",
+            usage: "Usage: rc admin kms restore abort [OPTIONS] --operation <OPERATION> <ALIAS>",
             expected_tokens: &["--confirm-target-key-dir"],
         },
         HelpCase {

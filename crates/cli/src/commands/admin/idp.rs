@@ -1,19 +1,16 @@
 //! RustFS identity-provider administration.
 
 use clap::{Args, Subcommand};
-use rc_core::admin::{
-    OidcMutationApi, OidcMutationRequest, OidcProvider, OidcProviderList, OidcProviderSource,
-    OidcReadApi, OidcValidationRequest, OidcValidationResult,
-};
+use rc_core::admin::OidcValidationRequest;
 use rc_core::{Error, Result};
-use serde::Serialize;
+
 use serde_json::Value;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-use super::{emit_observability_error, get_admin_client};
+use super::get_admin_client;
 use crate::confirm::{Confirmation, confirm};
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
@@ -271,77 +268,12 @@ pub struct OidcDeleteArgs {
     pub yes: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct OidcSuccessOutput<T> {
-    schema_version: u8,
-    #[serde(rename = "type")]
-    output_type: &'static str,
-    status: &'static str,
-    data: T,
-}
-
-#[derive(Debug, Serialize)]
-struct OidcListData<'a> {
-    operation: &'static str,
-    restart_required: bool,
-    providers: &'a [OidcProvider],
-}
-
-#[derive(Debug, Serialize)]
-struct OidcGetData<'a> {
-    operation: &'static str,
-    provider: &'a OidcProvider,
-}
-
-#[derive(Debug, Serialize)]
-struct OidcValidateData<'a> {
-    operation: &'static str,
-    provider_id: &'a str,
-    #[serde(flatten)]
-    result: &'a OidcValidationResult,
-}
-
-#[derive(Debug, Serialize)]
-struct OidcChange {
-    field: &'static str,
-    before: Value,
-    after: Value,
-}
-
-#[derive(Debug, Serialize)]
-struct OidcMutationData<'a> {
-    operation: &'static str,
-    provider_id: &'a str,
-    created: bool,
-    dry_run: bool,
-    restart_required: bool,
-    changes: &'a [OidcChange],
-}
-
-#[derive(Debug, Serialize)]
-struct OidcDeleteData<'a> {
-    operation: &'static str,
-    provider: &'a OidcProvider,
-    restart_required: bool,
-}
-
 #[derive(Debug, Clone, Copy)]
 enum MutationMode {
     Set,
     Update,
     Enable,
     Disable,
-}
-
-impl MutationMode {
-    const fn operation(self) -> &'static str {
-        match self {
-            Self::Set => "set",
-            Self::Update => "update",
-            Self::Enable => "enable",
-            Self::Disable => "disable",
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -378,19 +310,7 @@ async fn execute_list(args: OidcListArgs, formatter: &Formatter) -> ExitCode {
         Ok(client) => client,
         Err(code) => return code,
     };
-    match client.oidc_list_providers().await {
-        Ok(list) => {
-            print_list(&list, formatter);
-            ExitCode::Success
-        }
-        Err(error) => emit_observability_error(
-            "oidc",
-            "admin.oidc-config-read",
-            "Failed to list OIDC providers",
-            &error,
-            formatter,
-        ),
-    }
+    super::emit_v5(client.v5_oidc(None).await, formatter)
 }
 
 async fn execute_get(args: OidcGetArgs, formatter: &Formatter) -> ExitCode {
@@ -398,19 +318,7 @@ async fn execute_get(args: OidcGetArgs, formatter: &Formatter) -> ExitCode {
         Ok(client) => client,
         Err(code) => return code,
     };
-    match client.oidc_get_provider(&args.provider_id).await {
-        Ok(provider) => {
-            print_provider(&provider, formatter);
-            ExitCode::Success
-        }
-        Err(error) => emit_observability_error(
-            "oidc",
-            "admin.oidc-config-read",
-            "Failed to get OIDC provider",
-            &error,
-            formatter,
-        ),
-    }
+    super::emit_v5(client.v5_oidc(Some(&args.provider_id)).await, formatter)
 }
 
 async fn execute_validate(args: OidcValidateArgs, formatter: &Formatter) -> ExitCode {
@@ -433,50 +341,7 @@ async fn execute_validate(args: OidcValidateArgs, formatter: &Formatter) -> Exit
     request.email_claim = args.email_claim;
     request.username_claim = args.username_claim;
 
-    match client.oidc_validate(request).await {
-        Ok(result) => {
-            if formatter.is_json() {
-                formatter.json(&OidcSuccessOutput {
-                    schema_version: 3,
-                    output_type: "oidc",
-                    status: "success",
-                    data: OidcValidateData {
-                        operation: "validate",
-                        provider_id: &args.provider_id,
-                        result: &result,
-                    },
-                });
-            } else {
-                formatter.println(&formatter.style_name("OIDC Validation"));
-                formatter.println("");
-                formatter.println(&format!(
-                    "Provider:               {}",
-                    safe(&args.provider_id, formatter)
-                ));
-                formatter.println(&format!("Valid:                  {}", result.valid));
-                formatter.println(&format!(
-                    "Issuer:                 {}",
-                    optional(result.issuer.as_deref(), formatter)
-                ));
-                formatter.println(&format!(
-                    "Authorization endpoint: {}",
-                    optional(result.authorization_endpoint.as_deref(), formatter)
-                ));
-                formatter.println(&format!(
-                    "Token endpoint:         {}",
-                    optional(result.token_endpoint.as_deref(), formatter)
-                ));
-            }
-            ExitCode::Success
-        }
-        Err(error) => emit_observability_error(
-            "oidc",
-            "admin.oidc-config-validate",
-            "Failed to validate OIDC provider",
-            &error,
-            formatter,
-        ),
-    }
+    super::emit_v5(client.v5_oidc_validate(request).await, formatter)
 }
 
 async fn execute_mutation(
@@ -488,16 +353,7 @@ async fn execute_mutation(
         Ok(client) => client,
         Err(code) => return code,
     };
-    match prepare_and_apply_mutation(&client, args, mode, formatter).await {
-        Ok(()) => ExitCode::Success,
-        Err(error) => emit_observability_error(
-            "oidc",
-            "admin.oidc-config-write",
-            "Failed to update OIDC provider",
-            &error,
-            formatter,
-        ),
-    }
+    super::emit_v5(v5_mutation(&client, args, mode).await, formatter)
 }
 
 async fn execute_toggle(
@@ -509,16 +365,17 @@ async fn execute_toggle(
         Ok(client) => client,
         Err(code) => return code,
     };
-    match prepare_and_apply_toggle(&client, args, mode, formatter).await {
-        Ok(()) => ExitCode::Success,
-        Err(error) => emit_observability_error(
-            "oidc",
-            "admin.oidc-config-write",
-            "Failed to update OIDC provider state",
-            &error,
-            formatter,
-        ),
-    }
+    super::emit_v5(
+        client
+            .v5_oidc_change(
+                &args.provider_id,
+                serde_json::json!({"enabled":matches!(mode,MutationMode::Enable)}),
+                false,
+                args.dry_run,
+            )
+            .await,
+        formatter,
+    )
 }
 
 async fn execute_delete(args: OidcDeleteArgs, formatter: &Formatter) -> ExitCode {
@@ -526,39 +383,15 @@ async fn execute_delete(args: OidcDeleteArgs, formatter: &Formatter) -> ExitCode
         Ok(client) => client,
         Err(code) => return code,
     };
-    match prepare_and_delete(&client, args, formatter).await {
-        Ok(()) => ExitCode::Success,
-        Err(error) => emit_observability_error(
-            "oidc",
-            "admin.oidc-config-write",
-            "Failed to delete OIDC provider",
-            &error,
-            formatter,
-        ),
+
+    if let Err(error) = confirm_delete_id(&args.provider_id, args.yes, formatter) {
+        return super::emit_v5(Err(error), formatter);
     }
+    super::emit_v5(client.v5_oidc_delete(&args.provider_id).await, formatter)
 }
 
-async fn prepare_and_delete(
-    client: &rc_s3::AdminClient,
-    args: OidcDeleteArgs,
-    formatter: &Formatter,
-) -> Result<()> {
-    let provider = client.oidc_get_provider(&args.provider_id).await?;
-    ensure_editable(&provider)?;
-    if !formatter.is_json() {
-        print_delete_summary(&provider, formatter);
-    }
-    confirm_delete(&provider, args.yes, formatter)?;
-    let result = client.oidc_delete_provider(&args.provider_id).await?;
-    print_delete(&provider, result.restart_required, formatter);
-    Ok(())
-}
-
-fn confirm_delete(provider: &OidcProvider, yes: bool, formatter: &Formatter) -> Result<()> {
-    let prompt = format!(
-        "Delete OIDC provider '{}'? [y/N]",
-        safe(&provider.provider_id, formatter)
-    );
+fn confirm_delete_id(id: &str, yes: bool, formatter: &Formatter) -> Result<()> {
+    let prompt = format!("Delete OIDC provider '{}'? [y/N]", safe(id, formatter));
     confirm(
         &Confirmation {
             prompt: &prompt,
@@ -570,179 +403,53 @@ fn confirm_delete(provider: &OidcProvider, yes: bool, formatter: &Formatter) -> 
     )
 }
 
-async fn prepare_and_apply_mutation(
+async fn v5_mutation(
     client: &rc_s3::AdminClient,
     args: OidcSetArgs,
     mode: MutationMode,
-    formatter: &Formatter,
-) -> Result<()> {
-    let secret_source = resolve_secret_source(&args)?;
-    let list = client.oidc_list_providers().await?;
-    let current = list
-        .providers
-        .iter()
-        .find(|provider| provider.provider_id == args.provider_id);
-    if let Some(provider) = current {
-        ensure_editable(provider)?;
-    } else if matches!(mode, MutationMode::Update) {
-        return Err(Error::NotFound(format!(
-            "OIDC provider '{}' was not found",
-            args.provider_id
-        )));
-    }
-
-    let mut request = match current {
-        Some(provider) => OidcMutationRequest::from_provider(provider),
-        None => OidcMutationRequest::new(
-            args.provider_id.clone(),
-            args.config_url.clone().ok_or_else(|| {
-                Error::InvalidPath("--config-url is required when creating a provider".to_string())
-            })?,
-            args.client_id.clone().ok_or_else(|| {
-                Error::InvalidPath("--client-id is required when creating a provider".to_string())
-            })?,
-        ),
-    };
-    apply_patch(&mut request, &args);
-    request.validate()?;
-
-    let changes = mutation_diff(
-        current,
-        &request,
-        secret_source.is_some(),
-        args.replace_client_secret,
-    );
-    client
-        .oidc_validate(OidcValidationRequest::from_mutation(&request))
-        .await?;
-    if args.dry_run || changes.is_empty() {
-        print_mutation(
-            mode,
-            &request.provider_id,
-            current.is_none(),
-            args.dry_run,
-            !changes.is_empty(),
-            &changes,
-            formatter,
-        );
-        return Ok(());
-    }
-
-    if let Some(source) = secret_source {
-        request.client_secret = Some(read_client_secret(source)?.to_string());
-    }
-    let result = client.oidc_upsert_provider(request).await?;
-    print_mutation(
-        mode,
-        &args.provider_id,
-        current.is_none(),
-        false,
-        result.restart_required,
-        &changes,
-        formatter,
-    );
-    Ok(())
-}
-
-async fn prepare_and_apply_toggle(
-    client: &rc_s3::AdminClient,
-    args: OidcToggleArgs,
-    mode: MutationMode,
-    formatter: &Formatter,
-) -> Result<()> {
-    let provider = client.oidc_get_provider(&args.provider_id).await?;
-    ensure_editable(&provider)?;
-    let mut request = OidcMutationRequest::from_provider(&provider);
-    request.enabled = matches!(mode, MutationMode::Enable);
-    request.validate()?;
-    let changes = mutation_diff(Some(&provider), &request, false, false);
-    client
-        .oidc_validate(OidcValidationRequest::from_mutation(&request))
-        .await?;
-    if args.dry_run || changes.is_empty() {
-        print_mutation(
-            mode,
-            &args.provider_id,
-            false,
-            args.dry_run,
-            !changes.is_empty(),
-            &changes,
-            formatter,
-        );
-        return Ok(());
-    }
-    let result = client.oidc_upsert_provider(request).await?;
-    print_mutation(
-        mode,
-        &args.provider_id,
-        false,
-        false,
-        result.restart_required,
-        &changes,
-        formatter,
-    );
-    Ok(())
-}
-
-fn ensure_editable(provider: &OidcProvider) -> Result<()> {
-    if provider.source == OidcProviderSource::Env || !provider.editable {
-        return Err(Error::Conflict(format!(
-            "OIDC provider '{}' is managed by the environment and cannot be edited",
-            provider.provider_id
-        )));
-    }
-    Ok(())
-}
-
-fn apply_patch(request: &mut OidcMutationRequest, args: &OidcSetArgs) {
-    if let Some(value) = &args.config_url {
-        request.config_url.clone_from(value);
-    }
-    if let Some(value) = &args.client_id {
-        request.client_id.clone_from(value);
-    }
-    if let Some(value) = &args.display_name {
-        request.display_name.clone_from(value);
-    }
+) -> Result<Value> {
+    let source = resolve_secret_source(&args)?;
+    let mut settings = serde_json::json!({"configUrl":args.config_url,"clientId":args.client_id,"displayName":args.display_name,"issuer":args.issuer,"redirectUri":args.redirect_uri,"claimName":args.claim_name,"claimPrefix":args.claim_prefix,"rolePolicy":args.role_policy,"groupsClaim":args.groups_claim,"rolesClaim":args.roles_claim,"emailClaim":args.email_claim,"usernameClaim":args.username_claim});
     if args.clear_issuer {
-        request.issuer = None;
-    } else if let Some(value) = &args.issuer {
-        request.issuer = Some(value.clone());
-    }
-    if !args.scopes.is_empty() {
-        request.scopes.clone_from(&args.scopes);
-    }
-    if args.replace_other_audiences || !args.other_audiences.is_empty() {
-        request.other_audiences.clone_from(&args.other_audiences);
+        settings["issuer"] = Value::String(String::new())
     }
     if args.clear_redirect_uri {
-        request.redirect_uri = None;
-    } else if let Some(value) = &args.redirect_uri {
-        request.redirect_uri = Some(value.clone());
+        settings["redirectUri"] = Value::String(String::new())
     }
-    if args.static_redirect {
-        request.redirect_uri_dynamic = false;
-    } else if args.dynamic_redirect {
-        request.redirect_uri_dynamic = true;
+    if !args.scopes.is_empty() {
+        settings["scopes"] = serde_json::json!(args.scopes)
     }
-    for (target, value) in [
-        (&mut request.claim_name, &args.claim_name),
-        (&mut request.claim_prefix, &args.claim_prefix),
-        (&mut request.role_policy, &args.role_policy),
-        (&mut request.groups_claim, &args.groups_claim),
-        (&mut request.roles_claim, &args.roles_claim),
-        (&mut request.email_claim, &args.email_claim),
-        (&mut request.username_claim, &args.username_claim),
-    ] {
-        if let Some(value) = value {
-            target.clone_from(value);
+    if args.replace_other_audiences || !args.other_audiences.is_empty() {
+        settings["otherAudiences"] = serde_json::json!(args.other_audiences)
+    }
+    if args.static_redirect || args.dynamic_redirect {
+        settings["redirectUriDynamic"] = Value::Bool(args.dynamic_redirect)
+    }
+    if args.hide_from_ui || args.show_in_ui {
+        settings["hideFromUi"] = Value::Bool(args.hide_from_ui)
+    }
+    if let Some(values) = settings.as_object_mut() {
+        values.retain(|_, v| !v.is_null())
+    }
+    let mut change = serde_json::json!({});
+    if settings != serde_json::json!({}) {
+        change["settings"] = settings
+    }
+    if let Some(source) = source {
+        change["credentials"] = if args.dry_run {
+            Value::Null
+        } else {
+            Value::String(read_client_secret(source)?.to_string())
         }
     }
-    if args.hide_from_ui {
-        request.hide_from_ui = true;
-    } else if args.show_in_ui {
-        request.hide_from_ui = false;
-    }
+    client
+        .v5_oidc_change(
+            &args.provider_id,
+            change,
+            matches!(mode, MutationMode::Set),
+            args.dry_run,
+        )
+        .await
 }
 
 fn resolve_secret_source(args: &OidcSetArgs) -> Result<Option<ClientSecretSource>> {
@@ -835,311 +542,6 @@ fn read_secret_text(reader: impl Read) -> Result<Zeroizing<String>> {
         ));
     }
     Ok(Zeroizing::new(value.to_string()))
-}
-
-fn mutation_diff(
-    current: Option<&OidcProvider>,
-    requested: &OidcMutationRequest,
-    replaces_secret: bool,
-    replacement_acknowledged: bool,
-) -> Vec<OidcChange> {
-    let mut changes = Vec::new();
-    macro_rules! changed {
-        ($field:literal, $before:expr, $after:expr) => {{
-            let before = serde_json::to_value($before).unwrap_or(Value::Null);
-            let after = serde_json::to_value($after).unwrap_or(Value::Null);
-            if before != after {
-                changes.push(OidcChange {
-                    field: $field,
-                    before,
-                    after,
-                });
-            }
-        }};
-    }
-    changed!(
-        "enabled",
-        current.map(|value| value.enabled),
-        requested.enabled
-    );
-    changed!(
-        "display_name",
-        current.map(|value| value.display_name.as_str()),
-        requested.display_name.as_str()
-    );
-    changed!(
-        "config_url",
-        current.map(|value| value.config_url.as_str()),
-        requested.config_url.as_str()
-    );
-    changed!(
-        "issuer",
-        current.and_then(|value| value.issuer.as_deref()),
-        requested.issuer.as_deref()
-    );
-    changed!(
-        "client_id",
-        current.map(|value| value.client_id.as_str()),
-        requested.client_id.as_str()
-    );
-    let previous_secret = if current.is_some_and(|value| value.client_secret_configured) {
-        "[configured]"
-    } else {
-        "[not configured]"
-    };
-    if replaces_secret && replacement_acknowledged {
-        changes.push(OidcChange {
-            field: "client_secret",
-            before: Value::String(previous_secret.to_string()),
-            after: Value::String("[replaced]".to_string()),
-        });
-    }
-    changed!(
-        "scopes",
-        current.map(|value| value.scopes.as_slice()),
-        requested.scopes.as_slice()
-    );
-    changed!(
-        "other_audiences",
-        current.map(|value| value.other_audiences.as_slice()),
-        requested.other_audiences.as_slice()
-    );
-    changed!(
-        "redirect_uri",
-        current.and_then(|value| value.redirect_uri.as_deref()),
-        requested.redirect_uri.as_deref()
-    );
-    changed!(
-        "redirect_uri_dynamic",
-        current.map(|value| value.redirect_uri_dynamic),
-        requested.redirect_uri_dynamic
-    );
-    changed!(
-        "claim_name",
-        current.map(|value| value.claim_name.as_str()),
-        requested.claim_name.as_str()
-    );
-    changed!(
-        "claim_prefix",
-        current.map(|value| value.claim_prefix.as_str()),
-        requested.claim_prefix.as_str()
-    );
-    changed!(
-        "role_policy",
-        current.map(|value| value.role_policy.as_str()),
-        requested.role_policy.as_str()
-    );
-    changed!(
-        "groups_claim",
-        current.map(|value| value.groups_claim.as_str()),
-        requested.groups_claim.as_str()
-    );
-    changed!(
-        "roles_claim",
-        current.map(|value| value.roles_claim.as_str()),
-        requested.roles_claim.as_str()
-    );
-    changed!(
-        "email_claim",
-        current.map(|value| value.email_claim.as_str()),
-        requested.email_claim.as_str()
-    );
-    changed!(
-        "username_claim",
-        current.map(|value| value.username_claim.as_str()),
-        requested.username_claim.as_str()
-    );
-    changed!(
-        "hide_from_ui",
-        current.map(|value| value.hide_from_ui),
-        requested.hide_from_ui
-    );
-    changes
-}
-
-fn print_mutation(
-    mode: MutationMode,
-    provider_id: &str,
-    created: bool,
-    dry_run: bool,
-    restart_required: bool,
-    changes: &[OidcChange],
-    formatter: &Formatter,
-) {
-    if formatter.is_json() {
-        formatter.json(&OidcSuccessOutput {
-            schema_version: 3,
-            output_type: "oidc",
-            status: "success",
-            data: OidcMutationData {
-                operation: mode.operation(),
-                provider_id,
-                created,
-                dry_run,
-                restart_required,
-                changes,
-            },
-        });
-        return;
-    }
-    formatter.println(&formatter.style_name("OIDC Provider Change"));
-    formatter.println("");
-    formatter.println(&format!("Operation:        {}", mode.operation()));
-    formatter.println(&format!(
-        "Provider:         {}",
-        safe(provider_id, formatter)
-    ));
-    formatter.println(&format!("Created:          {created}"));
-    formatter.println(&format!("Dry run:          {dry_run}"));
-    formatter.println(&format!("Restart required: {restart_required}"));
-    formatter.println("Changes:");
-    if changes.is_empty() {
-        formatter.println("  (none)");
-    } else {
-        for change in changes {
-            formatter.println(&format!(
-                "  {}: {} -> {}",
-                change.field,
-                safe(&change.before.to_string(), formatter),
-                safe(&change.after.to_string(), formatter)
-            ));
-        }
-    }
-}
-
-fn print_delete_summary(provider: &OidcProvider, formatter: &Formatter) {
-    formatter.println(&formatter.style_name("OIDC Provider Deletion"));
-    formatter.println("");
-    formatter.println(&format!(
-        "Provider ID:  {}",
-        safe(&provider.provider_id, formatter)
-    ));
-    formatter.println(&format!(
-        "Display name: {}",
-        safe(&provider.display_name, formatter)
-    ));
-    formatter.println(&format!("Enabled:      {}", provider.enabled));
-    formatter.println(&format!(
-        "Source:       {}",
-        match provider.source {
-            OidcProviderSource::Env => "env",
-            OidcProviderSource::Persisted => "persisted",
-        }
-    ));
-    formatter.println(&format!("Editable:     {}", provider.editable));
-}
-
-fn print_delete(provider: &OidcProvider, restart_required: bool, formatter: &Formatter) {
-    if formatter.is_json() {
-        formatter.json(&OidcSuccessOutput {
-            schema_version: 3,
-            output_type: "oidc",
-            status: "success",
-            data: OidcDeleteData {
-                operation: "delete",
-                provider,
-                restart_required,
-            },
-        });
-        return;
-    }
-    formatter.println("");
-    formatter.println("Deleted:      true");
-    formatter.println(&format!("Restart required: {restart_required}"));
-}
-
-fn print_list(list: &OidcProviderList, formatter: &Formatter) {
-    if formatter.is_json() {
-        formatter.json(&OidcSuccessOutput {
-            schema_version: 3,
-            output_type: "oidc",
-            status: "success",
-            data: OidcListData {
-                operation: "list",
-                restart_required: list.restart_required,
-                providers: &list.providers,
-            },
-        });
-        return;
-    }
-    formatter.println(&formatter.style_name("OIDC Providers"));
-    formatter.println("");
-    formatter.println(&format!("Restart required: {}", list.restart_required));
-    if list.providers.is_empty() {
-        formatter.println("No OIDC providers configured.");
-        return;
-    }
-    for provider in &list.providers {
-        formatter.println(&format!(
-            "{}\t{}\t{}\t{}",
-            safe(&provider.provider_id, formatter),
-            safe(&provider.display_name, formatter),
-            if provider.enabled {
-                "enabled"
-            } else {
-                "disabled"
-            },
-            match provider.source {
-                rc_core::admin::OidcProviderSource::Env => "env",
-                rc_core::admin::OidcProviderSource::Persisted => "persisted",
-            }
-        ));
-    }
-}
-
-fn print_provider(provider: &OidcProvider, formatter: &Formatter) {
-    if formatter.is_json() {
-        formatter.json(&OidcSuccessOutput {
-            schema_version: 3,
-            output_type: "oidc",
-            status: "success",
-            data: OidcGetData {
-                operation: "get",
-                provider,
-            },
-        });
-        return;
-    }
-    formatter.println(&formatter.style_name("OIDC Provider"));
-    formatter.println("");
-    formatter.println(&format!(
-        "Provider ID:              {}",
-        safe(&provider.provider_id, formatter)
-    ));
-    formatter.println(&format!(
-        "Display name:             {}",
-        safe(&provider.display_name, formatter)
-    ));
-    formatter.println(&format!("Enabled:                  {}", provider.enabled));
-    formatter.println(&format!("Editable:                 {}", provider.editable));
-    formatter.println(&format!(
-        "Configuration URL:        {}",
-        safe(&provider.config_url, formatter)
-    ));
-    formatter.println(&format!(
-        "Issuer:                   {}",
-        optional(provider.issuer.as_deref(), formatter)
-    ));
-    formatter.println(&format!(
-        "Client ID:                {}",
-        safe(&provider.client_id, formatter)
-    ));
-    formatter.println(&format!(
-        "Client secret configured: {}",
-        provider.client_secret_configured
-    ));
-    formatter.println(&format!(
-        "Scopes:                   {}",
-        safe(&provider.scopes.join(","), formatter)
-    ));
-    formatter.println(&format!(
-        "Redirect URI:             {}",
-        optional(provider.redirect_uri.as_deref(), formatter)
-    ));
-}
-
-fn optional(value: Option<&str>, formatter: &Formatter) -> String {
-    value.map_or_else(|| "-".to_string(), |value| safe(value, formatter))
 }
 
 fn safe(value: &str, formatter: &Formatter) -> String {

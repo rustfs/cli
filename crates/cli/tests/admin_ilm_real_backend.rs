@@ -218,6 +218,7 @@ fn run_rc(config_dir: &Path, endpoint: &str, args: &[&str]) -> Output {
         .args(args)
         .env("RC_CONFIG_DIR", config_dir)
         .env(format!("RC_HOST_{ALIAS}"), rc_host_alias(endpoint))
+        .env(format!("RC_ADMIN_ENDPOINT_{ALIAS}"), endpoint)
         .output()
         .expect("run rc command")
 }

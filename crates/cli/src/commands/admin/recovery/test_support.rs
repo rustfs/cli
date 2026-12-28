@@ -7,6 +7,12 @@ use rc_core::admin::recovery::*;
 use serde_json::Value;
 
 pub const ENDPOINT: &str = "http://localhost:9000/";
+pub const ADMIN: &str = "http://localhost:9001/management/";
+pub const DEPLOYMENT: &str = "44444444-4444-4444-8444-444444444444";
+pub const ENDPOINTS: super::Endpoints<'static> = super::Endpoints {
+    data: ENDPOINT,
+    admin: ADMIN,
+};
 pub const ID: &str = "11111111-1111-4111-8111-111111111111";
 pub const INCARNATION: &str = "22222222-2222-4222-8222-222222222222";
 pub const REQUEST_ID: &str = "33333333-3333-4333-8333-333333333333";
@@ -98,6 +104,23 @@ impl RecoveryApi for MockApi {
         ));
         pop(&self.observations)
     }
+    async fn mrf_versioned_action_on(
+        &self,
+        action: &MrfVersionedAction,
+        deployment: &str,
+    ) -> Result<MrfObservation> {
+        assert_eq!(deployment, DEPLOYMENT);
+        self.mrf_versioned_action(action).await
+    }
+    async fn integrity_resume_on(
+        &self,
+        bucket: &str,
+        id: &str,
+        deployment: &str,
+    ) -> Result<IntegrityJob> {
+        assert_eq!(deployment, DEPLOYMENT);
+        self.integrity_control(bucket, id, "resume").await
+    }
     async fn integrity_readiness(&self) -> Result<Value> {
         self.record(Call::Readiness);
         pop(&self.readiness)
@@ -146,6 +169,7 @@ pub fn formatter() -> crate::output::Formatter {
 
 pub fn observation(reply: MrfReply) -> MrfObservation {
     MrfObservation {
+        deployment_id: Some(DEPLOYMENT.into()),
         contract_version: 1,
         topology_fingerprint: "b".repeat(64),
         observation_started_at_ms: 10,
@@ -195,6 +219,7 @@ pub fn request(mode: &str) -> IntegrityJobRequest {
 
 pub fn job(mode: &str, state: &str, item_state: &str) -> IntegrityJob {
     IntegrityJob {
+        deployment_id: Some(DEPLOYMENT.into()),
         format_version: 1,
         id: ID.into(),
         bucket: "bucket".into(),

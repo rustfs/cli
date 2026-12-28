@@ -816,6 +816,7 @@ async fn backup_restore_and_rekey_commands_have_multiple_exit_codes_and_strict_g
 
     assert_eq!(
         build_restore_abort_request(&KmsRestoreAbortArgs {
+            operation: "create-kms-restore-test".to_string(),
             alias: "local".to_string(),
             confirm_target_key_dir: None,
         })
@@ -824,6 +825,7 @@ async fn backup_restore_and_rekey_commands_have_multiple_exit_codes_and_strict_g
         ExitCode::UsageError.as_i32()
     );
     let abort_req = build_restore_abort_request(&KmsRestoreAbortArgs {
+        operation: "create-kms-restore-test".to_string(),
         alias: "local".to_string(),
         confirm_target_key_dir: Some("/var/lib/kms".to_string()),
     })

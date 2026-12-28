@@ -48,6 +48,8 @@ fn migrate_args(create: CreateArgs) -> MigrateArgs {
 fn receipt(mode: &str) -> Receipt {
     Receipt {
         format_version: 1,
+        admin_endpoint: None,
+        deployment_id: None,
         alias: "local".into(),
         endpoint: ENDPOINT.into(),
         job: support::job(mode, "paused", "pending"),
@@ -91,7 +93,7 @@ async fn readiness_and_inventory_preserve_success_partial_and_auth_exit_codes() 
         let api = MockApi::default();
         api.readiness.lock().unwrap().push_back(reply);
         assert_eq!(
-            execute_with_api(&readiness_command, ENDPOINT, &api, &formatter()).await,
+            execute_with_api(&readiness_command, ENDPOINTS, &api, &formatter()).await,
             expected
         );
     }
@@ -111,7 +113,7 @@ async fn readiness_and_inventory_preserve_success_partial_and_auth_exit_codes() 
         page.next_version_marker = partial.then(|| "null".into());
         api.inventories.lock().unwrap().push_back(Ok(page));
         assert_eq!(
-            execute_with_api(&command, ENDPOINT, &api, &formatter()).await,
+            execute_with_api(&command, ENDPOINTS, &api, &formatter()).await,
             if partial {
                 ExitCode::GeneralError
             } else {
@@ -139,7 +141,7 @@ async fn audit_creation_saves_identity_and_null_version_without_resuming() {
     assert_eq!(
         execute_with_api(
             &IntegrityCommands::Audit(args),
-            ENDPOINT,
+            ENDPOINTS,
             &api,
             &formatter()
         )
@@ -153,6 +155,10 @@ async fn audit_creation_saves_identity_and_null_version_without_resuming() {
         Some("null")
     );
     assert_eq!(saved.endpoint, ENDPOINT);
+    assert_eq!(saved.format_version, 2);
+    assert_eq!(saved.admin_endpoint.as_deref(), Some(ADMIN));
+    assert_eq!(saved.deployment_id.as_deref(), Some(DEPLOYMENT));
+    assert_eq!(saved.query_command[7], "--receipt");
     assert_eq!(
         saved.digest_source_reference.as_deref(),
         Some("backup/original-3177")
@@ -180,7 +186,7 @@ async fn audit_creation_unknown_ack_and_missing_provenance_do_not_retry() {
     assert_eq!(
         execute_with_api(
             &IntegrityCommands::Audit(args),
-            ENDPOINT,
+            ENDPOINTS,
             &api,
             &formatter()
         )
@@ -195,7 +201,7 @@ async fn audit_creation_unknown_ack_and_missing_provenance_do_not_retry() {
     assert_eq!(
         execute_with_api(
             &IntegrityCommands::Audit(args),
-            ENDPOINT,
+            ENDPOINTS,
             &api,
             &formatter()
         )
@@ -223,7 +229,7 @@ async fn audit_creation_preserves_definitive_rejection_exit_codes() {
         assert_eq!(
             execute_with_api(
                 &IntegrityCommands::Audit(args),
-                ENDPOINT,
+                ENDPOINTS,
                 &api,
                 &formatter()
             )
@@ -252,7 +258,7 @@ async fn migrate_creation_requires_activation_and_keeps_qualification_in_local_r
         assert_eq!(
             execute_with_api(
                 &IntegrityCommands::Migrate(migrate_args(args)),
-                ENDPOINT,
+                ENDPOINTS,
                 &api,
                 &formatter()
             )
@@ -304,7 +310,7 @@ async fn receipt_collision_before_and_after_create_never_overwrites_or_resumes()
         assert_ne!(
             execute_with_api(
                 &IntegrityCommands::Audit(args),
-                ENDPOINT,
+                ENDPOINTS,
                 &api,
                 &formatter()
             )
@@ -368,7 +374,7 @@ async fn job_completion_requires_every_item_and_a_known_evidence_source() {
                     output: Some(output.clone()),
                     receipt: None,
                 }),
-                ENDPOINT,
+                ENDPOINTS,
                 &api,
                 &formatter()
             )
@@ -411,7 +417,7 @@ async fn job_with_receipt_compares_durable_request_and_never_controls_job() {
                     output: Some(output.clone()),
                     receipt: Some(path),
                 }),
-                ENDPOINT,
+                ENDPOINTS,
                 &api,
                 &formatter(),
             )
@@ -430,6 +436,98 @@ async fn job_with_receipt_compares_durable_request_and_never_controls_job() {
         }
         assert_eq!(output.exists(), change == "none");
     }
+}
+
+#[tokio::test]
+async fn resume_rejects_changed_targets_missing_identities_and_partial_bindings_before_control() {
+    for change in [
+        "data",
+        "admin",
+        "deployment",
+        "missing",
+        "partial",
+        "downgraded",
+        "legacy",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("receipt.json");
+        let mut saved = receipt("audit");
+        let mut current = saved.job.clone();
+        if change != "legacy" {
+            saved.format_version = 2;
+            saved.admin_endpoint = Some(ADMIN.into());
+            saved.deployment_id = Some(DEPLOYMENT.into());
+        }
+        match change {
+            "data" => saved.endpoint = "http://other:9000/".into(),
+            "admin" => saved.admin_endpoint = Some("http://localhost:9001/other/".into()),
+            "deployment" => current.deployment_id = Some(ID.into()),
+            "missing" | "legacy" => current.deployment_id = None,
+            "partial" => saved.deployment_id = None,
+            "downgraded" => saved.format_version = 1,
+            _ => unreachable!(),
+        }
+        recovery::save_receipt(recovery::prepare_receipt(&path).unwrap(), &path, &saved).unwrap();
+        let api = MockApi::default();
+        api.jobs.lock().unwrap().push_back(Ok(current));
+        let result = execute_with_api(
+            &IntegrityCommands::Resume(ResumeArgs {
+                target: target(),
+                receipt: path,
+            }),
+            ENDPOINTS,
+            &api,
+            &formatter(),
+        )
+        .await;
+        assert_eq!(
+            result,
+            if change == "legacy" {
+                ExitCode::UnsupportedFeature
+            } else {
+                ExitCode::Conflict
+            },
+            "{change}"
+        );
+        let expected = if matches!(change, "deployment" | "missing" | "legacy") {
+            vec![Call::Job("bucket".into(), ID.into())]
+        } else {
+            vec![]
+        };
+        assert_eq!(*api.calls.lock().unwrap(), expected, "{change}");
+    }
+}
+
+#[tokio::test]
+async fn old_server_creation_saves_the_original_job_for_read_only_follow_up() {
+    let root = tempfile::tempdir().unwrap();
+    let args = create_args(root.path(), "audit");
+    let path = args.receipt.clone();
+    let api = MockApi::default();
+    let mut created = support::job("audit", "paused", "pending");
+    created.deployment_id = None;
+    api.creates.lock().unwrap().push_back(Ok(created));
+    assert_eq!(
+        execute_with_api(
+            &IntegrityCommands::Audit(args),
+            ENDPOINTS,
+            &api,
+            &formatter()
+        )
+        .await,
+        ExitCode::Success
+    );
+    let saved: Receipt = recovery::read_json(&path, 1024 * 1024).unwrap();
+    assert_eq!(saved.format_version, 1);
+    assert_eq!(saved.endpoint, ENDPOINT);
+    assert!(saved.admin_endpoint.is_none() && saved.deployment_id.is_none());
+    assert_eq!(saved.job.id, ID);
+    assert_eq!(saved.query_command[7], "--receipt");
+    assert!(saved.resume_command.is_empty());
+    assert_eq!(
+        *api.calls.lock().unwrap(),
+        [Call::Create("bucket".into(), request("audit"))]
+    );
 }
 
 #[tokio::test]
@@ -458,7 +556,7 @@ async fn resume_requires_matching_receipt_and_rechecks_migration_activation() {
                     target: target(),
                     receipt: path
                 }),
-                ENDPOINT,
+                ENDPOINTS,
                 &api,
                 &formatter()
             )
@@ -489,7 +587,7 @@ async fn resume_requires_matching_receipt_and_rechecks_migration_activation() {
                 target: target(),
                 receipt: path
             }),
-            ENDPOINT,
+            ENDPOINTS,
             &api,
             &formatter()
         )
@@ -535,7 +633,7 @@ async fn pause_and_cancel_distinguish_pending_terminal_and_unknown_ack() {
                 IntegrityCommands::Cancel(target())
             };
             assert_eq!(
-                execute_with_api(&command, ENDPOINT, &api, &formatter()).await,
+                execute_with_api(&command, ENDPOINTS, &api, &formatter()).await,
                 expected
             );
             assert_eq!(
@@ -554,7 +652,7 @@ async fn pause_and_cancel_distinguish_pending_terminal_and_unknown_ack() {
             IntegrityCommands::Cancel(target())
         };
         assert_eq!(
-            execute_with_api(&command, ENDPOINT, &api, &formatter()).await,
+            execute_with_api(&command, ENDPOINTS, &api, &formatter()).await,
             ExitCode::GeneralError
         );
         assert_eq!(
@@ -580,7 +678,7 @@ async fn resume_does_not_upgrade_an_existing_stored_digest_migration_to_this_pro
                 target: target(),
                 receipt: path,
             }),
-            ENDPOINT,
+            ENDPOINTS,
             &api,
             &formatter(),
         )

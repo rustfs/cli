@@ -1,12 +1,13 @@
 //! Pool commands for cluster expansion and pool status.
 
 use clap::Subcommand;
-use serde::Serialize;
 
 use super::get_admin_client;
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
-use rc_core::admin::{AdminApi, PoolDecommissionInfo, PoolStatus, PoolTarget};
+
+#[cfg(test)]
+use rc_core::admin::PoolDecommissionInfo;
 
 /// Pool subcommands
 #[derive(Subcommand, Debug)]
@@ -37,11 +38,6 @@ pub struct StatusArgs {
     pub by_id: bool,
 }
 
-#[derive(Serialize)]
-struct PoolListOutput {
-    pools: Vec<PoolStatus>,
-}
-
 /// Execute a pool subcommand
 pub async fn execute(cmd: PoolCommands, formatter: &Formatter) -> ExitCode {
     match cmd {
@@ -55,21 +51,7 @@ async fn execute_list(args: ListArgs, formatter: &Formatter) -> ExitCode {
         Ok(c) => c,
         Err(code) => return code,
     };
-
-    match client.list_pools().await {
-        Ok(pools) => {
-            if formatter.is_json() {
-                formatter.json(&PoolListOutput { pools });
-            } else {
-                print_pool_list(&pools, formatter);
-            }
-            ExitCode::Success
-        }
-        Err(e) => {
-            formatter.error(&format!("Failed to list pools: {e}"));
-            ExitCode::GeneralError
-        }
-    }
+    super::emit_v5(client.v5_pool(None).await, formatter)
 }
 
 async fn execute_status(args: StatusArgs, formatter: &Formatter) -> ExitCode {
@@ -77,149 +59,10 @@ async fn execute_status(args: StatusArgs, formatter: &Formatter) -> ExitCode {
         Ok(c) => c,
         Err(code) => return code,
     };
-
-    if let Some(pool) = args.pool {
-        let target = PoolTarget {
-            pool,
-            by_id: args.by_id,
-        };
-        match client.pool_status(target).await {
-            Ok(status) => {
-                if formatter.is_json() {
-                    formatter.json(&status);
-                } else {
-                    print_pool_status(&status, formatter);
-                }
-                ExitCode::Success
-            }
-            Err(e) => {
-                formatter.error(&format!("Failed to get pool status: {e}"));
-                ExitCode::GeneralError
-            }
-        }
-    } else {
-        match client.list_pools().await {
-            Ok(pools) => {
-                if formatter.is_json() {
-                    formatter.json(&PoolListOutput { pools });
-                } else {
-                    print_pool_list(&pools, formatter);
-                }
-                ExitCode::Success
-            }
-            Err(e) => {
-                formatter.error(&format!("Failed to get pool status: {e}"));
-                ExitCode::GeneralError
-            }
-        }
-    }
+    super::emit_v5(client.v5_pool(args.pool.as_deref()).await, formatter)
 }
 
-pub(super) fn print_pool_list(pools: &[PoolStatus], formatter: &Formatter) {
-    formatter.println(&formatter.style_name("Pools:"));
-    if pools.is_empty() {
-        formatter.println("  No pools found.");
-        return;
-    }
-
-    for pool in pools {
-        print_pool_status(pool, formatter);
-    }
-}
-
-pub(super) fn print_pool_status(pool: &PoolStatus, formatter: &Formatter) {
-    let decommission = pool.decommission.as_ref();
-    let lifecycle_state = pool_lifecycle_state(pool);
-    let decommission_state = pool_decommission_state(pool);
-    let rebalance_state = status_or_default(&pool.rebalance_status, "none");
-    let availability = status_or_default(&pool.availability, "unknown");
-    let pool_metadata = status_or_default(&pool.pool_metadata_status, "unknown");
-    let rebalance_metadata = status_or_default(&pool.rebalance_metadata_status, "unknown");
-    let capacity_status = status_or_default(&pool.capacity_status, "unknown");
-    let used = decommission
-        .map(|info| info.total_size.saturating_sub(info.current_size))
-        .or_else(|| (pool.total_size > 0).then_some(pool.used_size))
-        .unwrap_or_default();
-    let total = decommission
-        .map(|info| info.total_size)
-        .or_else(|| (pool.total_size > 0).then_some(pool.total_size))
-        .unwrap_or_default();
-
-    formatter.println(&format!(
-        "  Pool {}: {}",
-        pool.id,
-        formatter.style_url(&pool.cmd_line)
-    ));
-    formatter.println(&format!(
-        "    Status:       {}",
-        style_state(lifecycle_state, formatter)
-    ));
-    formatter.println(&format!(
-        "    Availability: {}",
-        style_state(availability, formatter)
-    ));
-    formatter.println(&format!(
-        "    Metadata:     pool={}, rebalance={}",
-        style_state(pool_metadata, formatter),
-        style_state(rebalance_metadata, formatter)
-    ));
-    formatter.println(&format!(
-        "    Capacity:     {}",
-        style_state(capacity_status, formatter)
-    ));
-    formatter.println(&format!(
-        "    Decommission: {}",
-        style_state(decommission_state, formatter)
-    ));
-    formatter.println(&format!(
-        "    Rebalance:    {}",
-        style_state(rebalance_state, formatter)
-    ));
-
-    if total > 0 {
-        formatter.println(&format!(
-            "    Usage:        {} / {}",
-            formatter.style_size(&format_bytes(used)),
-            format_bytes(total)
-        ));
-    }
-
-    if let Some(info) = decommission
-        && (info.objects_decommissioned > 0
-            || info.objects_decommissioned_failed > 0
-            || info.bytes_decommissioned > 0
-            || info.bytes_decommissioned_failed > 0)
-    {
-        formatter.println(&format!(
-            "    Progress:     {}, {} failed; {}, {} failed bytes",
-            info.objects_decommissioned,
-            info.objects_decommissioned_failed,
-            format_bytes(info.bytes_decommissioned),
-            format_bytes(info.bytes_decommissioned_failed)
-        ));
-    }
-}
-
-fn pool_lifecycle_state(pool: &PoolStatus) -> &str {
-    if !pool.status.is_empty() {
-        return pool.status.as_str();
-    }
-
-    match decommission_state(pool.decommission.as_ref()) {
-        "complete" => "decommissioned",
-        "failed" | "canceled" => "blocked",
-        _ => "active",
-    }
-}
-
-fn pool_decommission_state(pool: &PoolStatus) -> &str {
-    if !pool.decommission_status.is_empty() {
-        return pool.decommission_status.as_str();
-    }
-
-    decommission_state(pool.decommission.as_ref())
-}
-
+#[cfg(test)]
 fn decommission_state(decommission: Option<&PoolDecommissionInfo>) -> &'static str {
     let Some(info) = decommission else {
         return "none";
@@ -240,23 +83,7 @@ fn decommission_state(decommission: Option<&PoolDecommissionInfo>) -> &'static s
     }
 }
 
-pub(super) fn style_state(state: &str, formatter: &Formatter) -> String {
-    match state {
-        "active" | "complete" | "completed" | "decommissioned" => formatter.style_size(state),
-        "blocked" | "failed" => formatter.theme().error.apply_to(state).to_string(),
-        "offline" => formatter.theme().error.apply_to(state).to_string(),
-        "degraded" | "unknown" | "canceled" | "queued" | "stopping" | "stopped" => {
-            formatter.theme().warning.apply_to(state).to_string()
-        }
-        "decommissioning" | "running" | "started" => formatter.style_name(state),
-        _ => formatter.style_date(state),
-    }
-}
-
-fn status_or_default<'a>(status: &'a str, default: &'static str) -> &'a str {
-    if status.is_empty() { default } else { status }
-}
-
+#[cfg(test)]
 pub(super) fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = KB * 1024;

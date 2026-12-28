@@ -1,28 +1,63 @@
 use super::{AdminClient, BoundedJsonResponse};
 use async_trait::async_trait;
 use rc_core::admin::recovery::*;
-use rc_core::{Error, Result};
+use rc_core::{Alias, Error, Result};
 use reqwest::Method;
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-const MRF_ROOT: &str = "/heal/mrf/cluster";
+const MRF_ROOT: &str = "/healResponsibilities";
+
+const DEPLOYMENT: &str = "x-rustfs-deployment-id";
+const EXPECTED_DEPLOYMENT: &str = "x-rustfs-expected-deployment-id";
+
+fn response_deployment(headers: &HeaderMap, expected: Option<&str>) -> Result<Option<String>> {
+    let invalid =
+        || Error::General("recovery response did not confirm the management deployment".into());
+    let mut values = headers.get_all(DEPLOYMENT).iter();
+    let Some(first) = values.next() else {
+        return if expected.is_none() {
+            Ok(None)
+        } else {
+            Err(invalid())
+        };
+    };
+    let id = first.to_str().map_err(|_| invalid())?;
+    if values.next().is_some()
+        || validate_recovery_uuid(id).is_err()
+        || id.bytes().any(|b| b.is_ascii_uppercase())
+        || expected.is_some_and(|expected| expected != id)
+    {
+        return Err(invalid());
+    }
+    Ok(Some(id.to_owned()))
+}
 
 impl AdminClient {
+    /// Recovery writes require reconciliation after a lost response, even on HTTP/2.
+    pub fn for_recovery_write(alias: &Alias) -> Result<Self> {
+        Self::with_management_builder(
+            alias,
+            None,
+            reqwest::Client::builder().retry(reqwest::retry::never()),
+        )
+    }
+
     async fn recovery_json<T: DeserializeOwned>(
         &self,
         method: Method,
-        v4: bool,
         path: &str,
         query: &[(&str, &str)],
         body: Option<Vec<u8>>,
-    ) -> Result<T> {
+    ) -> Result<(T, Option<String>)> {
         self.recovery_json_with_budget(
             method,
-            (v4, path),
+            path,
             query,
             body,
             std::time::Duration::from_secs(35),
+            None,
         )
         .await
     }
@@ -30,22 +65,29 @@ impl AdminClient {
     pub(super) async fn recovery_json_with_budget<T: DeserializeOwned>(
         &self,
         method: Method,
-        (v4, path): (bool, &str),
+        path: &str,
         query: &[(&str, &str)],
         body: Option<Vec<u8>>,
         budget: std::time::Duration,
-    ) -> Result<T> {
-        let url = if v4 {
-            self.admin_v4_url(path)
-        } else {
-            self.admin_url(path)
-        };
-        let bytes = tokio::time::timeout(budget, self.request_bounded_bytes_url(method, url, Some(query), body.as_deref(), BoundedJsonResponse {
+        expected: Option<&str>,
+    ) -> Result<(T, Option<String>)> {
+        let url = format!("{}/rustfs/admin/v5{path}", self.endpoint);
+        let mut headers = HeaderMap::new();
+        if let Some(id) = expected {
+            validate_recovery_uuid(id)?;
+            headers.insert(
+                EXPECTED_DEPLOYMENT,
+                HeaderValue::from_str(id)
+                    .map_err(|_| Error::InvalidPath("invalid expected deployment ID".into()))?,
+            );
+        }
+        let (bytes, headers) = tokio::time::timeout(budget, self.request_bounded_bytes_url_with_headers(method, url, Some(query), body.as_deref(), BoundedJsonResponse {
             max_bytes: 8 * 1024 * 1024, name: "recovery", error_mapper: Self::map_recovery_error,
-        })).await.map_err(|_| Error::Network("recovery request exceeded its total time budget; reconcile mutations by the original ID before retrying".into()))??;
+        }, headers)).await.map_err(|_| Error::Network("recovery request exceeded its total time budget; reconcile mutations by the original ID before retrying".into()))??;
         // Deserialization errors may include attacker-controlled field or variant names.
-        serde_json::from_slice(&bytes)
-            .map_err(|_| Error::General("invalid recovery response format".into()))
+        let value = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::General("invalid recovery response format".into()))?;
+        Ok((value, response_deployment(&headers, expected)?))
     }
 
     async fn mrf_page(
@@ -58,22 +100,16 @@ impl AdminClient {
             return Err(Error::InvalidPath("MRF page limit must be 1..256".into()));
         }
         let limit = limit.to_string();
-        let mut query = vec![("limit", limit.as_str())];
+        let mut query = vec![("view", "DETAIL"), ("limit", limit.as_str())];
         if active {
-            query.push(("view", "active"));
+            query.push(("active", "true"));
         }
         if let Some(cursor) = cursor {
             query.push(("cursor", cursor));
         }
         observation(
-            self.recovery_json(
-                Method::GET,
-                true,
-                &format!("{MRF_ROOT}/responsibilities"),
-                &query,
-                None,
-            )
-            .await?,
+            self.recovery_json(Method::GET, MRF_ROOT, &query, None)
+                .await?,
             "list",
             None,
         )
@@ -95,14 +131,15 @@ impl AdminClient {
 
 fn bucket_path(bucket: &str) -> Result<String> {
     rc_core::admin::validate_local_bucket(bucket)?;
-    Ok(format!("/integrity/{}", urlencoding::encode(bucket)))
+    Ok(format!("/buckets/{}", urlencoding::encode(bucket)))
 }
 
 fn observation(
-    value: MrfObservation,
+    (mut value, deployment_id): (MrfObservation, Option<String>),
     kind: &str,
     target: Option<(&str, &str)>,
 ) -> Result<MrfObservation> {
+    value.deployment_id = deployment_id;
     if value.contract_version != 1 {
         return Err(Error::UnsupportedFeature(
             "unsupported MRF observation contract".into(),
@@ -190,7 +227,12 @@ fn observation(
     Ok(value)
 }
 
-fn job(value: IntegrityJob, bucket: &str, id: Option<&str>) -> Result<IntegrityJob> {
+fn job(
+    (mut value, deployment_id): (IntegrityJob, Option<String>),
+    bucket: &str,
+    id: Option<&str>,
+) -> Result<IntegrityJob> {
+    value.deployment_id = deployment_id;
     if value.format_version != 1 {
         return Err(Error::UnsupportedFeature(
             "unsupported integrity job format".into(),
@@ -214,12 +256,11 @@ fn job(value: IntegrityJob, bucket: &str, id: Option<&str>) -> Result<IntegrityJ
 #[async_trait]
 impl RecoveryApi for AdminClient {
     async fn mrf_summary(&self, cursor: Option<&str>) -> Result<MrfObservation> {
-        let query: Vec<_> = cursor
-            .map(|cursor| ("cursor", cursor))
-            .into_iter()
+        let query: Vec<_> = std::iter::once(("view", "SUMMARY"))
+            .chain(cursor.map(|cursor| ("cursor", cursor)))
             .collect();
         observation(
-            self.recovery_json(Method::GET, true, MRF_ROOT, &query, None)
+            self.recovery_json(Method::GET, MRF_ROOT, &query, None)
                 .await?,
             "summary",
             None,
@@ -247,9 +288,8 @@ impl RecoveryApi for AdminClient {
         observation(
             self.recovery_json(
                 Method::GET,
-                true,
-                &format!("{MRF_ROOT}/responsibilities/{node}/{id}"),
-                &[("view", "diagnostics")],
+                &format!("/nodes/{node}{MRF_ROOT}/{id}"),
+                &[("view", "DIAGNOSTICS")],
                 None,
             )
             .await?,
@@ -270,9 +310,8 @@ impl RecoveryApi for AdminClient {
         let reply = observation(
             self.recovery_json(
                 Method::GET,
-                true,
-                &format!("{MRF_ROOT}/responsibilities/{node}/{id}"),
-                &[("view", "receipt"), ("request_id", request_id)],
+                &format!("/nodes/{node}{MRF_ROOT}/{id}"),
+                &[("view", "RECEIPT"), ("requestId", request_id)],
                 None,
             )
             .await?,
@@ -288,25 +327,15 @@ impl RecoveryApi for AdminClient {
     }
 
     async fn mrf_versioned_action(&self, action: &MrfVersionedAction) -> Result<MrfObservation> {
-        validate_mrf_node_id(&action.node_id)?;
-        validate_mrf_revision(&action.expected_revision)?;
-        validate_recovery_uuid(&action.request.responsibility_id)?;
-        validate_recovery_uuid(action.request.request_id.as_deref().unwrap_or_default())?;
-        if let Some(id) = &action.request.expected_bucket_incarnation_id {
-            validate_recovery_uuid(id)?;
-        }
-        observation(
-            self.recovery_json(
-                Method::POST,
-                true,
-                &format!("{MRF_ROOT}/responsibilities/actions"),
-                &[("version", "2")],
-                Some(serde_json::to_vec(action)?),
-            )
-            .await?,
-            "action",
-            Some((&action.node_id, &action.request.responsibility_id)),
-        )
+        self.submit_mrf_action(action, None).await
+    }
+
+    async fn mrf_versioned_action_on(
+        &self,
+        action: &MrfVersionedAction,
+        deployment: &str,
+    ) -> Result<MrfObservation> {
+        self.submit_mrf_action(action, Some(deployment)).await
     }
 
     async fn mrf_get(&self, node: &str, id: &str) -> Result<MrfObservation> {
@@ -315,9 +344,8 @@ impl RecoveryApi for AdminClient {
         observation(
             self.recovery_json(
                 Method::GET,
-                true,
-                &format!("{MRF_ROOT}/responsibilities/{node}/{id}"),
-                &[],
+                &format!("/nodes/{node}{MRF_ROOT}/{id}"),
+                &[("view", "DETAIL")],
                 None,
             )
             .await?,
@@ -327,28 +355,40 @@ impl RecoveryApi for AdminClient {
     }
 
     async fn mrf_action(&self, action: &MrfAction) -> Result<MrfObservation> {
-        validate_mrf_node_id(&action.node_id)?;
-        validate_recovery_uuid(&action.request.responsibility_id)?;
-        if let Some(id) = &action.request.expected_bucket_incarnation_id {
-            validate_recovery_uuid(id)?;
-        }
-        observation(
-            self.recovery_json(
-                Method::POST,
-                true,
-                &format!("{MRF_ROOT}/responsibilities/actions"),
-                &[],
-                Some(serde_json::to_vec(action)?),
-            )
-            .await?,
-            "action",
-            Some((&action.node_id, &action.request.responsibility_id)),
+        action.request.validate_disposition(None)?;
+        let row = self
+            .mrf_get(&action.node_id, &action.request.responsibility_id)
+            .await?;
+        let Some(MrfReply::Get { observation }) = &row.nodes[0].reply else {
+            return Err(super::native::bad());
+        };
+        let mut request = action.request.clone();
+        request
+            .request_id
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        self.submit_mrf_action(
+            &MrfVersionedAction {
+                node_id: action.node_id.clone(),
+                expected_revision: observation
+                    .revision
+                    .clone()
+                    .ok_or_else(super::native::bad)?,
+                request,
+            },
+            row.deployment_id.as_deref(),
         )
+        .await
     }
 
     async fn integrity_readiness(&self) -> Result<Value> {
-        self.recovery_json(Method::GET, false, "/integrity/readiness", &[], None)
-            .await
+        self.recovery_json(
+            Method::GET,
+            "/integrityReadiness",
+            &[("view", "DETAIL")],
+            None,
+        )
+        .await
+        .map(|(value, _)| value)
     }
 
     async fn integrity_inventory(
@@ -363,21 +403,25 @@ impl RecoveryApi for AdminClient {
             return Err(Error::InvalidPath("inventory limit must be 1..100, prefix at most 1024 bytes, and version marker requires key marker".into()));
         }
         let limit = query.limit.to_string();
-        let mut params = vec![("prefix", query.prefix.as_str()), ("limit", limit.as_str())];
+        let mut params = vec![
+            ("view", "DETAIL"),
+            ("prefix", query.prefix.as_str()),
+            ("limit", limit.as_str()),
+        ];
         if let Some(marker) = &query.key_marker {
-            params.push(("key-marker", marker));
+            params.push(("keyMarker", marker));
         }
         if let Some(marker) = &query.version_marker {
-            params.push(("version-marker", marker));
+            params.push(("versionMarker", marker));
         }
         self.recovery_json(
             Method::GET,
-            false,
-            &format!("{}/inventory", bucket_path(bucket)?),
+            &format!("{}/integrityInventory", bucket_path(bucket)?),
             &params,
             None,
         )
         .await
+        .map(|(value, _)| value)
     }
 
     async fn integrity_create(
@@ -390,8 +434,7 @@ impl RecoveryApi for AdminClient {
         job(
             self.recovery_json(
                 Method::POST,
-                false,
-                &format!("{}/jobs", bucket_path(bucket)?),
+                &format!("{}/integrityJobs:createFromManifest", bucket_path(bucket)?),
                 &[],
                 Some(serde_json::to_vec(&request)?),
             )
@@ -406,9 +449,8 @@ impl RecoveryApi for AdminClient {
         job(
             self.recovery_json(
                 Method::GET,
-                false,
-                &format!("{}/jobs/{id}", bucket_path(bucket)?),
-                &[],
+                &format!("{}/integrityJobs/{id}", bucket_path(bucket)?),
+                &[("view", "DETAIL")],
                 None,
             )
             .await?,
@@ -423,21 +465,136 @@ impl RecoveryApi for AdminClient {
         id: &str,
         operation: &str,
     ) -> Result<IntegrityJob> {
+        self.control_integrity_job(bucket, id, operation, None)
+            .await
+    }
+
+    async fn integrity_resume_on(
+        &self,
+        bucket: &str,
+        id: &str,
+        deployment: &str,
+    ) -> Result<IntegrityJob> {
+        self.control_integrity_job(bucket, id, "resume", Some(deployment))
+            .await
+    }
+}
+
+impl AdminClient {
+    async fn submit_mrf_action(
+        &self,
+        action: &MrfVersionedAction,
+        expected: Option<&str>,
+    ) -> Result<MrfObservation> {
+        validate_mrf_node_id(&action.node_id)?;
+        validate_mrf_revision(&action.expected_revision)?;
+        validate_recovery_uuid(&action.request.responsibility_id)?;
+        validate_recovery_uuid(action.request.request_id.as_deref().unwrap_or_default())?;
+        if let Some(id) = &action.request.expected_bucket_incarnation_id {
+            validate_recovery_uuid(id)?;
+        }
+        action
+            .request
+            .validate_disposition(Some(&action.expected_revision))?;
+        let node = &action.node_id;
+        let id = &action.request.responsibility_id;
+        let request_id = action
+            .request
+            .request_id
+            .as_deref()
+            .ok_or_else(super::native::bad)?;
+        let mut body = serde_json::to_value(&action.request)?;
+        let fields = body.as_object_mut().ok_or_else(super::native::bad)?;
+        fields.retain(|key, value| {
+            !matches!(key.as_str(), "action" | "responsibilityId") && !value.is_null()
+        });
+        body["expectedRevision"] = Value::from(action.expected_revision.clone());
+        let (_, deployment) = self
+            .recovery_json_with_budget::<Value>(
+                Method::POST,
+                &format!("/nodes/{node}{MRF_ROOT}/{id}:{}", action.request.action),
+                &[],
+                Some(serde_json::to_vec(&body)?),
+                std::time::Duration::from_secs(35),
+                expected,
+            )
+            .await?;
+        let mut reply = self.mrf_action_receipt(node, id, request_id).await?;
+        if deployment.is_some() && reply.deployment_id != deployment {
+            return Err(super::native::bad());
+        }
+        let Some(MrfReply::Receipt { receipt }) = reply.nodes[0].reply.take() else {
+            return Err(super::native::bad());
+        };
+        if receipt
+            .expected_revision
+            .as_ref()
+            .is_some_and(|r| r != &action.expected_revision)
+        {
+            return Err(super::native::bad());
+        }
+        let confirmed = receipt.action.ok_or_else(super::native::bad)?;
+        if Some(confirmed.state.as_str()) != action.request.acknowledged_state() {
+            return Err(super::native::bad());
+        }
+        reply.nodes[0].reply = Some(MrfReply::Action { action: confirmed });
+        Ok(reply)
+    }
+
+    async fn control_integrity_job(
+        &self,
+        bucket: &str,
+        id: &str,
+        operation: &str,
+        expected: Option<&str>,
+    ) -> Result<IntegrityJob> {
         validate_recovery_uuid(id)?;
         if !["pause", "resume", "cancel"].contains(&operation) {
             return Err(Error::InvalidPath(
                 "expected pause, resume or cancel".into(),
             ));
         }
+        let path = format!("{}/integrityJobs/{id}", bucket_path(bucket)?);
+        let budget = std::time::Duration::from_secs(35);
+        let (current, deployment) = self
+            .recovery_json_with_budget::<Value>(
+                Method::GET,
+                &path,
+                &[("view", "DETAIL")],
+                None,
+                budget,
+                expected,
+            )
+            .await?;
+        let etag = super::native::revision(&current)?.to_owned();
         job(
-            self.recovery_json(
-                Method::POST,
-                false,
-                &format!("{}/jobs/{id}/control", bucket_path(bucket)?),
-                &[],
-                Some(serde_json::to_vec(
-                    &serde_json::json!({"operation":operation}),
-                )?),
+            (
+                serde_json::from_value(current).map_err(|_| super::native::bad())?,
+                deployment.clone(),
+            ),
+            bucket,
+            Some(id),
+        )?;
+        let expected = expected.or(deployment.as_deref());
+        self.recovery_json_with_budget::<Value>(
+            Method::POST,
+            &format!("{path}:{operation}"),
+            &[],
+            Some(serde_json::to_vec(
+                &serde_json::json!({"etag":etag,"requestId":uuid::Uuid::new_v4().to_string()}),
+            )?),
+            budget,
+            expected,
+        )
+        .await?;
+        job(
+            self.recovery_json_with_budget(
+                Method::GET,
+                &path,
+                &[("view", "DETAIL")],
+                None,
+                budget,
+                expected,
             )
             .await?,
             bucket,

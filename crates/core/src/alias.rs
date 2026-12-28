@@ -13,6 +13,7 @@ use crate::config::ConfigManager;
 use crate::error::{Error, Result};
 
 const RC_HOST_PREFIX: &str = "RC_HOST_";
+const RC_ADMIN_ENDPOINT_PREFIX: &str = "RC_ADMIN_ENDPOINT_";
 const CUSTOM_HEADER_PREFIX: &str = "x-amz-";
 
 static GLOBAL_REQUEST_HEADERS: OnceLock<RwLock<Vec<RequestHeader>>> = OnceLock::new();
@@ -177,6 +178,14 @@ pub struct Alias {
     /// S3 endpoint URL
     pub endpoint: String,
 
+    /// Management endpoint URL, including an optional reverse proxy prefix.
+    #[serde(
+        rename = "adminEndpoint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub admin_endpoint: Option<String>,
+
     /// Access key ID. Empty when anonymous authentication is enabled.
     pub access_key: String,
 
@@ -258,6 +267,32 @@ pub fn validate_alias_endpoint(value: &str) -> Result<()> {
     validate_http_endpoint_url(&url, "Endpoint")
 }
 
+/// Parse a management URL with an optional, canonically encoded path prefix.
+pub fn parse_admin_endpoint(value: &str) -> Result<Url> {
+    let invalid = || {
+        Error::Config("Management endpoint must be an HTTP(S) URL without credentials, query, or fragment and with a canonical path prefix".into())
+    };
+    let (_, target) = value.split_once("://").ok_or_else(invalid)?;
+    let (authority, path) = target
+        .find('/')
+        .map_or((target, "/"), |start| target.split_at(start));
+    let url = Url::parse(value).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || authority.is_empty()
+        || url.host_str().is_none()
+        || authority.contains('@')
+        || value.contains('\\')
+        || value.bytes().any(|byte| byte.is_ascii_control())
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || path.contains("//")
+        || url.path() != path
+    {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
 fn default_region() -> String {
     "us-east-1".to_string()
 }
@@ -281,6 +316,7 @@ impl Alias {
         Self {
             name: name.into(),
             endpoint: endpoint.into(),
+            admin_endpoint: None,
             access_key: access_key.into(),
             secret_key: secret_key.into(),
             anonymous: false,
@@ -304,6 +340,25 @@ impl Alias {
     /// Get the effective timeout configuration
     pub fn timeout_config(&self) -> TimeoutConfig {
         self.timeout.clone().unwrap_or_default()
+    }
+
+    /// Resolve the explicit, process, or stored management address in that order.
+    pub fn resolve_admin_endpoint(&self, explicit: Option<&str>) -> Result<Option<Url>> {
+        if let Some(endpoint) = explicit {
+            return parse_admin_endpoint(endpoint).map(Some);
+        }
+        let name = format!("{RC_ADMIN_ENDPOINT_PREFIX}{}", self.name);
+        match env::var(&name) {
+            Ok(endpoint) => parse_admin_endpoint(&endpoint).map(Some),
+            Err(env::VarError::NotPresent) => self
+                .admin_endpoint
+                .as_deref()
+                .map(parse_admin_endpoint)
+                .transpose(),
+            Err(env::VarError::NotUnicode(_)) => {
+                Err(Error::Config(format!("{name} must be valid UTF-8")))
+            }
+        }
     }
 
     /// Resolve a process-only token from the same environment credential set.
@@ -583,6 +638,29 @@ impl AliasManager {
         self.config_manager.save(&config)
     }
 
+    /// Set the management address of an on-disk alias and return its old and new URLs.
+    /// Pass `None` only when the caller has explicitly selected a shared legacy endpoint.
+    pub fn set_management_endpoint(
+        &self,
+        name: &str,
+        endpoint: Option<&str>,
+    ) -> Result<(Option<Url>, Url)> {
+        let mut config = self.config_manager.load()?;
+        let alias = config
+            .aliases
+            .iter_mut()
+            .find(|alias| alias.name == name)
+            .ok_or_else(|| Error::AliasNotFound(name.to_string()))?;
+        let target = parse_admin_endpoint(endpoint.unwrap_or(&alias.endpoint))?;
+        let previous = alias
+            .admin_endpoint
+            .as_deref()
+            .and_then(|endpoint| parse_admin_endpoint(endpoint).ok());
+        alias.admin_endpoint = Some(target.as_str().to_string());
+        self.config_manager.save(&config)?;
+        Ok((previous, target))
+    }
+
     /// Import aliases in one validated configuration write.
     ///
     /// When `replace` is false, every conflict is reported before the
@@ -670,6 +748,68 @@ mod tests {
         assert_eq!(alias.signature, "v4");
         assert_eq!(alias.bucket_lookup, "auto");
         assert!(!alias.insecure);
+    }
+
+    #[test]
+    fn alias_manager_round_trips_the_management_endpoint() {
+        let (manager, _temp_dir) = temp_alias_manager();
+        let mut document =
+            serde_json::to_value(Alias::new("local", "http://data:9000", "access", "secret"))
+                .unwrap();
+        assert!(document.get("adminEndpoint").is_none());
+        document["adminEndpoint"] = serde_json::json!("https://management:9443/proxy");
+        let alias = serde_json::from_value(document).unwrap();
+        manager.set(alias).unwrap();
+
+        let stored = serde_json::to_value(manager.get("local").unwrap()).unwrap();
+        assert_eq!(stored["endpoint"], "http://data:9000");
+        assert_eq!(stored["adminEndpoint"], "https://management:9443/proxy");
+    }
+
+    #[test]
+    fn alias_migration_updates_only_the_stored_management_endpoint() {
+        let (manager, _temp_dir) = temp_alias_manager();
+        let mut alias = Alias::new("local", "https://s3:9443", "access", "secret");
+        alias.region = "eu-west-1".to_string();
+        manager.set(alias.clone()).unwrap();
+
+        let (previous, target) = manager
+            .set_management_endpoint("local", Some("https://management:9444/proxy"))
+            .unwrap();
+        assert!(previous.is_none());
+        assert_eq!(target.as_str(), "https://management:9444/proxy");
+        alias.admin_endpoint = Some(target.to_string());
+        assert_eq!(
+            serde_json::to_value(manager.get("local").unwrap()).unwrap(),
+            serde_json::to_value(&alias).unwrap(),
+        );
+
+        assert!(
+            manager
+                .set_management_endpoint("local", Some("https://admin?bad"))
+                .is_err()
+        );
+        assert!(manager.set_management_endpoint("missing", None).is_err());
+        let (previous, target) = manager.set_management_endpoint("local", None).unwrap();
+        assert_eq!(previous.unwrap().as_str(), "https://management:9444/proxy");
+        assert_eq!(target.as_str(), "https://s3:9443/");
+    }
+
+    #[test]
+    fn management_endpoint_preserves_the_encoded_prefix() {
+        let url = parse_admin_endpoint("https://[::1]:443/service%20prefix").unwrap();
+        assert_eq!(url.as_str(), "https://[::1]/service%20prefix");
+        for invalid in [
+            "file:///admin",
+            "https://user:secret@management",
+            "https://management/proxy/../admin",
+            "https://management/%2e%2e/admin",
+            "https://management/one//two",
+            "https://management/path?token=secret",
+            "https://management/path#fragment",
+        ] {
+            assert!(parse_admin_endpoint(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
@@ -1025,7 +1165,8 @@ mod tests {
 
     #[test]
     fn test_merge_env_aliases_overrides_config_alias() {
-        let config_alias = Alias::new("local", "http://old:9000", "old", "old");
+        let mut config_alias = Alias::new("local", "http://old:9000", "old", "old");
+        config_alias.admin_endpoint = Some("http://old-admin:9001".to_string());
         let env_alias = parse_env_alias("local", "https://new:secret@new.local").unwrap();
 
         let aliases = merge_env_aliases(vec![config_alias], vec![env_alias]);
@@ -1033,5 +1174,6 @@ mod tests {
         assert_eq!(aliases.len(), 1);
         assert_eq!(aliases[0].endpoint, "https://new.local");
         assert_eq!(aliases[0].access_key, "new");
+        assert!(aliases[0].admin_endpoint.is_none());
     }
 }

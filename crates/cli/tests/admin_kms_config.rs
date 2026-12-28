@@ -9,9 +9,54 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use admin_support::{rc_binary, rc_host_alias, start_admin_response_test_server};
+use admin_support::{
+    CapturedAdminRequest, rc_binary, rc_host_alias, start_admin_sequence_test_server,
+};
 use jsonschema::Validator;
 use serde_json::Value;
+
+const OBSERVED: &str =
+    r#"{"etag":"\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""}"#;
+const CONFIGURED: &str = r#"{"name":"kms","state":"CONFIGURED","provider":"local","etag":"\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\""}"#;
+const RUNNING: &str = r#"{"name":"kms","state":"RUNNING","provider":"vault-transit","etag":"\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""}"#;
+
+fn conditional_request(
+    receiver: &std::sync::mpsc::Receiver<CapturedAdminRequest>,
+    action: &str,
+) -> Value {
+    let read = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("read revision");
+    assert_eq!(read.method, "GET");
+    assert_eq!(
+        read.target,
+        if matches!(action, "configure" | "reconfigure") {
+            "/rustfs/admin/v5/kms/config?view=REVISION_ONLY"
+        } else {
+            "/rustfs/admin/v5/kms"
+        }
+    );
+    let write = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("conditional write");
+    assert_eq!(write.method, "POST");
+    assert_eq!(write.target, format!("/rustfs/admin/v5/kms:{action}"));
+    for req in [&read, &write] {
+        assert!(
+            req.headers
+                .to_ascii_lowercase()
+                .contains("authorization: aws4-hmac-sha256")
+        );
+    }
+    assert!(receiver.try_recv().is_err());
+    let body: Value = serde_json::from_slice(&write.body).unwrap();
+    assert_eq!(
+        body["etag"],
+        serde_json::from_str::<Value>(OBSERVED).unwrap()["etag"]
+    );
+    assert_eq!(body["requestId"].as_str().unwrap().len(), 36);
+    body
+}
 
 const LOCAL_CONFIG: &str = r#"{
   "backend_type":"Local",
@@ -79,9 +124,9 @@ fn kms_configure_accepts_all_native_backend_shapes_from_protected_files() {
     ] {
         let config_dir = tempfile::tempdir().expect("create config dir");
         let config_file = protected_config(config);
-        let response = r#"{"success":true,"message":"configured with secret MUST_NOT_APPEAR","status":"Configured"}"#;
+        let response = CONFIGURED;
         let (endpoint, receiver, handle) =
-            start_admin_response_test_server("200 OK", "application/json", response.to_string());
+            start_admin_sequence_test_server(vec![("200 OK", OBSERVED), ("200 OK", response)]);
 
         let output = Command::new(rc_binary())
             .args([
@@ -94,7 +139,10 @@ fn kms_configure_accepts_all_native_backend_shapes_from_protected_files() {
                 config_file.path().to_str().expect("UTF-8 config path"),
             ])
             .env("RC_CONFIG_DIR", config_dir.path())
-            .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_HOST_myalias", rc_host_alias("http://127.0.0.1:1"))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
             .output()
             .expect("run rc command");
 
@@ -110,14 +158,17 @@ fn kms_configure_accepts_all_native_backend_shapes_from_protected_files() {
         assert_eq!(value["data"]["state"], "configured");
         assert_valid_v3(&value);
 
-        let request = receiver
-            .recv_timeout(Duration::from_secs(5))
-            .expect("captured configure request");
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.target, "/rustfs/admin/v3/kms/configure");
-        let body: Value =
-            serde_json::from_slice(&request.body).expect("configure body should be JSON");
-        assert_eq!(body["backend_type"], expected_backend);
+        let body = conditional_request(&receiver, "configure");
+        assert_eq!(body["configuration"]["backend_type"], expected_backend);
+        let mut expected = serde_json::from_str::<Value>(config).unwrap();
+        expected
+            .as_object_mut()
+            .unwrap()
+            .retain(|_, value| !value.is_null());
+        assert_eq!(
+            body["configuration"], expected,
+            "write only supplied settings"
+        );
         handle.join().expect("admin test server finished");
     }
 }
@@ -125,14 +176,17 @@ fn kms_configure_accepts_all_native_backend_shapes_from_protected_files() {
 #[test]
 fn kms_configure_accepts_stdin_without_echoing_sensitive_input() {
     let config_dir = tempfile::tempdir().expect("create config dir");
-    let response = r#"{"success":true,"message":"configured","status":"Configured"}"#;
+    let response = CONFIGURED;
     let (endpoint, receiver, handle) =
-        start_admin_response_test_server("200 OK", "application/json", response.to_string());
+        start_admin_sequence_test_server(vec![("200 OK", OBSERVED), ("200 OK", response)]);
 
     let mut child = Command::new(rc_binary())
         .args(["--json", "admin", "kms", "configure", "myalias", "--stdin"])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias("http://127.0.0.1:1"))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -149,10 +203,11 @@ fn kms_configure_accepts_stdin_without_echoing_sensitive_input() {
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
     assert!(!stdout.contains("VAULT_TOKEN_MUST_NOT_APPEAR"));
-    let request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured configure request");
-    assert_eq!(request.target, "/rustfs/admin/v3/kms/configure");
+    let body = conditional_request(&receiver, "configure");
+    assert_eq!(
+        body["configuration"]["auth_method"]["Token"]["token"],
+        "VAULT_TOKEN_MUST_NOT_APPEAR"
+    );
     handle.join().expect("admin test server finished");
 }
 
@@ -183,6 +238,7 @@ fn kms_configure_rejects_insecure_oversized_and_malformed_inputs_before_network(
                 "RC_HOST_myalias",
                 "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:9",
             )
+            .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:9")
             .output()
             .expect("run rc command");
         assert_eq!(output.status.code(), Some(2));
@@ -198,9 +254,9 @@ fn kms_configure_rejects_insecure_oversized_and_malformed_inputs_before_network(
 fn kms_reconfigure_uses_native_route_and_sanitizes_rejected_response() {
     let config_dir = tempfile::tempdir().expect("create config dir");
     let config_file = protected_config(VAULT_TRANSIT_CONFIG);
-    let success = r#"{"success":true,"message":"reconfigured","status":"Running"}"#;
+    let success = RUNNING;
     let (endpoint, receiver, handle) =
-        start_admin_response_test_server("200 OK", "application/json", success.to_string());
+        start_admin_sequence_test_server(vec![("200 OK", OBSERVED), ("200 OK", success)]);
     let output = Command::new(rc_binary())
         .args([
             "--json",
@@ -212,7 +268,10 @@ fn kms_reconfigure_uses_native_route_and_sanitizes_rejected_response() {
             config_file.path().to_str().expect("UTF-8 config path"),
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias("http://127.0.0.1:1"))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
         .output()
         .expect("run rc command");
     assert!(output.status.success());
@@ -220,16 +279,14 @@ fn kms_reconfigure_uses_native_route_and_sanitizes_rejected_response() {
     assert_eq!(value["data"]["operation"], "reconfigure");
     assert_eq!(value["data"]["state"], "running");
     assert_valid_v3(&value);
-    let request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured reconfigure request");
-    assert_eq!(request.target, "/rustfs/admin/v3/kms/reconfigure");
+    let body = conditional_request(&receiver, "reconfigure");
+    assert_eq!(body["configuration"]["backend_type"], "VaultTransit");
     handle.join().expect("admin test server finished");
 
     let rejected =
         r#"{"success":false,"message":"invalid token APPROLE_MUST_NOT_APPEAR","status":"Error"}"#;
     let (endpoint, _receiver, handle) =
-        start_admin_response_test_server("200 OK", "application/json", rejected.to_string());
+        start_admin_sequence_test_server(vec![("200 OK", OBSERVED), ("400 Bad Request", rejected)]);
     let output = Command::new(rc_binary())
         .args([
             "--json",
@@ -241,7 +298,10 @@ fn kms_reconfigure_uses_native_route_and_sanitizes_rejected_response() {
             config_file.path().to_str().expect("UTF-8 config path"),
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias("http://127.0.0.1:1"))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
         .output()
         .expect("run rc command");
     assert_eq!(output.status.code(), Some(1));
@@ -253,42 +313,53 @@ fn kms_reconfigure_uses_native_route_and_sanitizes_rejected_response() {
 #[test]
 fn kms_start_maps_success_unconfigured_and_malformed_states() {
     let config_dir = tempfile::tempdir().expect("create config dir");
-    for (body, expected_code, expected_type) in [
+    for (status, body, expected_code, expected_type) in [
+        ("200 OK", RUNNING, 0, None),
         (
-            r#"{"success":true,"message":"started","status":"Running"}"#,
-            0,
-            None,
+            "412 Precondition Failed",
+            r#"{"error":{"status":"FAILED_PRECONDITION","message":"not configured MUST_NOT_APPEAR"}}"#,
+            6,
+            Some("conflict"),
         ),
-        (
-            r#"{"success":false,"message":"KMS service is not configured: MUST_NOT_APPEAR","status":"NotConfigured"}"#,
-            5,
-            Some("not_found"),
-        ),
-        ("{not-json}", 1, Some("general_error")),
+        ("200 OK", "{not-json}", 3, Some("network_error")),
     ] {
-        let (endpoint, _receiver, handle) =
-            start_admin_response_test_server("200 OK", "application/json", body.to_string());
+        let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![(status, body)]);
         let output = Command::new(rc_binary())
             .args(["--json", "admin", "kms", "start", "myalias"])
             .env("RC_CONFIG_DIR", config_dir.path())
-            .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_HOST_myalias", rc_host_alias("http://127.0.0.1:1"))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
             .output()
             .expect("run rc command");
         assert_eq!(output.status.code(), Some(expected_code));
-        let bytes = if expected_code == 0 {
-            &output.stdout
-        } else {
-            &output.stderr
-        };
-        let text = String::from_utf8(bytes.clone()).expect("output should be UTF-8");
-        assert!(!text.contains("MUST_NOT_APPEAR"));
-        let value: Value = serde_json::from_str(&text).expect("output should be JSON");
-        if let Some(expected_type) = expected_type {
-            assert_eq!(value["error"]["type"], expected_type);
-        } else {
-            assert_eq!(value["data"]["operation"], "start");
+        let sent = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(sent.target, "/rustfs/admin/v5/kms:start");
+        assert_eq!(sent.method, "POST");
+        assert!(serde_json::from_slice::<Value>(&sent.body).unwrap()["requestId"].is_string());
+        if body == "{not-json}" {
+            let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(error["details"]["retryable"], false);
+            assert!(
+                error["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("outcome is unknown")
+            );
         }
-        assert_valid_v3(&value);
+        if let Some(t) = expected_type {
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("MUST_NOT_APPEAR"));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stderr).unwrap()["details"]["type"],
+                t
+            );
+        } else {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap()["state"],
+                "RUNNING"
+            );
+        }
         handle.join().expect("admin test server finished");
     }
 }
@@ -303,50 +374,50 @@ fn kms_restart_requires_confirmation_and_posts_force_start() {
             "RC_HOST_myalias",
             "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:9",
         )
+        .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:9")
         .output()
         .expect("run rc command");
     assert_eq!(refused.status.code(), Some(2));
 
-    let response = r#"{"success":true,"message":"restarted","status":"Running"}"#;
     let (endpoint, receiver, handle) =
-        start_admin_response_test_server("200 OK", "application/json", response.to_string());
+        start_admin_sequence_test_server(vec![("200 OK", RUNNING), ("200 OK", RUNNING)]);
     let output = Command::new(rc_binary())
         .args(["--json", "admin", "kms", "restart", "myalias", "--yes"])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias("http://127.0.0.1:1"))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
         .output()
         .expect("run rc command");
     assert!(output.status.success());
     let value: Value = serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
-    assert_eq!(value["data"]["operation"], "restart");
-    assert_valid_v3(&value);
-    let request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured restart request");
-    assert_eq!(request.target, "/rustfs/admin/v3/kms/start");
-    let body: Value = serde_json::from_slice(&request.body).expect("restart body should be JSON");
+    assert_eq!(value["state"], "RUNNING");
+    let body = conditional_request(&receiver, "start");
     assert_eq!(body["force"], true);
     handle.join().expect("admin test server finished");
 
     let unavailable =
         r#"{"success":false,"message":"storage unavailable MUST_NOT_APPEAR","status":"Error"}"#;
-    let (endpoint, _receiver, handle) = start_admin_response_test_server(
-        "503 Service Unavailable",
-        "application/json",
-        unavailable.to_string(),
-    );
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("200 OK", RUNNING),
+        ("503 Service Unavailable", unavailable),
+    ]);
     let output = Command::new(rc_binary())
         .args(["--json", "admin", "kms", "restart", "myalias", "--yes"])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias("http://127.0.0.1:1"))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
         .output()
         .expect("run rc command");
     assert_eq!(output.status.code(), Some(3));
     let stderr = String::from_utf8(output.stderr).expect("stderr should be UTF-8");
     assert!(!stderr.contains("MUST_NOT_APPEAR"));
     let value: Value = serde_json::from_str(&stderr).expect("stderr should be JSON");
-    assert_eq!(value["error"]["type"], "network_error");
-    assert_valid_v3(&value);
+    assert_eq!(value["details"]["type"], "network_error");
+    assert_eq!(conditional_request(&receiver, "start")["force"], true);
     handle.join().expect("admin test server finished");
 }
 
@@ -360,17 +431,13 @@ fn kms_stop_requires_confirmation_and_sanitizes_permission_denial() {
             "RC_HOST_myalias",
             "http://ACCESS_KEY:SECRET_KEY@127.0.0.1:9",
         )
+        .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:9")
         .output()
         .expect("run rc command");
     assert_eq!(refused.status.code(), Some(2));
 
     for (status, body, expected_code, expected_type) in [
-        (
-            "200 OK",
-            r#"{"success":true,"message":"stopped","status":"Configured"}"#,
-            0,
-            None,
-        ),
+        ("200 OK", CONFIGURED, 0, None),
         (
             "403 Forbidden",
             r#"{"message":"denied VAULT_TOKEN_MUST_NOT_APPEAR"}"#,
@@ -378,12 +445,15 @@ fn kms_stop_requires_confirmation_and_sanitizes_permission_denial() {
             Some("auth_error"),
         ),
     ] {
-        let (endpoint, _receiver, handle) =
-            start_admin_response_test_server(status, "application/json", body.to_string());
+        let (endpoint, receiver, handle) =
+            start_admin_sequence_test_server(vec![("200 OK", RUNNING), (status, body)]);
         let output = Command::new(rc_binary())
             .args(["--json", "admin", "kms", "stop", "myalias", "--yes"])
             .env("RC_CONFIG_DIR", config_dir.path())
-            .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_HOST_myalias", rc_host_alias("http://127.0.0.1:1"))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
             .output()
             .expect("run rc command");
         assert_eq!(output.status.code(), Some(expected_code));
@@ -395,12 +465,22 @@ fn kms_stop_requires_confirmation_and_sanitizes_permission_denial() {
         let text = String::from_utf8(bytes.clone()).expect("output should be UTF-8");
         assert!(!text.contains("VAULT_TOKEN_MUST_NOT_APPEAR"));
         let value: Value = serde_json::from_str(&text).expect("output should be JSON");
-        if let Some(expected_type) = expected_type {
-            assert_eq!(value["error"]["type"], expected_type);
-        } else {
-            assert_eq!(value["data"]["operation"], "stop");
+        conditional_request(&receiver, "stop");
+        if body == "{not-json}" {
+            let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(error["details"]["retryable"], false);
+            assert!(
+                error["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("outcome is unknown")
+            );
         }
-        assert_valid_v3(&value);
+        if let Some(t) = expected_type {
+            assert_eq!(value["details"]["type"], t);
+        } else {
+            assert_eq!(value["state"], "CONFIGURED");
+        }
         handle.join().expect("admin test server finished");
     }
 }

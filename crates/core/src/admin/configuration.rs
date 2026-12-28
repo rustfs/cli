@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 /// A server configuration document. Its contents are intentionally omitted from debug output.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct ConfigDocument {
+    pub etag: String,
     pub content: String,
 }
 
@@ -113,8 +114,8 @@ pub struct ConfigDiff {
 pub trait ConfigApi: Send + Sync {
     async fn get_config(&self, selector: &str) -> Result<ConfigDocument>;
     async fn get_full_config(&self) -> Result<ConfigDocument>;
-    async fn set_config(&self, directive: &str) -> Result<ConfigMutationResult>;
-    async fn delete_config(&self, directive: &str) -> Result<ConfigMutationResult>;
+    async fn set_config(&self, directive: &str, etag: &str) -> Result<ConfigMutationResult>;
+    async fn delete_config(&self, directive: &str, etag: &str) -> Result<ConfigMutationResult>;
     async fn config_help(
         &self,
         subsystem: Option<&str>,
@@ -255,7 +256,8 @@ fn has_sensitive_keyword(key: &str) -> bool {
         || key.split('_').any(|part| part == "credential")
 }
 
-fn is_sensitive_key(key: &str) -> bool {
+/// Apply the same local redaction rules to structured and text configuration.
+pub fn is_sensitive_key(key: &str) -> bool {
     let key = key.trim().to_ascii_lowercase().replace(['-', '.'], "_");
     has_sensitive_keyword(&key) || SENSITIVE_FIELD_NAMES.contains(&key.as_str())
 }
@@ -326,11 +328,11 @@ pub fn config_document_fields(input: &str) -> Result<Vec<(String, String)>> {
     Ok(fields)
 }
 
-/// Reject redacted placeholders before a full replacement can overwrite live secrets.
+/// Reject server redaction markers even on fields unknown to this client.
 pub fn validate_config_import(input: &str) -> Result<()> {
     for directive in parse_directives(input, false)? {
-        for (key, value) in directive.entries {
-            if is_sensitive_key(&key) && value.as_deref() == Some("*redacted*") {
+        for (_, value) in directive.entries {
+            if value.as_deref() == Some("*redacted*") {
                 return Err(Error::Config(
                     "Redacted secret placeholders cannot be imported".to_string(),
                 ));
@@ -511,6 +513,7 @@ mod tests {
     #[test]
     fn config_get_preserves_only_env_assignments_and_redacts_named_target_secrets() {
         let document = ConfigDocument {
+            etag: String::new(),
             content: concat!(
                 "# no assignment\n",
                 "# RUSTFS_SCANNER_SPEED\n",
@@ -626,6 +629,8 @@ mod tests {
 
     #[test]
     fn import_rejects_redacted_secret_placeholders() {
+        assert!(validate_config_import("scanner speed=*redacted*").is_err());
+        assert!(validate_config_import("scanner speed=normal").is_ok());
         let error = validate_config_import(
             r#"identity_openid client_id="console" client_secret="*redacted*""#,
         )

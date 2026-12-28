@@ -1,12 +1,13 @@
 //! Rebalance commands for post-expansion data movement.
 
 use clap::Subcommand;
-use serde::Serialize;
 
 use super::get_admin_client;
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
-use rc_core::admin::{AdminApi, RebalanceCleanupWarnings, RebalancePoolStatus, RebalanceStatus};
+
+#[cfg(test)]
+use rc_core::admin::RebalanceCleanupWarnings;
 
 /// Rebalance subcommands
 #[derive(Subcommand, Debug)]
@@ -39,16 +40,6 @@ pub struct StopArgs {
     pub alias: String,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RebalanceOperationOutput {
-    success: bool,
-    message: String,
-    target: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<String>,
-}
-
 /// Execute a rebalance subcommand
 pub async fn execute(cmd: RebalanceCommands, formatter: &Formatter) -> ExitCode {
     match cmd {
@@ -58,49 +49,12 @@ pub async fn execute(cmd: RebalanceCommands, formatter: &Formatter) -> ExitCode 
     }
 }
 
-async fn execute_start(args: StartArgs, formatter: &Formatter) -> ExitCode {
-    execute_start_with_messages(
-        args,
-        formatter,
-        "Rebalance started successfully",
-        "Failed to start rebalance",
-    )
-    .await
-}
-
-pub(super) async fn execute_start_with_messages(
-    args: StartArgs,
-    formatter: &Formatter,
-    success_message: &str,
-    failure_prefix: &str,
-) -> ExitCode {
+pub(super) async fn execute_start(args: StartArgs, formatter: &Formatter) -> ExitCode {
     let client = match get_admin_client(&args.alias, formatter) {
         Ok(c) => c,
         Err(code) => return code,
     };
-
-    match client.rebalance_start().await {
-        Ok(result) => {
-            if formatter.is_json() {
-                formatter.json(&RebalanceOperationOutput {
-                    success: true,
-                    message: success_message.to_string(),
-                    target: args.alias,
-                    id: Some(result.id),
-                });
-            } else {
-                formatter.success(&format!("{success_message}."));
-                if !result.id.is_empty() {
-                    formatter.println(&format!("  ID: {}", result.id));
-                }
-            }
-            ExitCode::Success
-        }
-        Err(e) => {
-            formatter.error(&format!("{failure_prefix}: {e}"));
-            ExitCode::GeneralError
-        }
-    }
+    super::emit_v5(client.v5_rebalance("start").await, formatter)
 }
 
 pub(super) async fn execute_status(args: StatusArgs, formatter: &Formatter) -> ExitCode {
@@ -108,148 +62,18 @@ pub(super) async fn execute_status(args: StatusArgs, formatter: &Formatter) -> E
         Ok(c) => c,
         Err(code) => return code,
     };
-
-    match client.rebalance_status().await {
-        Ok(status) => {
-            if formatter.is_json() {
-                formatter.json(&status);
-            } else {
-                print_rebalance_status(&status, formatter);
-            }
-            ExitCode::Success
-        }
-        Err(e) => {
-            formatter.error(&format!("Failed to get rebalance status: {e}"));
-            ExitCode::GeneralError
-        }
-    }
+    super::emit_v5(client.v5_rebalance("status").await, formatter)
 }
 
-async fn execute_stop(args: StopArgs, formatter: &Formatter) -> ExitCode {
-    execute_stop_with_messages(
-        args,
-        formatter,
-        "Rebalance stopped successfully",
-        "Failed to stop rebalance",
-    )
-    .await
-}
-
-pub(super) async fn execute_stop_with_messages(
-    args: StopArgs,
-    formatter: &Formatter,
-    success_message: &str,
-    failure_prefix: &str,
-) -> ExitCode {
+pub(super) async fn execute_stop(args: StopArgs, formatter: &Formatter) -> ExitCode {
     let client = match get_admin_client(&args.alias, formatter) {
         Ok(c) => c,
         Err(code) => return code,
     };
-
-    match client.rebalance_stop().await {
-        Ok(()) => {
-            if formatter.is_json() {
-                formatter.json(&RebalanceOperationOutput {
-                    success: true,
-                    message: success_message.to_string(),
-                    target: args.alias,
-                    id: None,
-                });
-            } else {
-                formatter.success(&format!("{success_message}."));
-            }
-            ExitCode::Success
-        }
-        Err(e) => {
-            formatter.error(&format!("{failure_prefix}: {e}"));
-            ExitCode::GeneralError
-        }
-    }
+    super::emit_v5(client.v5_rebalance("stop").await, formatter)
 }
 
-fn print_rebalance_status(status: &RebalanceStatus, formatter: &Formatter) {
-    formatter.println(&format!(
-        "{} {}",
-        formatter.style_name("Rebalance:"),
-        if status.id.is_empty() {
-            formatter.style_date("not started")
-        } else {
-            formatter.style_size("configured")
-        }
-    ));
-
-    if !status.id.is_empty() {
-        formatter.println(&format!("  ID: {}", status.id));
-    }
-    if let Some(stopped_at) = &status.stopped_at {
-        formatter.println(&format!("  Stopped: {}", stopped_at));
-    }
-
-    if status.pools.is_empty() {
-        formatter.println("  No pool status found.");
-        return;
-    }
-
-    formatter.println("");
-    formatter.println(&formatter.style_name("Per-pool usage:"));
-    for pool in &status.pools {
-        print_rebalance_pool(pool, formatter);
-    }
-}
-
-fn print_rebalance_pool(pool: &RebalancePoolStatus, formatter: &Formatter) {
-    let status = if pool.status.is_empty() {
-        "idle"
-    } else {
-        pool.status.as_str()
-    };
-
-    formatter.println(&format!(
-        "  Pool {}: {:.2}% used ({})",
-        pool.id,
-        pool.used * 100.0,
-        style_status(status, formatter)
-    ));
-
-    if let Some(error) = &pool.last_error
-        && !error.is_empty()
-    {
-        formatter.println(&format!("    Last error: {error}"));
-    }
-
-    if pool.cleanup_warnings.count > 0 {
-        formatter.println(&format!(
-            "    {} {}",
-            formatter.theme().warning.apply_to("Cleanup warnings:"),
-            format_cleanup_warnings(&pool.cleanup_warnings)
-        ));
-    }
-
-    if let Some(progress) = &pool.progress {
-        formatter.println(&format!(
-            "    Progress:   {} moved, {} objects, {} versions",
-            format_bytes(progress.bytes),
-            progress.num_objects,
-            progress.num_versions
-        ));
-        formatter.println(&format!(
-            "    Remaining:  {} buckets, ETA {}",
-            progress.remaining_buckets,
-            format_duration(progress.eta)
-        ));
-        if !progress.bucket.is_empty() {
-            formatter.println(&format!(
-                "    Current:    {}/{}",
-                progress.bucket, progress.object
-            ));
-        }
-        formatter.println(&format!(
-            "    Elapsed:    {}",
-            format_duration(progress.elapsed)
-        ));
-    }
-}
-
+#[cfg(test)]
 fn format_cleanup_warnings(warnings: &RebalanceCleanupWarnings) -> String {
     let mut details = vec![format!("{} warning(s)", warnings.count)];
 
@@ -285,6 +109,7 @@ fn format_cleanup_warnings(warnings: &RebalanceCleanupWarnings) -> String {
     details.join(", ")
 }
 
+#[cfg(test)]
 fn style_status(status: &str, formatter: &Formatter) -> String {
     match status {
         "Started" | "running" => formatter.style_name(status),
@@ -295,6 +120,7 @@ fn style_status(status: &str, formatter: &Formatter) -> String {
     }
 }
 
+#[cfg(test)]
 fn format_duration(seconds: u64) -> String {
     let hours = seconds / 3600;
     let minutes = (seconds % 3600) / 60;
@@ -309,6 +135,7 @@ fn format_duration(seconds: u64) -> String {
     }
 }
 
+#[cfg(test)]
 fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = KB * 1024;

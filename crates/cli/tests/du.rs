@@ -12,6 +12,7 @@ fn run_du(args: &[&str], endpoint: &str) -> Output {
         .args(args)
         .env("RC_CONFIG_DIR", config.path())
         .env("RC_HOST_local", rc_host_alias(endpoint))
+        .env("RC_ADMIN_ENDPOINT_local", endpoint)
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
         .output()
@@ -223,7 +224,7 @@ fn admin_denial_only_triggers_listing_with_explicit_fallback() {
         let mut requests = requests.into_iter();
         assert_eq!(
             requests.next().expect("capability discovery").target,
-            "/rustfs/admin/v3/info"
+            "/rustfs/admin/v5/apiCapabilities"
         );
         if fallback {
             assert!(
