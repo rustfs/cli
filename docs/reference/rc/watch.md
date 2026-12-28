@@ -60,7 +60,7 @@ Unexpected disconnects and retryable HTTP failures use bounded exponential backo
 
 ## Capability handling
 
-Capability discovery identifies RustFS `1.0.0-beta.10` `listen_notification` support explicitly. A server-declared unsupported, disabled, stubbed, version-gated, or permission-denied state stops the command before it opens the stream. If a future server does not declare this capability, `rc` does not infer either support or lack of support; the signed S3 route response is authoritative.
+With a configured [management endpoint](alias.md), `rc` checks Admin API v5 discovery before opening the stream. Authentication failure stops the command. Without a management endpoint, or when discovery provides no `listen_notification` capability, the signed S3 route determines support.
 
 The credentials need the RustFS/S3 `s3:ListenNotification` permission for alias-wide streams and the corresponding bucket notification permission for bucket-scoped streams.
 
