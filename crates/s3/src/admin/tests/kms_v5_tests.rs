@@ -361,3 +361,145 @@ fn rejects_an_unrecognized_kms_publication_before_reporting_success() {
     let publication = serde_json::json!({"name":"kms","state":"UNRECOGNIZED","provider":"local","etag":"\"one\""});
     assert!(native::kms_result(publication).is_err());
 }
+
+#[tokio::test]
+async fn kms_default_key_accepts_bare_key_id_slash_provider_ids_and_optional_resource_prefix() {
+    let bare_kms = r#"{"name":"kms","state":"RUNNING","provider":"local","etag":"\"two\"","defaultKey":"rustfs-master-key"}"#;
+    let bare_key = r#"{"name":"kmsKeys/rustfs-master-key","state":"ENABLED","etag":"\"one\""}"#;
+    let (ep, rx, h) = start_admin_sequence_server(vec![
+        ("200 OK", bare_kms),
+        ("200 OK", bare_kms),
+        ("200 OK", bare_key),
+        ("200 OK", RUNNING),
+    ]);
+    let client = admin_client_for_endpoint(&ep);
+    assert_eq!(
+        client.v5_kms_default_key().await.unwrap(),
+        "rustfs-master-key"
+    );
+    let key = client.v5_kms_key(None, false).await.unwrap();
+    assert_eq!(key["name"], "kmsKeys/rustfs-master-key");
+    assert_eq!(client.v5_kms_default_key().await.unwrap(), "key-123");
+    assert_eq!(rx.recv().unwrap().target, "/rustfs/admin/v5/kms");
+    assert_eq!(rx.recv().unwrap().target, "/rustfs/admin/v5/kms");
+    assert_eq!(
+        rx.recv().unwrap().target,
+        "/rustfs/admin/v5/kmsKeys/rustfs-master-key"
+    );
+    assert_eq!(rx.recv().unwrap().target, "/rustfs/admin/v5/kms");
+    h.join().unwrap();
+
+    for (raw_id, encoded_id) in [
+        (
+            "arn:aws:kms:us-east-1:111122223333:key/1234abcd",
+            "arn%3Aaws%3Akms%3Aus-east-1%3A111122223333%3Akey%2F1234abcd",
+        ),
+        ("alias/rustfs-master", "alias%2Frustfs-master"),
+        ("archive/key", "archive%2Fkey"),
+    ] {
+        let kms_body: &'static str = Box::leak(
+            json!({"name":"kms","state":"RUNNING","provider":"aws","etag":"\"two\"","defaultKey":raw_id})
+                .to_string()
+                .into_boxed_str(),
+        );
+        let key_body: &'static str = Box::leak(
+            json!({"name":format!("kmsKeys/{encoded_id}"),"state":"ENABLED","etag":"\"one\""})
+                .to_string()
+                .into_boxed_str(),
+        );
+        let (ep, rx, h) = start_admin_sequence_server(vec![
+            ("200 OK", kms_body),
+            ("200 OK", kms_body),
+            ("200 OK", key_body),
+        ]);
+        let client = admin_client_for_endpoint(&ep);
+        assert_eq!(client.v5_kms_default_key().await.unwrap(), raw_id);
+        let key = client.v5_kms_key(None, false).await.unwrap();
+        assert_eq!(key["name"], format!("kmsKeys/{encoded_id}"));
+        assert_eq!(rx.recv().unwrap().target, "/rustfs/admin/v5/kms");
+        assert_eq!(rx.recv().unwrap().target, "/rustfs/admin/v5/kms");
+        assert_eq!(
+            rx.recv().unwrap().target,
+            format!("/rustfs/admin/v5/kmsKeys/{encoded_id}")
+        );
+        h.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn kms_default_key_rejects_empty_control_oversized_and_malformed_resource_ids() {
+    let oversized = "k".repeat(2049);
+    for invalid in [
+        "",
+        "   ",
+        ".",
+        "..",
+        "bad\nkey",
+        oversized.as_str(),
+        "kmsKeys/",
+        "kmsKeys/a/b",
+        "kmsKeys/..",
+    ] {
+        let payload =
+            json!({"name":"kms","state":"RUNNING","provider":"local","etag":"\"two\"","defaultKey":invalid})
+                .to_string();
+        let (ep, _rx, h) = start_admin_owned_test_server("200 OK", "application/json", payload);
+        let error = admin_client_for_endpoint(&ep)
+            .v5_kms_default_key()
+            .await
+            .expect_err("invalid defaultKey must fail");
+        assert!(
+            matches!(error, Error::General(_)),
+            "expected General error for {invalid:?}, got {error:?}"
+        );
+        h.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn kms_published_default_key_preserves_literal_resource_prefix() {
+    for (raw, encoded) in [
+        ("kmsKeys/key-123", "kmsKeys%2Fkey-123"),
+        ("kmsKeys/archive%2Fkey", "kmsKeys%2Farchive%252Fkey"),
+        ("kmsKeys/a/b", "kmsKeys%2Fa%2Fb"),
+    ] {
+        let response = json!({
+            "name":"kms","state":"RUNNING","provider":"local","etag":"\"one\"",
+            "configuration":{"provider":"local"},"configEtag":"\"two\"","defaultKey":raw
+        });
+        let key_name = format!("kmsKeys/{encoded}");
+        let key = json!({"name":key_name,"state":"ENABLED","etag":"\"three\""});
+        let (endpoint, requests, server) = start_admin_sequence_server(vec![
+            ("200 OK", &response.to_string()),
+            ("200 OK", &key.to_string()),
+        ]);
+        let result = admin_client_for_endpoint(&endpoint)
+            .v5_kms_key(None, false)
+            .await;
+        assert_eq!(requests.recv().unwrap().target, "/rustfs/admin/v5/kms");
+        assert_eq!(
+            requests
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap()
+                .target,
+            format!("/rustfs/admin/v5/{key_name}")
+        );
+        assert_eq!(result.unwrap()["name"], key_name);
+        server.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn kms_default_key_does_not_infer_an_id_from_a_service_only_response() {
+    let overview =
+        r#"{"name":"kms","state":"RUNNING","provider":"local","etag":"\"one\"","healthy":true}"#;
+    let (endpoint, requests, server) = start_admin_sequence_server(vec![("200 OK", overview)]);
+    let result = admin_client_for_endpoint(&endpoint)
+        .v5_kms_key(None, false)
+        .await;
+    assert!(matches!(result, Err(Error::General(_))));
+    server.join().unwrap();
+    let requests = requests.try_iter().collect::<Vec<_>>();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target, "/rustfs/admin/v5/kms");
+}

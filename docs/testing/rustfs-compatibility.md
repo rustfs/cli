@@ -2,7 +2,7 @@
 
 The integration suite uses explicit RustFS releases so a new server image cannot change CLI behavior without review. For S3, the supported floor is `1.0.0-beta.9`, and the current target is `1.0.0-beta.10`.
 
-The machine-readable contract is `.github/rustfs-compatibility.json`. It records each server image and classifies the S3 data plane, Admin API v3, Admin API v4, streaming notifications, and deliberate server stubs. CI validates the contract, runs smoke tests against both releases, and publishes one `rustfs-compatibility-<version>` artifact per matrix entry.
+The machine-readable contract is `.github/rustfs-compatibility.json`. It records each server image and classifies the S3 data plane, retired Admin API v3 (unsupported by `rc`, verified fail-closed on S3-only aliases), Admin API v4, Admin API v5 (`not-implemented` on `1.0.0-beta.9` and `1.0.0-beta.10`), streaming notifications, and deliberate server stubs. CI validates the contract, runs smoke tests against both releases, and publishes one `rustfs-compatibility-<version>` artifact per matrix entry.
 
 Both historical images exercise S3 commands and verify that an S3 alias alone cannot send an Admin or quota request. The signed V3 and V4 probes describe those historical servers only. They are independent of the CLI.
 

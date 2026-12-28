@@ -32,6 +32,8 @@ signed_curl() {
 
 # These probes are run only after the corresponding rc integration tests pass.
 record "s3-data-plane" "passed" "rc S3 smoke tests passed"
+record "admin-v3" "passed" "rc failed closed on S3-only alias without falling back to retired admin v3"
+record "admin-v5" "not-run" "Admin API v5 is not implemented on ${VERSION}; S3-only compatibility verified"
 record "explicit-admin-endpoint" "passed" "rc rejected admin and quota commands on an S3-only alias"
 
 # Direct protocol probes below describe the historical server images only.

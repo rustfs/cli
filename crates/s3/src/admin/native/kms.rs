@@ -20,10 +20,23 @@ fn key_path(key: &str) -> Result<String> {
 }
 fn key_id(name: &str) -> Result<String> {
     let decoded = urlencoding::decode(id(name, "kmsKeys")?).map_err(|_| bad())?;
-    if key_path(&decoded)? != name {
+    if key_path(&decoded).map_err(|_| bad())? != name {
         return Err(bad());
     }
     Ok(decoded.into_owned())
+}
+fn default_key_id(kms: &Value) -> Result<String> {
+    let name = field(kms, "defaultKey")?;
+    // A published configuration carries its revision and a literal provider ID,
+    // which may itself start with "kmsKeys/". Keep resource-name compatibility
+    // for summaries without a configuration revision.
+    if kms.get("configEtag").is_none() && name.starts_with("kmsKeys/") {
+        return key_id(name);
+    }
+    if key_path(name).is_err() {
+        return Err(bad());
+    }
+    Ok(name.to_owned())
 }
 fn project(v: &mut Value, allowed: &[&str]) -> Result<()> {
     v.as_object_mut()
@@ -183,7 +196,7 @@ impl AdminClient {
     }
     pub async fn v5_kms_default_key(&self) -> Result<String> {
         let kms = self.v5_get("kms").await?;
-        key_id(field(&kms, "defaultKey")?)
+        default_key_id(&kms)
     }
     pub async fn v5_kms_keys(&self, limit: u32, marker: Option<&str>) -> Result<Value> {
         let limit = limit.to_string();
@@ -306,11 +319,19 @@ impl AdminClient {
             .await
     }
     pub async fn v5_kms_backup(&self, r: &KmsBackupCreateRequest) -> Result<Value> {
-        let mut body = json!({"requestId":Uuid::new_v4().to_string()});
+        let mut body = json!({});
         if let Some(name) = &r.backup_id {
-            body["backupId"] = json!(name)
+            body["backupId"] = json!(name);
         }
-        operation(self.v5_post("kmsBackups", body).await?)
+        operation(
+            self.v5(
+                Method::POST,
+                "kmsBackups",
+                &[("requestId", &Uuid::new_v4().to_string())],
+                Some(body),
+            )
+            .await?,
+        )
     }
     pub async fn v5_kms_rekey(&self, r: &KmsRekeyStartRequest) -> Result<Value> {
         let mut body = json!({"requestId":Uuid::new_v4().to_string(),"buckets":r.buckets,"allBuckets":r.buckets.is_empty()});

@@ -133,11 +133,11 @@ fn get_test_config() -> Option<(String, String, String)> {
     Some((endpoint, access_key, secret_key))
 }
 
-fn alias_set_args(config: &(String, String, String)) -> Vec<String> {
+fn s3_only_alias_set_args(alias_name: &str, config: &(String, String, String)) -> Vec<String> {
     let mut args = vec![
         "alias".to_string(),
         "set".to_string(),
-        "test".to_string(),
+        alias_name.to_string(),
         config.0.clone(),
         config.1.clone(),
         config.2.clone(),
@@ -147,6 +147,17 @@ fn alias_set_args(config: &(String, String, String)) -> Vec<String> {
     if let Ok(ca_bundle) = std::env::var("TEST_S3_CA_BUNDLE") {
         args.push("--ca-bundle".to_string());
         args.push(ca_bundle);
+    }
+    args
+}
+
+fn alias_set_args(config: &(String, String, String)) -> Vec<String> {
+    let mut args = s3_only_alias_set_args("test", config);
+    if let Ok(admin_endpoint) = std::env::var("TEST_ADMIN_ENDPOINT")
+        && !admin_endpoint.is_empty()
+    {
+        args.push("--admin-endpoint".to_string());
+        args.push(admin_endpoint);
     }
     args
 }
@@ -1561,23 +1572,53 @@ mod listing_operations {
     }
 }
 
-// Both historical S3 images must work without an implicit management origin.
-#[test]
-fn admin_commands_require_an_explicit_management_endpoint() {
-    let config_dir = setup_alias_only().expect("create the S3-only test alias");
-    for args in [
-        ["admin", "info", "cluster", "test", "--json"].as_slice(),
-        ["quota", "info", "test/example", "--json"].as_slice(),
-    ] {
-        let output = Command::new(rc_binary())
-            .args(args)
-            .env("RC_CONFIG_DIR", config_dir.path())
-            .env_remove("RC_ADMIN_ENDPOINT_test")
-            .output()
-            .expect("run rc");
-        assert_eq!(output.status.code(), Some(1));
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains("RC_ADMIN_ENDPOINT_test"), "{error}");
+mod admin_operations {
+    use super::*;
+
+    #[test]
+    fn test_admin_requires_management_endpoint_for_s3_only_alias() {
+        let config = match get_test_config() {
+            Some(v) => v,
+            None => panic!("S3 integration test setup failed"),
+        };
+        let config_dir = tempfile::tempdir().expect("Failed to create temp dir");
+
+        let args = s3_only_alias_set_args("s3only", &config);
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let set_output = run_rc(&args, config_dir.path());
+        assert!(
+            set_output.status.success(),
+            "Failed to configure S3-only alias: {}",
+            String::from_utf8_lossy(&set_output.stderr)
+        );
+
+        let mut s3_ready = false;
+        for _ in 0..30 {
+            let ls_output = run_rc(&["ls", "s3only/", "--json"], config_dir.path());
+            if ls_output.status.success() {
+                s3_ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        assert!(s3_ready, "S3-only alias did not become ready in time");
+
+        for args in [
+            ["admin", "info", "cluster", "s3only", "--json"].as_slice(),
+            ["quota", "info", "s3only/example", "--json"].as_slice(),
+        ] {
+            let output = Command::new(rc_binary())
+                .args(args)
+                .envs(setup_test_env(config_dir.path()))
+                .env_remove("RC_ADMIN_ENDPOINT_s3only")
+                .output()
+                .expect("run rc against the S3-only alias");
+            assert_eq!(output.status.code(), Some(1));
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("management endpoint"), "{error}");
+            assert!(error.contains("--admin-endpoint"), "{error}");
+            assert!(error.contains("RC_ADMIN_ENDPOINT_s3only"), "{error}");
+        }
     }
 }
 

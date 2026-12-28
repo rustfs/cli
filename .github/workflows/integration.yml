@@ -196,7 +196,7 @@ jobs:
           set -euo pipefail
           TESTS=(
             "object_operations::test_upload_and_download_small_file"
-            "admin_commands_require_an_explicit_management_endpoint"
+            "admin_operations::test_admin_requires_management_endpoint_for_s3_only_alias"
             "object_operations::test_move_recursive_prefix_s3_to_s3"
             "option_behavior_operations::test_cp_dry_run_does_not_create_target_object"
             "option_behavior_operations::test_head_bytes_returns_prefix_bytes"
@@ -227,7 +227,8 @@ jobs:
               "$test_name" \
               -- \
               --exact \
-              --test-threads=1
+              --test-threads=1 | tee "$RUNNER_TEMP/rc-smoke.log"
+            grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/rc-smoke.log"
           done
 
       - name: Probe and report RustFS capabilities

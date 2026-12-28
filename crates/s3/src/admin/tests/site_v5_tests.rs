@@ -135,6 +135,111 @@ async fn site_replication_add_posts_scoped_credentials() {
 }
 
 #[tokio::test]
+async fn site_replication_add_rejects_non_root_admin_endpoint_path_prefix() {
+    // Nothing listens here: rejection must happen locally before any HTTP call.
+    let client = admin_client_for_endpoint("http://127.0.0.1:1");
+    for invalid_admin in [
+        "https://admin.example:9001/proxy",
+        "https://admin.example:9001/proxy/",
+    ] {
+        let mut alias = Alias::new(
+            "site-a",
+            "https://site-a.example:9000",
+            "site-a-access",
+            "site-a-secret",
+        );
+        alias.admin_endpoint = Some(invalid_admin.into());
+        let spec = PeerSiteSpec {
+            name: "site-a".into(),
+            endpoint: alias.endpoint.clone(),
+            access_key: alias.access_key.clone(),
+            secret_key: alias.secret_key.clone(),
+            skip_tls_verify: false,
+            ca_cert_pem: String::new(),
+        };
+        let error = client
+            .v5_add_sites(&[alias], &[spec], false)
+            .await
+            .expect_err("non-root admin endpoint path prefix must fail");
+        assert!(
+            matches!(error, Error::Config(ref msg) if msg.contains("origin") && msg.contains("path prefix")),
+            "unexpected error for {invalid_admin}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn site_replication_status_forwards_v5_filters_and_preserves_them_across_pages() {
+    let (endpoint, receiver, handle) = start_admin_sequence_server(vec![
+        (
+            "200 OK",
+            r#"{"name":"siteReplication/status","state":"DRIFT","drift":[{"field":"buckets/my bucket","reason":"BUCKET_MISMATCH"}],"nextPageToken":"a+b"}"#,
+        ),
+        (
+            "200 OK",
+            r#"{"name":"siteReplication/status","state":"DRIFT","drift":[{"field":"policies/read+only","reason":"POLICY_MISMATCH"}]}"#,
+        ),
+        (
+            "200 OK",
+            r#"{"name":"siteReplication/status","state":"IN_SYNC","drift":[]}"#,
+        ),
+    ]);
+    let client = admin_client_for_endpoint(&endpoint);
+
+    let filtered = client
+        .site_replication_status(&SiteStatusOptions {
+            site: Some("replicationSites/west".into()),
+            bucket: Some("my bucket".into()),
+            policy: Some("read+only".into()),
+            user: Some("alice".into()),
+            group: Some("ops".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(filtered["drift"].as_array().unwrap().len(), 2);
+
+    let legacy_booleans = client
+        .site_replication_status(&SiteStatusOptions {
+            buckets: true,
+            users: true,
+            groups: true,
+            policies: true,
+            metrics: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(legacy_booleans["state"], "IN_SYNC");
+
+    let first = receiver.recv().unwrap();
+    assert_eq!(first.method, "GET");
+    assert_eq!(
+        first.target,
+        "/rustfs/admin/v5/siteReplication/status?site=replicationSites%2Fwest&bucket=my%20bucket&policy=read%2Bonly&user=alice&group=ops"
+    );
+    let second = receiver.recv().unwrap();
+    assert_eq!(second.method, "GET");
+    assert_eq!(
+        second.target,
+        "/rustfs/admin/v5/siteReplication/status?site=replicationSites%2Fwest&bucket=my%20bucket&policy=read%2Bonly&user=alice&group=ops&pageToken=a%2Bb"
+    );
+    let third = receiver.recv().unwrap();
+    assert_eq!(third.method, "GET");
+    assert_eq!(third.target, "/rustfs/admin/v5/siteReplication/status");
+    handle.join().unwrap();
+
+    let empty_err = admin_client_for_endpoint("http://127.0.0.1:1")
+        .site_replication_status(&SiteStatusOptions {
+            site: Some(String::new()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("empty status filter must fail before network");
+    assert!(matches!(empty_err, Error::Config(_)));
+}
+
+#[tokio::test]
 async fn site_replication_info_reads_the_peer_revision() {
     let (endpoint, receiver, handle) = start_admin_test_server("200 OK", TOPOLOGY);
     let info = admin_client_for_endpoint(&endpoint)

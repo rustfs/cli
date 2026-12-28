@@ -846,19 +846,21 @@ A 404 that does not carry one of the route family's own error codes means the wh
 | `rc admin replicate resync start <ALIAS> --site <DEPLOYMENT_ID\|NAME> --yes` | Start a resync for a remote site. Save the returned `name` for status and cancellation. |
 | `rc admin replicate resync status <ALIAS> --site <RESYNC_NAME>` | Read the named run's progress, counters, and paginated bucket results. |
 | `rc admin replicate resync cancel <ALIAS> --site <RESYNC_NAME> --yes` | Cancel the named active run using its current `etag`. |
-| `rc admin replicate status <ALIAS> [OPTIONS]` | Show replication status. Without flags the buckets, users, groups, and policies summaries are requested. |
+| `rc admin replicate status <ALIAS> [OPTIONS]` | Show replication health, peer states, and any reported drift. |
 | `rc admin replicate remove <ALIAS> --all` | Dissolve the entire site replication cluster. |
 | `rc admin replicate remove <ALIAS> --site <NAME>` | Remove one or more named sites. Repeat `--site` per name. |
 
-`status` accepts these section flags:
+Use `rc admin replicate status` with `--site`, `--bucket`, `--policy`, `--user`, or `--group` to filter the report. Each filter accepts an ID or the matching V5 resource name and applies to every page.
 
-| Option | Description |
+The text report includes site health and drift. Use `--buckets`, `--users`, `--groups`, and `--policies` to select drift categories. Display options leave the V5 request and JSON output unchanged.
+
+| Display option | Text output |
 | --- | --- |
-| `--buckets` | Include the bucket replication summary. |
-| `--users` | Include the IAM user replication summary. |
-| `--groups` | Include the IAM group replication summary. |
-| `--policies` | Include the IAM policy replication summary. |
-| `--metrics` | Include replication metrics. |
+| `--buckets` | Show bucket drift. |
+| `--users` | Show IAM user drift. |
+| `--groups` | Show IAM group drift. |
+| `--policies` | Show IAM policy drift. |
+| `--metrics` | Show pending and failed queue counts when available. |
 
 `edit` accepts these options:
 
@@ -877,13 +879,7 @@ A 404 that does not carry one of the route family's own error codes means the wh
 
 `resync start` and `resync cancel` require `--yes`. Start selects a unique remote site by deployment ID or name. Only one resync can be active per remote deployment. For status and cancel, pass the returned `siteResyncs/<ID>` name or run ID to `--site`. These commands return the v5 run directly. Read `progress.state` and `failedBuckets`. A failed or conflicting run or a positive failed-bucket count produces exit code 1. If the run's revision changes, check its status again before cancelling.
 
-### BREAKING resync contract migration
-
-The resync subcommands are additive and do not change existing command invocations. They use the existing output-v3 `admin_operations` envelope, so no JSON schema-version migration is required. The protected behavior contract is updated to make snapshot-only semantics explicit: automation must treat `result.lifecycle_state` as `unknown`, use `result.server_operation` only as the persisted operation type, and must not interpret `status` output as live progress. This PR must be marked `BREAKING` because it changes the protected CLI behavior contract.
-
-### BREAKING output migration
-
-`rc admin replicate info --json` previously emitted the RustFS server response directly. It now emits an output-v3 `admin_operations` envelope with `changed=false`; the safe site configuration is under `data.operations[0].result`. Scripts must update field access accordingly. `serviceAccountAccessKey` and `caCertPem` are intentionally absent, with CA presence represented by `hasCustomCA`. This PR must be marked `BREAKING` because the protected CLI behavior contract changes.
+For scripts migrating to V5, read `sites` at the top level of `replicate info --json`. Read `progress.state` from a resync response. The `data.operations[0].result` wrapper applies to `edit` only.
 
 Site replication requires bucket versioning support on every site and replicates buckets, objects, IAM users, groups, policies, and service accounts across all linked sites. The server rejects loopback peer endpoints unless the deployment explicitly allows them (`RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET=true`), which is intended for local testing only.
 

@@ -135,6 +135,46 @@ fn replicate_status_uses_the_same_v5_report_for_sections() {
     check(&r[0], "GET", "siteReplication/status");
     assert_eq!(v["state"], "READY");
 }
+#[test]
+fn replicate_status_forwards_v5_exact_filter_flags_across_pages() {
+    let (v, r) = success(
+        &[
+            "status",
+            "myalias",
+            "--site",
+            "replicationSites/west",
+            "--bucket",
+            "photos",
+            "--policy",
+            "read+only",
+            "--user",
+            "alice",
+            "--group",
+            "ops",
+        ],
+        vec![
+            (
+                "200 OK",
+                json!({"name":"siteReplication/status","state":"DRIFT","drift":[{"reason":"ONE"}],"nextPageToken":"p/2"}),
+            ),
+            (
+                "200 OK",
+                json!({"name":"siteReplication/status","state":"DRIFT","drift":[{"reason":"TWO"}]}),
+            ),
+        ],
+    );
+    check(
+        &r[0],
+        "GET",
+        "siteReplication/status?site=replicationSites%2Fwest&bucket=photos&policy=read%2Bonly&user=alice&group=ops",
+    );
+    check(
+        &r[1],
+        "GET",
+        "siteReplication/status?site=replicationSites%2Fwest&bucket=photos&policy=read%2Bonly&user=alice&group=ops&pageToken=p%2F2",
+    );
+    assert_eq!(v["drift"].as_array().unwrap().len(), 2);
+}
 
 const SITE_A_ID: &str = "550e8400-e29b-41d4-a716-446655440001";
 const SITE_B_ID: &str = "550e8400-e29b-41d4-a716-446655440002";
@@ -1101,4 +1141,108 @@ fn replicate_repair_running_status_remains_authoritative() {
     let (out, _) = repair("status", vec![operation("RUNNING")], 0);
     assert_eq!(value(&out)["done"], false);
     assert_eq!(value(&out)["metadata"]["state"], "RUNNING");
+}
+
+#[test]
+fn replicate_status_human_output_reports_v5_peer_health_and_drift() {
+    for state in ["HEALTHY", "DRIFT", "DEGRADED"] {
+        let mut report = json!({
+            "name":"siteReplication/status","state":state,
+            "sampleTime":"2026-01-01T00:00:00Z",
+            "peers":[{"site":"replicationSites/east","state":"REACHABLE"}],
+            "drift":[],"unreachable":[]
+        });
+        if state == "DEGRADED" {
+            report["peers"].as_array_mut().unwrap().push(json!({"site":"replicationSites/west","state":"UNREACHABLE","lastError":{"field":"site","reason":"PEER_UNREACHABLE"}}));
+            report["unreachable"] = json!(["replicationSites/west"]);
+        }
+        if state == "DRIFT" {
+            report["drift"] = json!([{"field":"users/alice","reason":"USER_MISMATCH"}]);
+        }
+        let (text, requests) = execute(false, &["status", "myalias"], vec![("200 OK", report)], 0);
+        check(&requests[0], "GET", "siteReplication/status");
+        assert!(text.contains(state), "{text}");
+        assert!(!text.contains("not configured"), "{text}");
+        assert!(
+            text.contains("replicationSites/east") && text.contains("REACHABLE"),
+            "{text}"
+        );
+        if state == "DEGRADED" {
+            assert!(
+                text.contains("replicationSites/west") && text.contains("UNREACHABLE"),
+                "{text}"
+            );
+        }
+        if state == "DRIFT" {
+            assert!(
+                text.contains("users/alice") && text.contains("USER_MISMATCH"),
+                "{text}"
+            );
+        }
+    }
+    let (text, _) = execute(
+        false,
+        &["status", "myalias"],
+        vec![(
+            "200 OK",
+            json!({"name":"siteReplication/status","state":"DISABLED"}),
+        )],
+        0,
+    );
+    assert!(text.contains("not configured"), "{text}");
+}
+
+#[test]
+fn replicate_status_human_sections_use_only_returned_v5_metrics_and_selected_drift() {
+    let report = json!({
+        "name":"siteReplication/status","state":"DRIFT","unreachable":[],
+        "peers":[
+            {"site":"replicationSites/east","state":"REACHABLE","queue":{"pendingCount":"2","failedCount":"1"},"credentials":"MUST-NOT-ECHO"},
+            {"site":"replicationSites/west","state":"REACHABLE"}
+        ],
+        "drift":[{"field":"users/alice","reason":"USER_MISMATCH"},{"field":"buckets/photos","reason":"BUCKET_MISMATCH"}]
+    });
+    let args = &["status", "myalias", "--buckets", "--metrics"];
+    let (text, requests) = execute(false, args, vec![("200 OK", report.clone())], 0);
+    check(&requests[0], "GET", "siteReplication/status");
+    assert!(
+        text.contains("buckets/photos") && !text.contains("users/alice"),
+        "{text}"
+    );
+    assert!(
+        text.contains("pending=2") && text.contains("failed=1"),
+        "{text}"
+    );
+    assert_eq!(text.matches("pending=").count(), 1, "{text}");
+    assert_eq!(text.matches("failed=").count(), 1, "{text}");
+    let (text, _) = execute(
+        false,
+        &["status", "myalias", "--users"],
+        vec![("200 OK", report.clone())],
+        0,
+    );
+    assert!(
+        text.contains("users/alice") && !text.contains("buckets/photos"),
+        "{text}"
+    );
+    assert!(!text.contains("pending="), "{text}");
+    let mut no_metrics = report;
+    no_metrics["peers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("queue");
+    let (text, _) = execute(
+        false,
+        &["status", "myalias", "--metrics"],
+        vec![("200 OK", no_metrics)],
+        0,
+    );
+    assert!(
+        !text.contains("pending=") && !text.contains("failed="),
+        "{text}"
+    );
+    assert!(
+        !text.contains("users/alice") && !text.contains("buckets/photos"),
+        "{text}"
+    );
 }

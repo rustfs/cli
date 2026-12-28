@@ -670,11 +670,16 @@ cargo build --workspace
 # Unit tests
 cargo test --workspace
 
-# Integration tests (requires S3-compatible backend)
-docker compose -f docker/docker-compose.yml up -d
-cargo test --workspace --features integration
+# S3 tests use the test credentials configured in docker/docker-compose.yml.
+docker compose -f docker/docker-compose.yml up -d rustfs
+export TEST_S3_ENDPOINT=http://127.0.0.1:9000
+export TEST_S3_ACCESS_KEY="$(docker compose -f docker/docker-compose.yml exec -T rustfs printenv RUSTFS_ACCESS_KEY)"
+export TEST_S3_SECRET_KEY="$(docker compose -f docker/docker-compose.yml exec -T rustfs printenv RUSTFS_SECRET_KEY)"
+NO_PROXY=127.0.0.1,localhost cargo test --locked --package rustfs-cli --features integration --test integration -- --test-threads=1
 docker compose -f docker/docker-compose.yml down
 ```
+
+The [Admin V5 tests](docs/testing/rustfs-compatibility.md#run-locally) start their own server with separate S3 and management listeners. Set `RC_REAL_RUSTFS_BINARY` to the matching RustFS executable before running them.
 
 ### Lint
 

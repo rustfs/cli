@@ -193,6 +193,18 @@ fn kms_key_status_resolves_default_key_without_exporting_key_material() {
     );
     assert_eq!(v["name"], "kmsKeys/archive%2Fkey");
     assert_eq!(v["state"], "ENABLED");
+
+    let bare_kms = json!({"name":"kms","state":"RUNNING","provider":"local","defaultKey":"rustfs-master-key","etag":TAG});
+    let bare_key = key("rustfs-master-key");
+    let (v, _) = ok(
+        &["key", "status", "myalias"],
+        vec![
+            get("kms", bare_kms),
+            get("kmsKeys/rustfs-master-key", bare_key),
+        ],
+    );
+    assert_eq!(v["name"], "kmsKeys/rustfs-master-key");
+    assert_eq!(v["state"], "ENABLED");
 }
 
 #[test]
@@ -485,9 +497,9 @@ fn kms_lifecycle_metadata_reload_clear_cache_backup_restore_and_rekey_use_v5() {
     );
     let (_, r) = ok(
         &["backup", "create", "myalias", "--backup-id", "bundle-1"],
-        vec![post("kmsBackups", op("create-kms-backup"))],
+        vec![post("kmsBackups?requestId=", op("create-kms-backup"))],
     );
-    assert_eq!(body(&r)["backupId"], "bundle-1");
+    assert_eq!(body(&r), json!({"backupId":"bundle-1"}));
     let preview = || {
         post(
             "kmsRestores:validate",

@@ -225,25 +225,45 @@ pub struct StatusArgs {
     /// Alias name of the server
     pub alias: String,
 
-    /// Include bucket replication status
+    /// Show bucket drift in text output
     #[arg(long)]
     pub buckets: bool,
 
-    /// Include user replication status
+    /// Show user drift in text output
     #[arg(long)]
     pub users: bool,
 
-    /// Include group replication status
+    /// Show group drift in text output
     #[arg(long)]
     pub groups: bool,
 
-    /// Include policy replication status
+    /// Show policy drift in text output
     #[arg(long)]
     pub policies: bool,
 
-    /// Include replication metrics
+    /// Show available peer queue counts in text output
     #[arg(long)]
     pub metrics: bool,
+
+    /// Filter drift and health to one exact site ID or `replicationSites/<id>`
+    #[arg(long)]
+    pub site: Option<String>,
+
+    /// Filter drift to one exact bucket name or `buckets/<name>`
+    #[arg(long)]
+    pub bucket: Option<String>,
+
+    /// Filter drift to one exact policy name or `policies/<name>`
+    #[arg(long)]
+    pub policy: Option<String>,
+
+    /// Filter drift to one exact user name or `users/<name>`
+    #[arg(long)]
+    pub user: Option<String>,
+
+    /// Filter drift to one exact group name or `groups/<name>`
+    #[arg(long)]
+    pub group: Option<String>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -1304,18 +1324,22 @@ async fn execute_status(args: StatusArgs, formatter: &Formatter) -> ExitCode {
         Err(code) => return code,
     };
 
-    // Default to the summary views when no specific flag is requested,
-    // matching `mc admin replicate status` behavior.
+    // Show all drift categories when no display flags are selected.
     let none_requested =
         !(args.buckets || args.users || args.groups || args.policies || args.metrics);
     let options = SiteStatusOptions {
-        buckets: args.buckets || none_requested,
-        users: args.users || none_requested,
-        groups: args.groups || none_requested,
-        policies: args.policies || none_requested,
+        buckets: args.buckets || args.bucket.is_some() || none_requested,
+        users: args.users || args.user.is_some() || none_requested,
+        groups: args.groups || args.group.is_some() || none_requested,
+        policies: args.policies || args.policy.is_some() || none_requested,
         metrics: args.metrics,
         peer_state: false,
         ilm_expiry_rules: false,
+        site: args.site,
+        bucket: args.bucket,
+        policy: args.policy,
+        user: args.user,
+        group: args.group,
     };
 
     match client.site_replication_status(&options).await {
@@ -1323,7 +1347,7 @@ async fn execute_status(args: StatusArgs, formatter: &Formatter) -> ExitCode {
             if formatter.is_json() {
                 formatter.json(&status);
             } else {
-                print_replication_status(&status, formatter);
+                print_replication_status(&status, &options, formatter);
             }
             ExitCode::Success
         }
@@ -1334,43 +1358,57 @@ async fn execute_status(args: StatusArgs, formatter: &Formatter) -> ExitCode {
     }
 }
 
-fn print_replication_status(status: &serde_json::Value, formatter: &Formatter) {
-    let enabled = status
-        .get("enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !enabled {
+fn print_replication_status(
+    status: &serde_json::Value,
+    options: &SiteStatusOptions,
+    formatter: &Formatter,
+) {
+    let state = status["state"].as_str().unwrap_or("UNKNOWN");
+    if state == "DISABLED" {
         formatter.println("Site replication is not configured.");
         return;
     }
-
-    if let Some(sites) = status.get("Sites").and_then(|v| v.as_object()) {
-        formatter.println("Sites:");
-        for site in sites.values() {
-            let name = site.get("name").and_then(|v| v.as_str()).unwrap_or("-");
-            let endpoint = site.get("endpoint").and_then(|v| v.as_str()).unwrap_or("-");
-            formatter.println(&format!("  {name}  {endpoint}"));
-        }
-    }
-
-    let count = |key: &str| status.get(key).and_then(|v| v.as_u64()).unwrap_or_default();
     formatter.println(&format!(
-        "Replicated entities: buckets={} users={} groups={} policies={}",
-        count("MaxBuckets"),
-        count("MaxUsers"),
-        count("MaxGroups"),
-        count("MaxPolicies"),
+        "Site replication: {}",
+        formatter.sanitize_text(state)
     ));
 
-    if let Some(errors) = status.get("PeerErrors").and_then(|v| v.as_object())
-        && !errors.is_empty()
-    {
-        formatter.println(&format!(
-            "Peer errors reported by {} site(s):",
-            errors.len()
-        ));
-        for (site, error) in errors {
-            formatter.println(&format!("  {site}: {error}"));
+    for peer in status["peers"].as_array().into_iter().flatten() {
+        let (Some(site), Some(health)) = (peer["site"].as_str(), peer["state"].as_str()) else {
+            continue;
+        };
+        let mut line = format!(
+            "  {}  {}",
+            formatter.sanitize_text(site),
+            formatter.sanitize_text(health)
+        );
+        if options.metrics {
+            let count = |key: &str| peer["queue"][key].as_str()?.parse::<u64>().ok();
+            if let (Some(pending), Some(failed)) = (count("pendingCount"), count("failedCount")) {
+                line.push_str(&format!("  pending={pending} failed={failed}"));
+            }
+        }
+        formatter.println(&line);
+    }
+
+    for entry in status["drift"].as_array().into_iter().flatten() {
+        let (Some(field), Some(reason)) = (entry["field"].as_str(), entry["reason"].as_str())
+        else {
+            continue;
+        };
+        let selected = match field.split_once('/') {
+            Some(("buckets", _)) => options.buckets,
+            Some(("users", _)) => options.users,
+            Some(("policies", _)) => options.policies,
+            Some(("groups", _)) => options.groups,
+            _ => false,
+        };
+        if selected {
+            formatter.println(&format!(
+                "  {}  {}",
+                formatter.sanitize_text(field),
+                formatter.sanitize_text(reason)
+            ));
         }
     }
 }

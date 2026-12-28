@@ -116,12 +116,18 @@ impl AdminClient {
         r: &ManualTransitionRunRequest,
         wait: bool,
     ) -> Result<ManualTransitionRunResponse> {
-        let mut body = json!({"bucket":r.bucket,"mode":"ASYNC","prefix":r.prefix,"maxObjects":r.max_objects,"dryRun":r.dry_run});
+        let mut body = json!({"bucket":r.bucket,"mode":"ASYNC","dryRun":r.dry_run});
+        if !r.prefix.is_empty() {
+            body["prefix"] = json!(r.prefix);
+        }
+        if r.max_objects > 0 {
+            body["maxObjects"] = json!(r.max_objects);
+        }
         if let Some(duration) = r.max_duration_seconds {
-            body["maxDurationSeconds"] = json!(duration)
+            body["maxDurationSeconds"] = json!(duration);
         }
         if let Some(tier) = &r.tier {
-            body["tier"] = json!(tier)
+            body["tier"] = json!(tier);
         }
         let job = self
             .v5(
