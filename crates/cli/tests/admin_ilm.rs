@@ -579,6 +579,10 @@ fn ilm_transition_run_async_json_exposes_job_endpoints() {
         "11111111-1111-4111-8111-111111111111"
     );
     assert_eq!(
+        value["data"]["status_endpoint"],
+        format!("{JOB_PATH}?view=DETAIL")
+    );
+    assert_eq!(
         value["data"]["cancel_endpoint"],
         "/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111:cancel"
     );

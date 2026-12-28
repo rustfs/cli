@@ -17,6 +17,11 @@ const ALIAS: &str = "realilm";
 const BUCKET: &str = "rc-manual-transition-real-backend";
 const RUSTFS_BINARY_ENV: &str = "RC_REAL_RUSTFS_BINARY";
 
+struct Endpoints {
+    s3: SocketAddr,
+    admin: SocketAddr,
+}
+
 struct RustfsProcess {
     child: Child,
 }
@@ -43,20 +48,19 @@ fn ilm_transition_status_wait_cancel_hits_real_rustfs_backend() {
 
     let config_dir = tempfile::tempdir().expect("create rc config dir");
     let data_dir = tempfile::tempdir().expect("create rustfs data dir");
-    let address = free_loopback_addr();
-    let endpoint = format!("http://{address}");
-    let mut rustfs = start_rustfs(&rustfs_binary, &address, data_dir.path());
-    wait_for_rc_ready(config_dir.path(), &endpoint);
+    let endpoints = loopback_endpoints();
+    let mut rustfs = start_rustfs(&rustfs_binary, &endpoints, data_dir.path());
+    wait_for_rc_ready(config_dir.path(), &endpoints);
 
     run_rc_success(
         config_dir.path(),
-        &endpoint,
+        &endpoints,
         &["mb", &format!("{ALIAS}/{BUCKET}")],
         "create test bucket",
     );
     let run = run_rc_success(
         config_dir.path(),
-        &endpoint,
+        &endpoints,
         &[
             "--json",
             "admin",
@@ -79,23 +83,29 @@ fn ilm_transition_status_wait_cancel_hits_real_rustfs_backend() {
         .as_str()
         .expect("async run must return job_id");
     assert!(!job_id.is_empty(), "async run must return non-empty job_id");
+    let job_path = format!("/rustfs/admin/v5/transitionJobs/{job_id}");
     assert_eq!(
         run_json["data"]["status_endpoint"],
-        run_json["data"]["cancel_endpoint"]
+        format!("{job_path}?view=DETAIL")
+    );
+    assert_eq!(
+        run_json["data"]["cancel_endpoint"],
+        format!("{job_path}:cancel")
     );
 
+    let status_args = [
+        "--json",
+        "admin",
+        "ilm",
+        "transition",
+        "status",
+        ALIAS,
+        job_id,
+    ];
     let status = run_rc_success(
         config_dir.path(),
-        &endpoint,
-        &[
-            "--json",
-            "admin",
-            "ilm",
-            "transition",
-            "status",
-            ALIAS,
-            job_id,
-        ],
+        &endpoints,
+        &status_args,
         "read manual transition job status",
     );
     let status_json: Value =
@@ -105,7 +115,7 @@ fn ilm_transition_status_wait_cancel_hits_real_rustfs_backend() {
 
     let wait = run_rc_success(
         config_dir.path(),
-        &endpoint,
+        &endpoints,
         &[
             "--json",
             "admin",
@@ -133,9 +143,13 @@ fn ilm_transition_status_wait_cancel_hits_real_rustfs_backend() {
         "wait should return a successful terminal state: {wait_json}"
     );
 
-    let cancel = run_rc_success(
+    assert!(wait_json["data"]["completed_at_unix_nanos"].is_number());
+
+    // V5 rejects cancellation once the job has finished. Check the stored
+    // job again so a conflict cannot hide a change to its terminal state.
+    let cancel = run_rc(
         config_dir.path(),
-        &endpoint,
+        &endpoints,
         &[
             "--json",
             "admin",
@@ -145,28 +159,48 @@ fn ilm_transition_status_wait_cancel_hits_real_rustfs_backend() {
             ALIAS,
             job_id,
         ],
-        "cancel/query terminal manual transition job",
     );
+    assert_eq!(cancel.status.code(), Some(6));
+    assert!(cancel.stdout.is_empty());
     let cancel_json: Value =
-        serde_json::from_slice(&cancel.stdout).expect("cancel stdout should be JSON");
+        serde_json::from_slice(&cancel.stderr).expect("cancel stderr should be JSON");
     assert_eq!(cancel_json["type"], "manual_transition_job_cancel");
-    assert_eq!(cancel_json["data"]["job_id"], job_id);
+    assert_eq!(cancel_json["status"], "error");
+    assert_eq!(cancel_json["error"]["type"], "conflict");
+
+    let after = run_rc_success(
+        config_dir.path(),
+        &endpoints,
+        &status_args,
+        "read the finished job after the cancellation conflict",
+    );
+    let after_json: Value =
+        serde_json::from_slice(&after.stdout).expect("status stdout should be JSON");
+    assert_eq!(after_json["type"], "manual_transition_job_status");
+    let job = &after_json["data"];
+    assert_eq!(job["job_id"], job_id);
+    assert_eq!(job["status"], wait_json["data"]["status"]);
+    assert_eq!(
+        job["completed_at_unix_nanos"],
+        wait_json["data"]["completed_at_unix_nanos"]
+    );
+    assert_eq!(job["cancel_requested"], false);
     assert!(
         matches!(
-            cancel_json["data"]["status"].as_str(),
+            job["status"].as_str(),
             Some("completed" | "partial" | "failed" | "unknown")
         ),
-        "terminal cancel must not rewrite a finished job into cancelled: {cancel_json}"
+        "terminal cancel must not rewrite a finished job into cancelled: {after_json}"
     );
 
     let _ = rustfs.child.kill();
 }
 
-fn start_rustfs(binary: &Path, address: &SocketAddr, data_dir: &Path) -> RustfsProcess {
+fn start_rustfs(binary: &Path, endpoints: &Endpoints, data_dir: &Path) -> RustfsProcess {
     let child = Command::new(binary)
         .args([
             "--address",
-            &address.to_string(),
+            &endpoints.s3.to_string(),
             "--access-key",
             ACCESS_KEY,
             "--secret-key",
@@ -175,6 +209,8 @@ fn start_rustfs(binary: &Path, address: &SocketAddr, data_dir: &Path) -> RustfsP
                 .to_str()
                 .expect("temp data dir path should be UTF-8"),
         ])
+        .env("RUSTFS_CONSOLE_ADDRESS", endpoints.admin.to_string())
+        .env("RUSTFS_ADMIN_LEGACY_ON_S3", "false")
         .env("RUSTFS_CONSOLE_ENABLE", "false")
         .env("RUSTFS_SCANNER_ENABLED", "false")
         .stdout(Stdio::null())
@@ -184,10 +220,10 @@ fn start_rustfs(binary: &Path, address: &SocketAddr, data_dir: &Path) -> RustfsP
     RustfsProcess { child }
 }
 
-fn wait_for_rc_ready(config_dir: &Path, endpoint: &str) {
+fn wait_for_rc_ready(config_dir: &Path, endpoints: &Endpoints) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let output = run_rc(config_dir, endpoint, &["ls", ALIAS]);
+        let output = run_rc(config_dir, endpoints, &["ls", ALIAS]);
         if output.status.success() {
             return;
         }
@@ -201,8 +237,13 @@ fn wait_for_rc_ready(config_dir: &Path, endpoint: &str) {
     }
 }
 
-fn run_rc_success(config_dir: &Path, endpoint: &str, args: &[&str], context: &str) -> Output {
-    let output = run_rc(config_dir, endpoint, args);
+fn run_rc_success(
+    config_dir: &Path,
+    endpoints: &Endpoints,
+    args: &[&str],
+    context: &str,
+) -> Output {
+    let output = run_rc(config_dir, endpoints, args);
     assert!(
         output.status.success(),
         "{context} failed: status={:?}, stdout={}, stderr={}",
@@ -213,17 +254,28 @@ fn run_rc_success(config_dir: &Path, endpoint: &str, args: &[&str], context: &st
     output
 }
 
-fn run_rc(config_dir: &Path, endpoint: &str, args: &[&str]) -> Output {
+fn run_rc(config_dir: &Path, endpoints: &Endpoints, args: &[&str]) -> Output {
     Command::new(rc_binary())
         .args(args)
         .env("RC_CONFIG_DIR", config_dir)
-        .env(format!("RC_HOST_{ALIAS}"), rc_host_alias(endpoint))
-        .env(format!("RC_ADMIN_ENDPOINT_{ALIAS}"), endpoint)
+        .env(
+            format!("RC_HOST_{ALIAS}"),
+            rc_host_alias(&format!("http://{}", endpoints.s3)),
+        )
+        .env(
+            format!("RC_ADMIN_ENDPOINT_{ALIAS}"),
+            format!("http://{}", endpoints.admin),
+        )
         .output()
         .expect("run rc command")
 }
 
-fn free_loopback_addr() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind free loopback port");
-    listener.local_addr().expect("read loopback address")
+fn loopback_endpoints() -> Endpoints {
+    // Keep both reservations alive until the OS has assigned distinct ports.
+    let s3 = TcpListener::bind("127.0.0.1:0").expect("reserve S3 port");
+    let admin = TcpListener::bind("127.0.0.1:0").expect("reserve admin port");
+    Endpoints {
+        s3: s3.local_addr().expect("read S3 address"),
+        admin: admin.local_addr().expect("read admin address"),
+    }
 }

@@ -2640,7 +2640,7 @@ impl AdminApi for AdminClient {
         if detail.job_id != job_id {
             return Err(bad());
         }
-        detail.status_endpoint = format!("/rustfs/admin/v5/{path}");
+        detail.status_endpoint = format!("/rustfs/admin/v5/{path}?view=DETAIL");
         detail.cancel_endpoint = format!("/rustfs/admin/v5/{path}:cancel");
         Ok(detail)
     }

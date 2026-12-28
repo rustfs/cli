@@ -507,6 +507,8 @@ For full command documentation, see the [`rc` command reference](docs/reference/
 | `ilm tier remove` | Remove a storage tier                    |
 | `ilm restore`     | Restore a transitioned (archived) object |
 
+For a finished job, `rc admin ilm transition cancel <ALIAS> <JOB_ID>` returns `conflict` (exit code 6) and `rc admin ilm transition status <ALIAS> <JOB_ID>` shows the final state.
+
 ### Replicate Subcommands
 
 | Command            | Description                                |
