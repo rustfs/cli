@@ -962,7 +962,16 @@ fn emit_error(error: &Error, formatter: &Formatter) -> ExitCode {
                 suggestion: Some("Verify the RustFS server version and advertised capabilities."),
             }
         } else {
-            let (error_type, retryable, suggestion) = config_error_metadata(code);
+            let (error_type, retryable, suggestion) = if matches!(error, Error::Network(message) if message.contains("outcome is unknown"))
+            {
+                (
+                    "network_error",
+                    false,
+                    Some("Read the current configuration before retrying."),
+                )
+            } else {
+                config_error_metadata(code)
+            };
             ConfigErrorDetail::Standard {
                 error_type,
                 message: error.to_string(),

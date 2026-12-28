@@ -48,7 +48,11 @@ fn v5_capabilities_only_use_the_configured_management_endpoint() {
         ),
         ("401 Unauthorized", "{}", false),
         ("403 Forbidden", "{}", false),
-        ("404 Not Found", "{}", false),
+        (
+            "404 Not Found",
+            r#"{"error":{"message":"sensitive-capability-marker"}}"#,
+            false,
+        ),
     ] {
         let dir = tempfile::tempdir().expect("create config dir");
         let (management, requests, handle) =
@@ -78,6 +82,7 @@ fn v5_capabilities_only_use_the_configured_management_endpoint() {
             (&output.stderr, &output.stdout)
         };
         assert!(empty.is_empty(), "{status} {response}");
+        assert!(!String::from_utf8_lossy(json).contains("sensitive-capability-marker"));
         let value: Value = serde_json::from_slice(json).expect("result should be JSON");
         assert_valid_v3(&value);
         if should_succeed {

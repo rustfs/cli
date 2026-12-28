@@ -579,7 +579,20 @@ impl AdminClient {
         let status = response.status();
         let body = read_bounded_diagnostic_body(response).await?;
         if !status.is_success() {
-            return Err(self.map_error(status, &String::from_utf8_lossy(&body)));
+            // Classify the response without forwarding a proxy or service error body.
+            let message = format!("Admin v5 read failed ({status})");
+            return Err(
+                match self.map_error(status, &String::from_utf8_lossy(&body)) {
+                    Error::Auth(_) => Error::Auth(
+                        "Admin v5 access denied. Check or renew your credentials.".into(),
+                    ),
+                    Error::NotFound(_) => Error::NotFound(message),
+                    Error::Conflict(_) => Error::Conflict(message),
+                    Error::UnsupportedFeature(_) => Error::UnsupportedFeature(message),
+                    Error::Network(_) => Error::Network(message),
+                    _ => Error::General(message),
+                },
+            );
         }
         serde_json::from_slice(&body).map_err(Error::Json)
     }

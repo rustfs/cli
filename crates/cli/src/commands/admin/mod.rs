@@ -284,7 +284,7 @@ fn emit_observability_error(
             error: AdminV3Error {
                 error_type: observability_error_type(error),
                 message,
-                retryable: matches!(error, Error::Network(_)),
+                retryable: matches!(error, Error::Network(message) if !message.contains("outcome is unknown")),
                 capability: unsupported.then_some(capability),
                 server: None,
                 suggestion: observability_error_suggestion(error),
@@ -312,6 +312,9 @@ fn observability_error_type(error: &Error) -> &'static str {
 fn observability_error_suggestion(error: &Error) -> Option<&'static str> {
     match error {
         Error::InvalidPath(_) | Error::Config(_) => Some("Review the command arguments and retry."),
+        Error::Network(message) if message.contains("outcome is unknown") => {
+            Some("Inspect the resource or operation before retrying.")
+        }
         Error::Network(_) => Some("Verify the endpoint and network connectivity, then retry."),
         Error::Auth(_) => Some("Verify credentials and required admin permissions, then retry."),
         Error::UnsupportedFeature(_) => Some("Use a RustFS release that supports this operation."),

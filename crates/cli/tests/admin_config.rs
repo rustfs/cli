@@ -541,3 +541,47 @@ fn config_set_rejects_the_server_redaction_marker_before_network_io() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("Redacted secret placeholders"));
 }
+
+#[test]
+fn config_set_never_suggests_retrying_an_unconfirmed_write() {
+    let config_dir = tempfile::tempdir().unwrap();
+    let (endpoint, requests, server) = start_admin_sequence_test_server(vec![
+        ("200 OK", SCANNER_HELP),
+        (
+            "200 OK",
+            r#"{"directives":"scanner speed=default","etag":"\"revision\""}"#,
+        ),
+        (
+            "503 Service Unavailable",
+            r#"{"error":{"message":"never-print-me"}}"#,
+        ),
+    ]);
+    let output = run(
+        &[
+            "--json",
+            "admin",
+            "config",
+            "set",
+            "myalias",
+            "scanner",
+            "speed=fast",
+        ],
+        &endpoint,
+        &config_dir,
+    );
+    assert_eq!(output.status.code(), Some(3));
+    let reply: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(reply["error"]["retryable"], false);
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("outcome is unknown")
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("never-print-me"));
+    server.join().unwrap();
+    assert_eq!(
+        requests.into_iter().map(|r| r.method).collect::<Vec<_>>(),
+        ["GET", "GET", "PUT"]
+    );
+}
