@@ -1,68 +1,76 @@
 //! The signed download uses its own TLS client, never the cluster alias or its credentials.
 
-use super::{AdminClient, BoundedJsonResponse, read_bounded_response_body};
+use super::{AdminClient, read_bounded_response_body};
 use rc_core::admin::license::{LicenseApi, LicenseReport, LicenseStatus, MAX_LICENSE_BYTES};
 use rc_core::{Error, Result};
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Client, Method, StatusCode, Url};
 use std::time::Duration;
 
-const RESPONSE: BoundedJsonResponse = BoundedJsonResponse {
-    max_bytes: 8192,
-    name: "Server license",
-    error_mapper: map_license_error,
-};
+#[derive(serde::Serialize)]
+struct ImportServerLicense<'a> {
+    license: &'a str,
+}
 
-fn map_license_error(_: &AdminClient, status: StatusCode, _: &str) -> Error {
-    match status {
-        StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => {
-            Error::Auth("Server license permission denied".into())
-        }
-        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
-            Error::UnsupportedFeature("Server license API unavailable".into())
-        }
-        StatusCode::BAD_REQUEST => Error::InvalidPath(
-            "Check the license signature, deployment ID and validity period".into(),
-        ),
-        StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => {
-            Error::Conflict("License conflicts with the installed grant".into())
-        }
-        _ => Error::Network(
-            "Server license unavailable. Check the node's trusted key and run 'rc admin license show' before retrying"
-                .into(),
-        ),
-    }
+#[derive(serde::Deserialize)]
+struct ServerLicense {
+    name: String,
+    #[serde(flatten)]
+    report: LicenseReport,
 }
 
 impl AdminClient {
-    async fn request_license(&self, method: Method, body: Option<&[u8]>) -> Result<LicenseReport> {
-        let mut headers = HeaderMap::new();
-        if body.is_some() {
-            headers.insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            );
-        }
-        let (bytes, _) = self
-            .request_bounded_bytes_url_with_headers(
-                method,
-                self.admin_url("/license"),
-                None,
-                body,
-                RESPONSE,
-                headers,
+    async fn request_license(&self, body: Option<Vec<u8>>) -> Result<LicenseReport> {
+        let (method, path, required) = if body.is_some() {
+            (
+                Method::POST,
+                "v5/serverLicense:import",
+                "ImportServerLicense",
             )
-            .await?;
-        // Deserialization errors can echo attacker-controlled field or variant names.
-        serde_json::from_slice(&bytes)
-            .map_err(|_| Error::General("Server returned an invalid license response".into()))
+        } else {
+            (Method::GET, "v5/serverLicense", "GetServerLicense")
+        };
+        // The cluster may be mid-upgrade or have disabled just the write method.
+        let caps = self.get_v5_api_capabilities().await.map_err(|e| match e {
+            Error::Auth(_) => Error::Auth("Server license discovery denied".into()),
+            Error::Network(_) => Error::Network("Server license discovery failed".into()),
+            Error::NotFound(_) | Error::UnsupportedFeature(_) => {
+                Error::UnsupportedFeature("Admin v5 discovery is unavailable".into())
+            }
+            _ => Error::General("Invalid Admin v5 capability response".into()),
+        })?;
+        if !caps.methods.iter().any(|name| name == required) {
+            return Err(Error::UnsupportedFeature(format!(
+                "This deployment does not advertise Admin v5 {required}"
+            )));
+        }
+        let response = self
+            .v5_send(method, path, &[], body, "application/json")
+            .await
+            .map_err(|err| match err {
+                // The singleton also exists before the first import.
+                Error::NotFound(_) => {
+                    Error::UnsupportedFeature("Server license API unavailable".into())
+                }
+                other => other,
+            })?;
+        let invalid = || Error::General("Server returned an invalid license response".into());
+        if response.status() != StatusCode::OK {
+            return Err(invalid());
+        }
+        let bytes = read_bounded_response_body(response, 8192, "Server license").await?;
+        // Deserialization errors can echo field or variant names.
+        let resource: ServerLicense = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if resource.name != "serverLicense" {
+            return Err(invalid());
+        }
+        Ok(resource.report)
     }
 }
 
 #[async_trait::async_trait]
 impl LicenseApi for AdminClient {
     async fn show_license(&self) -> Result<LicenseReport> {
-        self.request_license(Method::GET, None).await
+        self.request_license(None).await
     }
 
     async fn import_license(&self, bytes: &[u8]) -> Result<LicenseReport> {
@@ -71,7 +79,11 @@ impl LicenseApi for AdminClient {
                 "Expected a non-empty license up to 64 KiB".into(),
             ));
         }
-        let report = self.request_license(Method::PUT, Some(bytes)).await?;
+        let license = std::str::from_utf8(bytes)
+            .map_err(|_| Error::InvalidPath("Expected a UTF-8 server license".into()))?;
+        let body = serde_json::to_vec(&ImportServerLicense { license })
+            .map_err(|_| Error::General("Could not encode server license".into()))?;
+        let report = self.request_license(Some(body)).await?;
         if report.status != LicenseStatus::Active
             || report.license_id.is_none()
             || report.expires_at.is_none()
@@ -203,7 +215,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
-            for (status, body) in responses {
+            let methods = r#"{"name":"apiCapabilities","apiVersion":"v5","methods":["GetServerLicense","ImportServerLicense"]}"#;
+            for (status, body) in responses
+                .into_iter()
+                .flat_map(|reply| [("200 OK", methods), reply])
+            {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut buf = Vec::new();
                 let mut chunk = [0_u8; 4096];
@@ -237,8 +253,11 @@ mod tests {
                 let _ = stream.shutdown().await;
             }
         });
-        let alias = rc_core::Alias::new("test", "http://127.0.0.1:1", "test-access", "test-secret");
-        let mut client = AdminClient::with_management_endpoint(&alias, Some(&endpoint)).unwrap();
+        let mut client = AdminClient::with_management_endpoint(
+            &rc_core::Alias::new("test", "http://127.0.0.1:1", "test-access", "test-secret"),
+            Some(&endpoint),
+        )
+        .unwrap();
         client.http_client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
