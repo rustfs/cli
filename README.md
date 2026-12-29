@@ -90,9 +90,9 @@ rc alias list
 
 ### Buy and install a server license
 
-Use an alias for any node in the target cluster. Run `rc admin license show local` to find its deployment ID. Compare the trusted key ID with [RustFS Connect](https://connect.rustfs.com/buy) before paying. If the node reports `UNCONFIGURED`, first configure the trusted server license public key on all nodes.
+Use an alias for any node in the target cluster. If the admin API runs on a separate listener, point the alias at the management address. Run `rc admin license show local` to find the deployment ID. Compare the trusted key ID with [RustFS Connect](https://connect.rustfs.com/buy) before paying. If the node reports `UNCONFIGURED`, first configure the trusted server license public key on all nodes.
 
-An organization owner or admin can sign in to Connect, enter the deployment ID, and confirm the subscription in Stripe. After the confirmation email, open **My licenses**. Import once per cluster using one of these methods. Replace the example filename with the downloaded file.
+New customers can [register with an email address](https://connect.rustfs.com/register), verify it, and create an organization. Existing users can sign in with a password or a linked GitHub account. As an owner or admin, enter the deployment ID and confirm the subscription in Stripe. After the confirmation email, open **My licenses**. Import once per cluster using one of these methods. Replace the example filename with the downloaded file.
 
 ```bash
 rc admin license import local ./rustfs.license
