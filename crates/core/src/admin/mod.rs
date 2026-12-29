@@ -15,6 +15,7 @@ mod iam;
 mod inspect_archive;
 mod kms;
 mod kms_diagnostic;
+pub mod license;
 mod observability;
 mod oidc;
 mod on_demand_migration;

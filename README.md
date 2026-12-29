@@ -88,6 +88,25 @@ rc alias set s3 https://s3.amazonaws.com AKIAIOSFODNN7EXAMPLE wJalrXUtnFEMI/K7MD
 rc alias list
 ```
 
+### Buy and install a server license
+
+Use an alias for any node in the target cluster. If the admin API runs on a separate listener, point the alias at the management address. Run `rc admin license show local` to find the deployment ID. Compare the trusted key ID with [RustFS Connect](https://connect.rustfs.com/buy) before paying. If the node reports `UNCONFIGURED`, first configure the trusted server license public key on all nodes.
+
+New customers can [register with an email address](https://connect.rustfs.com/register), verify it, and create an organization. Existing users can sign in with a password or a linked GitHub account. As an owner or admin, enter the deployment ID and confirm the subscription in Stripe. After the confirmation email, open **My licenses**. Import once per cluster using one of these methods. Replace the example filename with the downloaded file.
+
+```bash
+rc admin license import local ./rustfs.license
+
+# Run this command, then paste the signed HTTPS link within five minutes and press Enter.
+rc admin license import local -
+
+# For scripts, use a quoted HTTPS link or pipe it through stdin.
+rc admin license import local "$SIGNED_LICENSE_URL"
+rc admin license show local --json
+```
+
+A successful import reports `ACTIVE`. The CLI downloads signed links directly over HTTPS without redirects or cluster credentials. Keep the URL and file private. Prefer standard input to avoid exposing the URL in process arguments. Download and import the new file after renewal.
+
 ### Basic Operations
 
 Temporary credentials can be supplied for one process through an environment alias:

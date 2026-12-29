@@ -21,6 +21,7 @@ mod ilm;
 mod info;
 mod integrity;
 mod kms;
+mod license;
 mod metrics;
 mod mrf;
 mod policy;
@@ -69,6 +70,10 @@ pub enum AdminCommands {
     /// Manage RustFS server configuration
     #[command(subcommand)]
     Config(config::ConfigCommands),
+
+    /// Show or install a paid license on a RustFS deployment
+    #[command(subcommand)]
+    License(license::LicenseCommands),
 
     /// Query bounded RustFS realtime metrics
     Metrics(metrics::MetricsArgs),
@@ -162,6 +167,7 @@ pub async fn execute(cmd: AdminCommands, output_config: OutputConfig) -> ExitCod
         AdminCommands::Capabilities(args) => capabilities::execute(args, &formatter).await,
         AdminCommands::Diagnostics(command) => diagnostics::execute(command, &formatter).await,
         AdminCommands::Config(config_cmd) => config::execute(config_cmd, &formatter).await,
+        AdminCommands::License(cmd) => license::execute(cmd, &formatter).await,
         AdminCommands::Metrics(args) => metrics::execute(args, &formatter).await,
         AdminCommands::Kms(kms_cmd) => kms::execute(kms_cmd, &formatter).await,
         AdminCommands::Scanner(scanner_cmd) => scanner::execute(scanner_cmd, &formatter).await,
