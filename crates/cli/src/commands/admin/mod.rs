@@ -73,7 +73,7 @@ pub enum AdminCommands {
     #[command(subcommand)]
     Config(config::ConfigCommands),
 
-    /// Show or install a paid license on a RustFS deployment
+    /// Show or import a support credential for a RustFS deployment
     #[command(subcommand)]
     License(license::LicenseCommands),
 

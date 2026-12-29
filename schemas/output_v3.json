@@ -2854,6 +2854,8 @@
         },
         "keyId": { "$ref": "#/definitions/nullableString" },
         "licenseId": { "$ref": "#/definitions/nullableString" },
+        "planCode": { "$ref": "#/definitions/nullableString" },
+        "startsAt": { "$ref": "#/definitions/nullableString" },
         "expiresAt": { "$ref": "#/definitions/nullableString" }
       }
     }
