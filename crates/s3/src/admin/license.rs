@@ -20,11 +20,29 @@ struct ServerLicense {
 
 impl AdminClient {
     async fn request_license(&self, body: Option<Vec<u8>>) -> Result<LicenseReport> {
-        let (method, path) = if body.is_some() {
-            (Method::POST, "v5/serverLicense:import")
+        let (method, path, required) = if body.is_some() {
+            (
+                Method::POST,
+                "v5/serverLicense:import",
+                "ImportServerLicense",
+            )
         } else {
-            (Method::GET, "v5/serverLicense")
+            (Method::GET, "v5/serverLicense", "GetServerLicense")
         };
+        // The cluster may be mid-upgrade or have disabled just the write method.
+        let caps = self.get_v5_api_capabilities().await.map_err(|e| match e {
+            Error::Auth(_) => Error::Auth("Server license discovery denied".into()),
+            Error::Network(_) => Error::Network("Server license discovery failed".into()),
+            Error::NotFound(_) | Error::UnsupportedFeature(_) => {
+                Error::UnsupportedFeature("Admin v5 discovery is unavailable".into())
+            }
+            _ => Error::General("Invalid Admin v5 capability response".into()),
+        })?;
+        if !caps.methods.iter().any(|name| name == required) {
+            return Err(Error::UnsupportedFeature(format!(
+                "This deployment does not advertise Admin v5 {required}"
+            )));
+        }
         let response = self
             .v5_send(method, path, &[], body, "application/json")
             .await
@@ -197,7 +215,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
-            for (status, body) in responses {
+            let methods = r#"{"name":"apiCapabilities","apiVersion":"v5","methods":["GetServerLicense","ImportServerLicense"]}"#;
+            for (status, body) in responses
+                .into_iter()
+                .flat_map(|reply| [("200 OK", methods), reply])
+            {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut buf = Vec::new();
                 let mut chunk = [0_u8; 4096];
