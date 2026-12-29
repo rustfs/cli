@@ -7,6 +7,7 @@ mod delete_residue;
 mod diagnostics;
 pub use delete_residue::DeleteResidueClient;
 mod kms;
+pub mod license;
 mod recovery;
 
 use async_trait::async_trait;
