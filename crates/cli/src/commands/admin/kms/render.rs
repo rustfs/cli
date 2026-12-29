@@ -1,9 +1,10 @@
+use super::service_state_label;
 use rc_core::admin::{
     KmsBackendKind, KmsBackupCreateResult, KmsBackupResponsibility, KmsBackupStatus,
     KmsDescribeKeyResult, KmsKey, KmsKeyImpact, KmsKeyPage, KmsKeyReferenceKind, KmsKeyState,
     KmsKeyUsage, KmsReferenceCompleteness, KmsReferenceScope, KmsRekeyJobState, KmsRekeyStatus,
     KmsRestoreAbortResult, KmsRestoreBlockerCode, KmsRestoreConflictKind, KmsRestoreDryRunResult,
-    KmsRestoreResult, KmsServiceState, KmsStatus,
+    KmsRestoreResult, KmsStatus,
 };
 
 use crate::output::Formatter;
@@ -360,16 +361,6 @@ pub(super) fn print_rekey_status(operation: &str, status: &KmsRekeyStatus, forma
     formatter.println(&format!("Already current: {}", status.already_current));
     formatter.println(&format!("Not applicable:  {}", status.not_applicable));
     formatter.println(&format!("Failed:          {}", status.failed));
-}
-
-pub(super) fn service_state_label(state: &KmsServiceState) -> &'static str {
-    match state {
-        KmsServiceState::NotConfigured => "not-configured",
-        KmsServiceState::Configured => "configured",
-        KmsServiceState::Running => "running",
-        KmsServiceState::Error => "error",
-        KmsServiceState::Unknown => "unknown",
-    }
 }
 
 pub(super) fn backend_label(backend: &KmsBackendKind) -> String {

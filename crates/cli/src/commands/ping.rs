@@ -86,7 +86,7 @@ pub(super) async fn execute_probe(
             );
         }
     };
-    let client = match AdminClient::new(&alias) {
+    let client = match AdminClient::for_data_endpoint(&alias) {
         Ok(client) => client,
         Err(error) => {
             return ops_output::emit_error(

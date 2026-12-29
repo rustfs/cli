@@ -7,12 +7,16 @@
 //! `crates/core/tests/fixtures/on_demand_migration/`.
 
 use clap::{Args, Subcommand, ValueEnum};
+#[cfg(test)]
 use rc_core::admin::{
-    BackfillJob, BackfillStartRequest, HeadPolicy, MAX_ON_DEMAND_MIGRATION_CA_CERT_BYTES,
-    ON_DEMAND_MIGRATION_CAPABILITY, OnDemandMigrationApi, OnDemandMigrationConfigRequest,
-    OnDemandMigrationConfigView, OnDemandMigrationSetResult, OnDemandMigrationStatus, PathStyle,
-    REDACTED_SECRET, RangeGetPolicy, SkipExisting, SourceCredentialsRequest, SourceErrorPolicy,
-    SourceProvider, SourceRequest, TlsRequest, validate_ca_cert_pem, validate_local_bucket,
+    BackfillJob, OnDemandMigrationApi, OnDemandMigrationConfigView, OnDemandMigrationSetResult,
+    OnDemandMigrationStatus,
+};
+use rc_core::admin::{
+    BackfillStartRequest, HeadPolicy, MAX_ON_DEMAND_MIGRATION_CA_CERT_BYTES,
+    ON_DEMAND_MIGRATION_CAPABILITY, OnDemandMigrationConfigRequest, PathStyle, REDACTED_SECRET,
+    RangeGetPolicy, SkipExisting, SourceCredentialsRequest, SourceErrorPolicy, SourceProvider,
+    SourceRequest, TlsRequest, validate_ca_cert_pem, validate_local_bucket,
 };
 use rc_core::{Error, Result};
 use serde::Serialize;
@@ -31,6 +35,7 @@ pub const SECRET_KEY_ENV: &str = "RC_ODM_SECRET_KEY";
 
 const OUTPUT_TYPE: &str = "on_demand_migration";
 
+#[cfg(test)]
 /// Rendered for a ratio the server did not compute. Never zero: a missing
 /// ratio and a zero ratio mean different things.
 const NO_VALUE: &str = "\u{2014}";
@@ -564,9 +569,56 @@ async fn execute_migration(command: MigrationCommands, formatter: &Formatter) ->
         Ok(client) => client,
         Err(error) => return emit_error(&error, prepared.action.operation(), formatter),
     };
-    execute_with_api(prepared, &client, formatter).await
+
+    let bucket = &prepared.bucket;
+    let result = match &prepared.action {
+        Action::Set { request, dry_run } => {
+            client.v5_migration_set(bucket, request, *dry_run).await
+        }
+        Action::Get => client.v5_migration(bucket, "get", None).await,
+        Action::Remove => client.v5_migration(bucket, "remove", None).await,
+        Action::BackfillStart(r) => client.v5_migration(bucket, "start", Some(r)).await,
+        Action::BackfillCancel => client.v5_migration(bucket, "cancel", None).await,
+        Action::Status { watch } | Action::BackfillStatus { watch } => {
+            let backfill = matches!(&prepared.action, Action::BackfillStatus { .. });
+            loop {
+                let current = client
+                    .v5_migration(bucket, if backfill { "backfill" } else { "status" }, None)
+                    .await;
+                let Some(delay) = watch else { break current };
+                let value = match current {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                let terminal = backfill
+                    && !matches!(
+                        value["job"]["state"].as_str(),
+                        Some(
+                            "RUNNING"
+                                | "QUEUED"
+                                | "CANCELLING"
+                                | "running"
+                                | "queued"
+                                | "cancelling"
+                        )
+                    );
+                if formatter.is_json() {
+                    formatter.json_line(&value)
+                } else {
+                    super::emit_v5(Ok(value), formatter);
+                }
+                if terminal {
+                    return ExitCode::Success;
+                }
+
+                tokio::time::sleep(*delay).await;
+            }
+        }
+    };
+    super::emit_v5(result, formatter)
 }
 
+#[cfg(test)]
 async fn execute_with_api(
     prepared: Prepared,
     api: &dyn OnDemandMigrationApi,
@@ -670,6 +722,7 @@ async fn execute_with_api(
     }
 }
 
+#[cfg(test)]
 /// Refresh the runtime status until interrupted. Human output redraws the
 /// full block each tick; JSON output is one record per tick.
 async fn watch_status(
@@ -694,6 +747,7 @@ async fn watch_status(
     }
 }
 
+#[cfg(test)]
 /// Refresh one progress line until the job reaches a terminal state, then
 /// print the final checkpoint. JSON output is one record per tick.
 async fn watch_backfill(
@@ -733,6 +787,7 @@ async fn watch_backfill(
 // Output
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn success_output(operation: Operation, bucket: &str, result: Value) -> Value {
     json!({
         "schema_version": 3,
@@ -800,14 +855,17 @@ fn emit_error(error: &Error, operation: Operation, formatter: &Formatter) -> Exi
     code
 }
 
+#[cfg(test)]
 fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
+#[cfg(test)]
 fn or_dash(value: Option<&str>) -> &str {
     value.filter(|value| !value.is_empty()).unwrap_or(NO_VALUE)
 }
 
+#[cfg(test)]
 fn bytes_text(bytes: u64) -> String {
     format!(
         "{} ({bytes})",
@@ -815,6 +873,7 @@ fn bytes_text(bytes: u64) -> String {
     )
 }
 
+#[cfg(test)]
 fn row(formatter: &Formatter, label: &str, value: &str) {
     formatter.println(&format!(
         "{:<22}{}",
@@ -823,6 +882,7 @@ fn row(formatter: &Formatter, label: &str, value: &str) {
     ));
 }
 
+#[cfg(test)]
 fn render_set(
     bucket: &str,
     result: &OnDemandMigrationSetResult,
@@ -857,6 +917,7 @@ fn render_set(
     }
 }
 
+#[cfg(test)]
 fn render_config(
     bucket: &str,
     config: &OnDemandMigrationConfigView,
@@ -974,6 +1035,7 @@ fn render_config(
     row(formatter, "Updated at", or_dash(updated_at));
 }
 
+#[cfg(test)]
 fn counter_line(counters: &std::collections::BTreeMap<String, u64>, nonzero_only: bool) -> String {
     let parts = counters
         .iter()
@@ -987,6 +1049,7 @@ fn counter_line(counters: &std::collections::BTreeMap<String, u64>, nonzero_only
     }
 }
 
+#[cfg(test)]
 fn ratio_text(ratio: Option<f64>) -> String {
     match ratio {
         Some(ratio) if ratio.is_finite() => format!("{:.1}%", ratio * 100.0),
@@ -994,6 +1057,7 @@ fn ratio_text(ratio: Option<f64>) -> String {
     }
 }
 
+#[cfg(test)]
 fn render_status(bucket: &str, status: &OnDemandMigrationStatus, formatter: &Formatter) {
     if formatter.is_json() {
         return;
@@ -1105,6 +1169,7 @@ fn render_status(bucket: &str, status: &OnDemandMigrationStatus, formatter: &For
     );
 }
 
+#[cfg(test)]
 fn backfill_progress_line(job: &BackfillJob) -> String {
     format!(
         "[{}] listed {} \u{b7} enqueued {} \u{b7} pulled {} \u{b7} skipped {} \u{b7} failed {} \u{b7} {} \u{b7} updated {}",
@@ -1119,6 +1184,7 @@ fn backfill_progress_line(job: &BackfillJob) -> String {
     )
 }
 
+#[cfg(test)]
 fn render_backfill(bucket: &str, job: Option<&BackfillJob>, formatter: &Formatter) {
     if formatter.is_json() {
         return;

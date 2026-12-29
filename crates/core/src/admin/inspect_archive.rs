@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 use crate::{Error, Result};
 
 pub const INSPECT_ARCHIVE_CAPABILITY: &str = "admin.diagnostics.inspect-archive";
-pub const INSPECT_ARCHIVE_ROUTE: &str = "/rustfs/admin/v4/inspect/archive";
+pub const INSPECT_ARCHIVE_ROUTE: &str = "/rustfs/admin/v5/inspectionArchives";
 pub const INSPECT_ARCHIVE_CONTENT_TYPE: &str = "application/vnd.rustfs.inspect-archive.v1";
 pub const INSPECT_ARCHIVE_ENCRYPTION: &str = "RSA-OAEP-SHA256+AES-256-GCM-CHUNKED";
 pub const INSPECT_ARCHIVE_COMPLETION: &str = "authenticated-final-record-required";

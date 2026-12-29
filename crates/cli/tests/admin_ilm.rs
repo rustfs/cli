@@ -11,10 +11,19 @@ use admin_support::{
 use serde_json::Value;
 
 const MANUAL_TRANSITION_RESPONSE: &str = r#"{
-  "state":"completed",
+  "status":"completed",
   "mode":"enqueue_only",
-  "job_id":null,
-  "status_endpoint":null,
+  "job_id":"11111111-1111-4111-8111-111111111111",
+  "status_endpoint":"/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111",
+  "cancel_endpoint":"/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111:cancel",
+  "cancel_requested":false,
+  "bucket":"photos",
+  "prefix":"logs/",
+  "tier":"COLDTIER",
+  "dry_run":true,
+  "created_at_unix_nanos":100,
+  "updated_at_unix_nanos":300,
+  "completed_at_unix_nanos":300,
   "report":{
     "bucket":"photos",
     "prefix":"logs/",
@@ -37,14 +46,34 @@ const MANUAL_TRANSITION_RESPONSE: &str = r#"{
     "skipped_queue_timeout":0,
     "truncated_by_limit":false,
     "truncated_by_duration":true
-  }
+  },
+  "queue_snapshot":{
+    "queue_capacity":1000,
+    "queued":0,
+    "active":0,
+    "workers":4,
+    "queue_full":0,
+    "queue_send_timeout":0,
+    "compensation_pending":0,
+    "compensation_running":0
+  },
+  "failure_reason":null
 }"#;
 
 const MANUAL_TRANSITION_CONTROL_RESPONSE: &str = r#"{
-  "state":"completed\nspoofed",
-  "mode":"enqueue_only",
-  "job_id":null,
-  "status_endpoint":null,
+  "status":"completed",
+  "mode":"enqueue_only\nspoofed",
+  "job_id":"11111111-1111-4111-8111-111111111111",
+  "status_endpoint":"/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111",
+  "cancel_endpoint":"/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111:cancel",
+  "cancel_requested":false,
+  "bucket":"photos",
+  "prefix":"",
+  "tier":null,
+  "dry_run":true,
+  "created_at_unix_nanos":100,
+  "updated_at_unix_nanos":300,
+  "completed_at_unix_nanos":300,
   "report":{
     "bucket":"photos",
     "prefix":"logs/\nnext",
@@ -67,14 +96,34 @@ const MANUAL_TRANSITION_CONTROL_RESPONSE: &str = r#"{
     "skipped_queue_timeout":0,
     "truncated_by_limit":false,
     "truncated_by_duration":false
-  }
+  },
+  "queue_snapshot":{
+    "queue_capacity":1000,
+    "queued":0,
+    "active":0,
+    "workers":4,
+    "queue_full":0,
+    "queue_send_timeout":0,
+    "compensation_pending":0,
+    "compensation_running":0
+  },
+  "failure_reason":null
 }"#;
 
 const MANUAL_TRANSITION_LEGACY_RESPONSE: &str = r#"{
-  "state":"completed",
+  "status":"completed",
   "mode":"enqueue_only",
-  "job_id":null,
-  "status_endpoint":null,
+  "job_id":"11111111-1111-4111-8111-111111111111",
+  "status_endpoint":"/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111",
+  "cancel_endpoint":"/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111:cancel",
+  "cancel_requested":false,
+  "bucket":"photos",
+  "prefix":"",
+  "tier":null,
+  "dry_run":true,
+  "created_at_unix_nanos":100,
+  "updated_at_unix_nanos":300,
+  "completed_at_unix_nanos":300,
   "report":{
     "bucket":"photos",
     "prefix":"logs/",
@@ -95,46 +144,66 @@ const MANUAL_TRANSITION_LEGACY_RESPONSE: &str = r#"{
     "skipped_queue_closed":0,
     "skipped_queue_timeout":0,
     "truncated_by_limit":false
-  }
+  },
+  "queue_snapshot":{
+    "queue_capacity":1000,
+    "queued":0,
+    "active":0,
+    "workers":4,
+    "queue_full":0,
+    "queue_send_timeout":0,
+    "compensation_pending":0,
+    "compensation_running":0
+  },
+  "failure_reason":null
 }"#;
 
-const MANUAL_TRANSITION_ASYNC_RESPONSE: &str = r#"{
-  "state":"accepted",
-  "mode":"durable_job",
-  "job_id":"11111111-1111-4111-8111-111111111111",
-  "status_endpoint":"/rustfs/admin/v3/ilm/transition/jobs/11111111-1111-4111-8111-111111111111",
-  "cancel_endpoint":"/rustfs/admin/v3/ilm/transition/jobs/11111111-1111-4111-8111-111111111111",
-  "report":{
-    "bucket":"photos",
-    "prefix":"logs/",
-    "tier":"COLDTIER",
-    "dry_run":false,
-    "lifecycle_config_found":true,
-    "scanned":0,
-    "eligible":0,
-    "enqueued":0,
-    "dry_run_eligible":0,
-    "skipped_not_transition":0,
-    "skipped_tier":0,
-    "skipped_delete_marker":0,
-    "skipped_directory":0,
-    "skipped_replication":0,
-    "skipped_already_transitioned":0,
-    "skipped_already_in_flight":0,
-    "skipped_queue_full":0,
-    "skipped_queue_closed":0,
-    "skipped_queue_timeout":0,
-    "truncated_by_limit":false,
-    "truncated_by_duration":false
-  }
-}"#;
+const JOB: &str =
+    r#"{"name":"transitionJobs/11111111-1111-4111-8111-111111111111","etag":"\"job-revision\""}"#;
+const JOB_PATH: &str = "/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111";
+
+fn assert_detail(request: admin_support::CapturedAdminRequest) {
+    assert_eq!(request.method, "GET");
+    assert_eq!(request.target, format!("{JOB_PATH}?view=DETAIL"));
+    assert!(request.body.is_empty());
+}
+
+fn assert_start(request: admin_support::CapturedAdminRequest, dry_run: bool) {
+    assert_eq!(request.method, "POST");
+    let id = request
+        .target
+        .strip_prefix("/rustfs/admin/v5/transitionJobs?requestId=")
+        .unwrap();
+    assert_eq!(id.len(), 36);
+    let mut body = serde_json::json!({"bucket":"photos","prefix":"logs/","tier":"COLDTIER","mode":"ASYNC","dryRun":dry_run,"maxObjects":if dry_run{25}else{10000}});
+    if dry_run {
+        body["maxDurationSeconds"] = serde_json::json!(30)
+    }
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request.body).unwrap(),
+        body
+    );
+}
+
+fn assert_cancel(receiver: &std::sync::mpsc::Receiver<admin_support::CapturedAdminRequest>) {
+    let get = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(get.method, "GET");
+    assert_eq!(get.target, JOB_PATH);
+    let cancel = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(cancel.method, "POST");
+    assert_eq!(cancel.target, format!("{JOB_PATH}:cancel"));
+    let body: Value = serde_json::from_slice(&cancel.body).unwrap();
+    assert_eq!(body["etag"], "\"job-revision\"");
+    assert_eq!(body["requestId"].as_str().unwrap().len(), 36);
+    assert_detail(receiver.recv_timeout(Duration::from_secs(5)).unwrap());
+}
 
 const MANUAL_TRANSITION_JOB_RUNNING_RESPONSE: &str = r#"{
   "status":"running",
   "mode":"durable_job",
   "job_id":"11111111-1111-4111-8111-111111111111",
-  "status_endpoint":"/rustfs/admin/v3/ilm/transition/jobs/11111111-1111-4111-8111-111111111111",
-  "cancel_endpoint":"/rustfs/admin/v3/ilm/transition/jobs/11111111-1111-4111-8111-111111111111",
+  "status_endpoint":"/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111",
+  "cancel_endpoint":"/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111:cancel",
   "cancel_requested":false,
   "bucket":"photos",
   "prefix":"logs/",
@@ -185,8 +254,8 @@ const MANUAL_TRANSITION_JOB_COMPLETED_RESPONSE: &str = r#"{
   "status":"completed",
   "mode":"durable_job",
   "job_id":"11111111-1111-4111-8111-111111111111",
-  "status_endpoint":"/rustfs/admin/v3/ilm/transition/jobs/11111111-1111-4111-8111-111111111111",
-  "cancel_endpoint":"/rustfs/admin/v3/ilm/transition/jobs/11111111-1111-4111-8111-111111111111",
+  "status_endpoint":"/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111",
+  "cancel_endpoint":"/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111:cancel",
   "cancel_requested":false,
   "bucket":"photos",
   "prefix":"logs/",
@@ -238,8 +307,8 @@ const MANUAL_TRANSITION_JOB_CANCELLED_RESPONSE: &str = r#"{
   "status":"cancelled",
   "mode":"durable_job",
   "job_id":"11111111-1111-4111-8111-111111111111",
-  "status_endpoint":"/rustfs/admin/v3/ilm/transition/jobs/11111111-1111-4111-8111-111111111111",
-  "cancel_endpoint":"/rustfs/admin/v3/ilm/transition/jobs/11111111-1111-4111-8111-111111111111",
+  "status_endpoint":"/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111",
+  "cancel_endpoint":"/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111:cancel",
   "cancel_requested":true,
   "bucket":"photos",
   "prefix":"logs/\nspoof",
@@ -290,11 +359,10 @@ const MANUAL_TRANSITION_JOB_CANCELLED_RESPONSE: &str = r#"{
 #[test]
 fn ilm_transition_run_json_calls_manual_transition_endpoint() {
     let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_response_test_server(
-        "200 OK",
-        "application/json",
-        MANUAL_TRANSITION_RESPONSE.to_string(),
-    );
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("202 Accepted", JOB),
+        ("200 OK", MANUAL_TRANSITION_RESPONSE),
+    ]);
 
     let output = Command::new(rc_binary())
         .args([
@@ -317,6 +385,7 @@ fn ilm_transition_run_json_calls_manual_transition_endpoint() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -332,35 +401,27 @@ fn ilm_transition_run_json_calls_manual_transition_endpoint() {
     assert_eq!(value["data"]["report"]["dry_run_eligible"], 2);
     assert_eq!(value["data"]["report"]["skipped_already_transitioned"], 1);
 
-    let request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured admin request");
-    assert_eq!(request.method, "POST");
-    assert_eq!(
-        request.target,
-        "/rustfs/admin/v3/ilm/transition/run?bucket=photos&prefix=logs%2F&dryRun=true&maxObjects=25&maxDurationSeconds=30&tier=COLDTIER"
-    );
-    assert!(request.body.is_empty());
+    assert_start(receiver.recv().unwrap(), true);
+    assert_detail(receiver.recv().unwrap());
     handle.join().expect("admin test server finished");
 }
 
 #[test]
 fn ilm_transition_run_human_output_exposes_counts_without_keys() {
     let config_dir = tempfile::tempdir().expect("create config dir");
-    let response = MANUAL_TRANSITION_RESPONSE
-        .replace(
-            "\"state\":\"completed\"",
-            "\"state\":\"completed\\u001b[31m\"",
-        )
-        .replace(
-            "\"mode\":\"enqueue_only\"",
-            "\"mode\":\"enqueue_only\\u001b[31m\"",
-        )
-        .replace("\"prefix\":\"logs/\"", "\"prefix\":\"logs/\\u001b[31m\"")
-        .replace("\"tier\":\"COLDTIER\"", "\"tier\":\"COLDTIER\\u001b[31m\"");
+    let mut response: Value = serde_json::from_str(MANUAL_TRANSITION_RESPONSE).unwrap();
+    response["tier"] = Value::Null;
+    response["mode"] = serde_json::json!("enqueue_only\u{1b}[31m");
+    response["report"]["prefix"] = serde_json::json!("logs/\u{1b}[31m");
     let (endpoint, _receiver, handle) =
-        start_admin_response_test_server("200 OK", "application/json", response);
-
+        admin_support::start_admin_binary_sequence_test_server(vec![
+            ("202 Accepted", "application/json", JOB.as_bytes().to_vec()),
+            (
+                "200 OK",
+                "application/json",
+                response.to_string().into_bytes(),
+            ),
+        ]);
     let output = Command::new(rc_binary())
         .args([
             "admin",
@@ -375,6 +436,7 @@ fn ilm_transition_run_human_output_exposes_counts_without_keys() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -397,11 +459,10 @@ fn ilm_transition_run_human_output_exposes_counts_without_keys() {
 #[test]
 fn ilm_transition_run_human_output_sanitizes_server_text() {
     let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, _receiver, handle) = start_admin_response_test_server(
-        "200 OK",
-        "application/json",
-        MANUAL_TRANSITION_CONTROL_RESPONSE.to_string(),
-    );
+    let (endpoint, _receiver, handle) = start_admin_sequence_test_server(vec![
+        ("202 Accepted", JOB),
+        ("200 OK", MANUAL_TRANSITION_CONTROL_RESPONSE),
+    ]);
 
     let output = Command::new(rc_binary())
         .args([
@@ -415,6 +476,7 @@ fn ilm_transition_run_human_output_sanitizes_server_text() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -425,7 +487,7 @@ fn ilm_transition_run_human_output_sanitizes_server_text() {
     );
     let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
     assert!(
-        stdout.contains("State:          completed\\nspoofed"),
+        stdout.contains("Mode:           enqueue_only\\nspoofed"),
         "stdout: {stdout}"
     );
     assert!(
@@ -442,11 +504,10 @@ fn ilm_transition_run_human_output_sanitizes_server_text() {
 #[test]
 fn ilm_transition_run_accepts_legacy_response_without_duration_flag() {
     let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, _receiver, handle) = start_admin_response_test_server(
-        "200 OK",
-        "application/json",
-        MANUAL_TRANSITION_LEGACY_RESPONSE.to_string(),
-    );
+    let (endpoint, _receiver, handle) = start_admin_sequence_test_server(vec![
+        ("202 Accepted", JOB),
+        ("200 OK", MANUAL_TRANSITION_LEGACY_RESPONSE),
+    ]);
 
     let output = Command::new(rc_binary())
         .args([
@@ -460,6 +521,7 @@ fn ilm_transition_run_accepts_legacy_response_without_duration_flag() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -477,11 +539,10 @@ fn ilm_transition_run_accepts_legacy_response_without_duration_flag() {
 #[test]
 fn ilm_transition_run_async_json_exposes_job_endpoints() {
     let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_response_test_server(
-        "202 Accepted",
-        "application/json",
-        MANUAL_TRANSITION_ASYNC_RESPONSE.to_string(),
-    );
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("202 Accepted", JOB),
+        ("200 OK", MANUAL_TRANSITION_JOB_RUNNING_RESPONSE),
+    ]);
 
     let output = Command::new(rc_binary())
         .args([
@@ -500,6 +561,7 @@ fn ilm_transition_run_async_json_exposes_job_endpoints() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -517,18 +579,16 @@ fn ilm_transition_run_async_json_exposes_job_endpoints() {
         "11111111-1111-4111-8111-111111111111"
     );
     assert_eq!(
+        value["data"]["status_endpoint"],
+        format!("{JOB_PATH}?view=DETAIL")
+    );
+    assert_eq!(
         value["data"]["cancel_endpoint"],
-        "/rustfs/admin/v3/ilm/transition/jobs/11111111-1111-4111-8111-111111111111"
+        "/rustfs/admin/v5/transitionJobs/11111111-1111-4111-8111-111111111111:cancel"
     );
 
-    let request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured admin request");
-    assert_eq!(request.method, "POST");
-    assert_eq!(
-        request.target,
-        "/rustfs/admin/v3/ilm/transition/run?bucket=photos&prefix=logs%2F&dryRun=false&maxObjects=10000&tier=COLDTIER&async=true"
-    );
+    assert_start(receiver.recv().unwrap(), false);
+    assert_detail(receiver.recv().unwrap());
     handle.join().expect("admin test server finished");
 }
 
@@ -553,6 +613,7 @@ fn ilm_transition_status_json_calls_job_endpoint() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -567,26 +628,18 @@ fn ilm_transition_status_json_calls_job_endpoint() {
     assert_eq!(value["data"]["status"], "running");
     assert_eq!(value["data"]["queue_snapshot"]["queued"], 1);
 
-    let request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured admin request");
-    assert_eq!(request.method, "GET");
-    assert_eq!(
-        request.target,
-        "/rustfs/admin/v3/ilm/transition/jobs/11111111-1111-4111-8111-111111111111"
-    );
-    assert!(request.body.is_empty());
+    assert_detail(receiver.recv().unwrap());
     handle.join().expect("admin test server finished");
 }
 
 #[test]
 fn ilm_transition_cancel_human_sanitizes_job_text() {
     let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_response_test_server(
-        "200 OK",
-        "application/json",
-        MANUAL_TRANSITION_JOB_CANCELLED_RESPONSE.to_string(),
-    );
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("200 OK", JOB),
+        ("200 OK", JOB),
+        ("200 OK", MANUAL_TRANSITION_JOB_CANCELLED_RESPONSE),
+    ]);
 
     let output = Command::new(rc_binary())
         .args([
@@ -599,6 +652,7 @@ fn ilm_transition_cancel_human_sanitizes_job_text() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -626,14 +680,7 @@ fn ilm_transition_cancel_human_sanitizes_job_text() {
         "stdout: {stdout}"
     );
 
-    let request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured admin request");
-    assert_eq!(request.method, "DELETE");
-    assert_eq!(
-        request.target,
-        "/rustfs/admin/v3/ilm/transition/jobs/11111111-1111-4111-8111-111111111111"
-    );
+    assert_cancel(&receiver);
     handle.join().expect("admin test server finished");
 }
 
@@ -661,6 +708,7 @@ fn ilm_transition_wait_polls_until_terminal_state() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -709,6 +757,7 @@ fn ilm_transition_wait_times_out_before_terminal_state() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -746,8 +795,11 @@ fn ilm_transition_wait_times_out_before_terminal_state() {
 fn ilm_transition_async_job_commands_follow_backend_contract() {
     let config_dir = tempfile::tempdir().expect("create config dir");
     let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
-        ("202 Accepted", MANUAL_TRANSITION_ASYNC_RESPONSE),
+        ("202 Accepted", JOB),
         ("200 OK", MANUAL_TRANSITION_JOB_RUNNING_RESPONSE),
+        ("200 OK", MANUAL_TRANSITION_JOB_RUNNING_RESPONSE),
+        ("200 OK", JOB),
+        ("200 OK", JOB),
         ("200 OK", MANUAL_TRANSITION_JOB_CANCELLED_RESPONSE),
         ("200 OK", MANUAL_TRANSITION_JOB_COMPLETED_RESPONSE),
     ]);
@@ -770,6 +822,7 @@ fn ilm_transition_async_job_commands_follow_backend_contract() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run async transition command");
     assert!(
@@ -794,6 +847,7 @@ fn ilm_transition_async_job_commands_follow_backend_contract() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run transition status command");
     assert!(
@@ -818,6 +872,7 @@ fn ilm_transition_async_job_commands_follow_backend_contract() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run transition cancel command");
     assert!(
@@ -846,6 +901,7 @@ fn ilm_transition_async_job_commands_follow_backend_contract() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run transition wait command");
     assert!(
@@ -858,32 +914,11 @@ fn ilm_transition_async_job_commands_follow_backend_contract() {
     assert_eq!(wait_value["type"], "manual_transition_job_wait");
     assert_eq!(wait_value["data"]["status"], "completed");
 
-    let expected_job_endpoint =
-        "/rustfs/admin/v3/ilm/transition/jobs/11111111-1111-4111-8111-111111111111";
-    let run_request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured async run request");
-    let status_request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured status request");
-    let cancel_request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured cancel request");
-    let wait_request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured wait request");
-
-    assert_eq!(run_request.method, "POST");
-    assert_eq!(
-        run_request.target,
-        "/rustfs/admin/v3/ilm/transition/run?bucket=photos&prefix=logs%2F&dryRun=false&maxObjects=10000&tier=COLDTIER&async=true"
-    );
-    assert_eq!(status_request.method, "GET");
-    assert_eq!(status_request.target, expected_job_endpoint);
-    assert_eq!(cancel_request.method, "DELETE");
-    assert_eq!(cancel_request.target, expected_job_endpoint);
-    assert_eq!(wait_request.method, "GET");
-    assert_eq!(wait_request.target, expected_job_endpoint);
+    assert_start(receiver.recv().unwrap(), false);
+    assert_detail(receiver.recv().unwrap());
+    assert_detail(receiver.recv().unwrap());
+    assert_cancel(&receiver);
+    assert_detail(receiver.recv().unwrap());
     handle.join().expect("admin test server finished");
 }
 
@@ -914,6 +949,7 @@ fn ilm_transition_job_errors_preserve_exit_classes() {
             ])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 
@@ -931,24 +967,31 @@ const TIER_MUTATION_ID: &str = "ea11f9c5-a96d-41ed-aca2-f3860dfb8e48";
 
 #[test]
 fn tier_mutation_commands_use_the_escaped_tier_and_exact_id_and_preserve_status() {
-    for (command, by_id, method, status, state) in [
-        ("status", false, "GET", "200 OK", "scanning"),
-        ("status", true, "GET", "200 OK", "timed_out"),
-        ("cancel", true, "DELETE", "202 Accepted", "cancelling"),
-        ("cancel", true, "DELETE", "200 OK", "cancelled"),
+    for (command, by_id, state) in [
+        ("status", false, "RUNNING"),
+        ("status", true, "FAILED"),
+        ("cancel", true, "CANCELLING"),
+        ("cancel", true, "CANCELLED"),
     ] {
-        let config = tempfile::tempdir().expect("create config dir");
-        let tier = "COLD+A/B";
-        let payload = serde_json::json!({
-            "mutationId": TIER_MUTATION_ID,
-            "tier": tier,
-            "kind": "remove",
-            "state": state,
-            "progressSeq": 8,
-            "idleMillis": 709,
-        });
+        let config = tempfile::tempdir().unwrap();
+        let tier = "COLD+ARCHIVE";
+        let name = format!("tiers/COLD%2BARCHIVE/mutations/{TIER_MUTATION_ID}");
+        let payload =
+            serde_json::json!({"name":name,"etag":"\"tier-revision\"","progress":{"state":state}});
+        let mut replies = vec![(
+            "200 OK",
+            "application/json",
+            payload.to_string().into_bytes(),
+        )];
+        if command == "cancel" {
+            replies.push((
+                "200 OK",
+                "application/json",
+                payload.to_string().into_bytes(),
+            ));
+        }
         let (endpoint, receiver, handle) =
-            start_admin_response_test_server(status, "application/json", payload.to_string());
+            admin_support::start_admin_binary_sequence_test_server(replies);
         let mut args = vec!["--json", "ilm", "tier", command, tier, "local"];
         if by_id {
             args.extend(["--mutation-id", TIER_MUTATION_ID]);
@@ -957,6 +1000,7 @@ fn tier_mutation_commands_use_the_escaped_tier_and_exact_id_and_preserve_status(
             .args(args)
             .env("RC_CONFIG_DIR", config.path())
             .env("RC_HOST_local", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_local", &endpoint)
             .output()
             .expect("run tier mutation command");
         assert_eq!(
@@ -970,17 +1014,23 @@ fn tier_mutation_commands_use_the_escaped_tier_and_exact_id_and_preserve_status(
         let request = receiver
             .recv_timeout(Duration::from_secs(5))
             .expect("capture tier mutation request");
-        let suffix = if by_id {
-            format!("mutations/{TIER_MUTATION_ID}")
+        let expected = if by_id {
+            name.clone()
         } else {
-            "mutation".to_string()
+            "tiers/COLD%2BARCHIVE/latestMutation".to_owned()
         };
-        assert_eq!(request.method, method);
-        assert_eq!(
-            request.target,
-            format!("/rustfs/admin/v3/tier/COLD%2BA%2FB/{suffix}")
-        );
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, format!("/rustfs/admin/v5/{expected}"));
         assert!(request.body.is_empty());
+        if command == "cancel" {
+            let post = receiver.recv().unwrap();
+            assert_eq!(post.method, "POST");
+            assert_eq!(post.target, format!("/rustfs/admin/v5/{name}:cancel"));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&post.body).unwrap()["etag"],
+                "\"tier-revision\""
+            );
+        }
         handle.join().expect("finish mock server");
     }
 }
@@ -1017,11 +1067,13 @@ fn tier_mutation_commands_reject_bad_ids_before_resolving_the_alias() {
 #[test]
 fn tier_cancel_propagates_commit_conflict_without_selecting_another_id() {
     let config = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_response_test_server(
-        "409 Conflict",
-        "application/xml",
-        "<Error><Code>TierMutationNotCancelable</Code><Message>tier mutation committed</Message></Error>".to_string(),
-    );
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        (
+            "200 OK",
+            r#"{"name":"tiers/COLD/mutations/ea11f9c5-a96d-41ed-aca2-f3860dfb8e48","etag":"\"tier-revision\""}"#,
+        ),
+        ("409 Conflict", "{}"),
+    ]);
     let output = Command::new(rc_binary())
         .args([
             "ilm",
@@ -1034,18 +1086,22 @@ fn tier_cancel_propagates_commit_conflict_without_selecting_another_id() {
         ])
         .env("RC_CONFIG_DIR", config.path())
         .env("RC_HOST_local", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_local", &endpoint)
         .output()
         .expect("run tier cancel");
     assert_eq!(output.status.code(), Some(6));
     let request = receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("capture cancel request");
-    assert_eq!(request.method, "DELETE");
+    assert_eq!(request.method, "GET");
     assert_eq!(
         request.target,
-        format!("/rustfs/admin/v3/tier/COLD/mutations/{TIER_MUTATION_ID}")
+        format!("/rustfs/admin/v5/tiers/COLD/mutations/{TIER_MUTATION_ID}")
     );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("tier mutation committed"));
+    let cancel = receiver.recv().unwrap();
+    assert_eq!(cancel.method, "POST");
+    assert_eq!(cancel.target, format!("{}:cancel", request.target));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("conflict"));
     handle.join().expect("finish mock server");
 }
 
@@ -1061,7 +1117,7 @@ fn tier_status_propagates_not_found_and_rejects_mismatched_receipts() {
         (
             "200 OK",
             "application/json",
-            r#"{"mutationId":"ea11f9c5-a96d-41ed-aca2-f3860dfb8e49","tier":"COLD","kind":"remove","state":"timed_out","progressSeq":8,"idleMillis":900000}"#,
+            r#"{"name":"tiers/COLD/mutations/ea11f9c5-a96d-41ed-aca2-f3860dfb8e49","etag":"\"wrong\""}"#,
             1,
         ),
     ] {
@@ -1080,6 +1136,7 @@ fn tier_status_propagates_not_found_and_rejects_mismatched_receipts() {
             ])
             .env("RC_CONFIG_DIR", config.path())
             .env("RC_HOST_local", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_local", &endpoint)
             .output()
             .expect("run tier status");
         assert_eq!(
@@ -1094,9 +1151,149 @@ fn tier_status_propagates_not_found_and_rejects_mismatched_receipts() {
         assert_eq!(request.method, "GET");
         assert_eq!(
             request.target,
-            format!("/rustfs/admin/v3/tier/COLD/mutations/{TIER_MUTATION_ID}")
+            format!("/rustfs/admin/v5/tiers/COLD/mutations/{TIER_MUTATION_ID}")
         );
         assert!(output.stdout.is_empty());
         handle.join().expect("finish mock server");
+    }
+}
+
+#[test]
+fn tier_info_accepts_directory_names_and_decimal_inventory() {
+    let config = tempfile::tempdir().unwrap();
+    let replies = [
+        serde_json::json!({"tiers":[{"name":"COLD","provider":"s3","endpoint":"https://s3.example.org","bucket":"archive","etag":"\"v1\""}]}),
+        serde_json::json!({"name":"tierStats","entries":[{"prefix":"COLD","objects":"19","sizeBytes":"330"}],"sampleTime":"2026-02-01T00:00:00Z"}),
+    ];
+    let (endpoint, rx, handle) = admin_support::start_admin_binary_sequence_test_server(
+        replies
+            .into_iter()
+            .map(|r| ("200 OK", "application/json", r.to_string().into_bytes()))
+            .collect(),
+    );
+    let output = Command::new(rc_binary())
+        .args(["--json", "ilm", "tier", "info", "COLD", "local"])
+        .env("RC_CONFIG_DIR", config.path())
+        .env("RC_HOST_local", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_local", &endpoint)
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(view["config"]["s3"]["bucket"], "archive");
+    assert_eq!(
+        view["stats"]["inventory"],
+        serde_json::json!({"totalSize":330,"numObjects":19})
+    );
+    assert_eq!(
+        view["stats"]["inventoryStatus"]["updatedAt"],
+        "2026-02-01T00:00:00Z"
+    );
+    for path in ["tiers?view=WITH_STATS", "tierStats?tier=COLD"] {
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap().target,
+            format!("/rustfs/admin/v5/{path}")
+        );
+    }
+    handle.join().unwrap();
+}
+
+#[test]
+fn tier_writes_bind_request_id_and_target_without_replaying() {
+    for (action, wrong) in [
+        ("add", false),
+        ("edit", false),
+        ("remove", false),
+        ("edit", true),
+        ("remove", true),
+    ] {
+        let config = tempfile::tempdir().unwrap();
+        let (endpoint, rx) = admin_support::start_routed_test_server(move |req| {
+            let body = match req.method.as_str() {
+                "GET" => {
+                    serde_json::json!({"tiers":[{"name":"COLD","provider":"s3","etag":"\"prior\""}]})
+                }
+                "DELETE" => {
+                    let id = if wrong {
+                        "other"
+                    } else {
+                        req.target.split("requestId=").nth(1).unwrap_or_default()
+                    };
+                    serde_json::json!({"name":format!("operations/tier-change-{id}"),"metadata":{"state":"SUCCEEDED","target":"tiers"},"done":true,"response":{}})
+                }
+                _ => {
+                    serde_json::json!({"name":if wrong{"tiers/OTHER"}else{"tiers/COLD"},"state":"ACTIVE","credentialsConfigured":true,"etag":"\"new\""})
+                }
+            };
+            ("200 OK", body.to_string())
+        });
+        let mut args = vec!["--json", "ilm", "tier", action];
+        if action == "add" {
+            args.push("s3");
+        }
+        args.extend(["COLD", "local"]);
+        if action == "add" {
+            args.extend([
+                "--endpoint",
+                "https://s3.example.org",
+                "--bucket",
+                "archive",
+            ]);
+        }
+        if action != "remove" {
+            args.extend([
+                "--access-key",
+                "test-access",
+                "--secret-key",
+                "fixture-secret",
+            ]);
+        }
+        let out = Command::new(rc_binary())
+            .args(args)
+            .env("RC_CONFIG_DIR", config.path())
+            .env("RC_HOST_local", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_local", &endpoint)
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .output()
+            .unwrap();
+        let calls = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(calls.len(), if action == "add" { 1 } else { 2 }, "{action}");
+        if action != "add" {
+            assert_eq!(calls[0].target, "/rustfs/admin/v5/tiers?view=WITH_STATS");
+        }
+        let req = calls.last().unwrap();
+        let (method, path) = match action {
+            "add" => ("POST", "tiers?tierId=COLD"),
+            "edit" => ("PATCH", "tiers/COLD?updateMask=credentials"),
+            _ => ("DELETE", "tiers/COLD?etag=%22prior%22"),
+        };
+        assert_eq!(req.method, method);
+        let id = req
+            .target
+            .strip_prefix(&format!("/rustfs/admin/v5/{path}&requestId="))
+            .unwrap();
+        rc_core::admin::recovery::validate_recovery_uuid(id).unwrap();
+        assert_eq!(&id[14..15], "4");
+        if action == "edit" {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["etag"], "\"prior\"");
+            assert_eq!(body["name"], "tiers/COLD");
+        }
+        assert_eq!(
+            out.status.success(),
+            !wrong,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if wrong {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("outcome is unknown"));
+        }
     }
 }

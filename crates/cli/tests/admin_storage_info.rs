@@ -20,13 +20,12 @@ const STORAGE_RESPONSE: &str = r#"{
     ],
     "backend":{"BackendType":"Erasure","OnlineDisks":{"set-1":1},"OfflineDisks":{"set-1":1},"StandardSCParity":1,"TotalSets":[1],"DrivesPerSet":[2]}
   },
-  "admin_discovery":{"runtimeCapabilities":"/rustfs/admin/v4/runtime/capabilities"}
+  "admin_discovery":{"runtimeCapabilities":"/rustfs/admin/v5/runtimeCapabilities"}
 }"#;
-const CAPABILITY_INFO_RESPONSE: &str = r#"{"info":{"mode":"distributed","servers":[{"endpoint":"http://node1:9000","state":"online","version":"1.0.0-beta.10","drives":[]}]}}"#;
-const UNKNOWN_CAPABILITY_INFO_RESPONSE: &str = r#"{"info":{"mode":"distributed","servers":[{"endpoint":"http://node1:9000","state":"online","version":"1.0.0-beta.11","drives":[]}]}}"#;
-const RUNTIME_CAPABILITIES_RESPONSE: &str = r#"{"summary":{"observability":{"state":"supported"},"userspace_profiling":{"state":"disabled"},"memory_sampling":{"state":"unsupported"},"platform":{"state":"supported"},"topology":{"state":"supported"},"cluster_snapshot":{"state":"supported"}},"cluster_snapshot_path":"/rustfs/admin/v4/cluster/snapshot","cluster_snapshot_summary":{"state":"supported"},"observability":{},"workload_admission":{},"topology":null,"topology_status":{"state":"supported"}}"#;
-const EXTENSIONS_RESPONSE: &str = r#"{"extensions":[],"runtime_capabilities":{},"cluster_snapshot":{},"external_plugin_flow":{}}"#;
-const SNAPSHOT_RESPONSE: &str = r#"{"snapshot":{"summary":{"runtime":{"state":"supported"},"topology":{"state":"supported"},"membership":{"state":"supported"},"peer_health":{"state":"supported"},"rpc_boundary":{"state":"supported"},"observability":{"state":"supported"},"workload_admission":{"state":"supported"},"actionable_pressure":{"state":"supported"}},"runtime_capabilities_path":"/rustfs/admin/v4/runtime/capabilities","extensions_catalog_path":"/rustfs/admin/v4/extensions/catalog"}}"#;
+const CAPABILITY_INFO_RESPONSE: &str =
+    r#"{"name":"apiCapabilities","apiVersion":"v5","methods":["GetStorage"]}"#;
+const UNKNOWN_CAPABILITY_INFO_RESPONSE: &str =
+    r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[]}"#;
 const STORAGE_METRICS_RESPONSE: &str = r#"{
   "info":{
     "disks":[
@@ -94,6 +93,7 @@ fn storage_info_json_is_typed_v3_output() {
         .args(["--json", "admin", "info", "storage", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -121,7 +121,7 @@ fn storage_info_json_is_typed_v3_output() {
     let request = receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
-    assert_eq!(request.target, "/rustfs/admin/v3/storageinfo");
+    assert_eq!(request.target, "/rustfs/admin/v5/storage?view=DETAIL");
     handle.join().expect("admin test server finished");
 }
 
@@ -137,6 +137,7 @@ fn storage_info_human_output_is_deterministic_and_marks_offline_disks() {
         .args(["admin", "info", "storage", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -169,6 +170,7 @@ fn storage_info_permission_denial_and_unsupported_have_distinct_exit_codes() {
             .args(["admin", "info", "storage", "myalias"])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 
@@ -189,6 +191,7 @@ fn storage_info_rejects_malformed_payload() {
         .args(["admin", "info", "storage", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -201,15 +204,13 @@ fn storage_metrics_json_is_capability_gated_and_labels_observations() {
     let config_dir = tempfile::tempdir().expect("create config dir");
     let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
         ("200 OK", CAPABILITY_INFO_RESPONSE),
-        ("200 OK", RUNTIME_CAPABILITIES_RESPONSE),
-        ("200 OK", EXTENSIONS_RESPONSE),
-        ("200 OK", SNAPSHOT_RESPONSE),
         ("200 OK", STORAGE_METRICS_RESPONSE),
     ]);
     let output = Command::new(rc_binary())
         .args(["--json", "admin", "info", "storage", "myalias", "--metrics"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -239,7 +240,7 @@ fn storage_metrics_json_is_capability_gated_and_labels_observations() {
     assert!(missing["operation_counters"].is_null());
     assert!(output_v3_validator().is_valid(&value));
 
-    let requests = (0..5)
+    let requests = (0..2)
         .map(|_| {
             receiver
                 .recv_timeout(Duration::from_secs(5))
@@ -252,11 +253,8 @@ fn storage_metrics_json_is_capability_gated_and_labels_observations() {
             .map(|request| request.target.as_str())
             .collect::<Vec<_>>(),
         vec![
-            "/rustfs/admin/v3/info",
-            "/rustfs/admin/v4/runtime/capabilities",
-            "/rustfs/admin/v4/extensions/catalog",
-            "/rustfs/admin/v4/cluster/snapshot",
-            "/rustfs/admin/v3/storageinfo",
+            "/rustfs/admin/v5/apiCapabilities",
+            "/rustfs/admin/v5/storage?view=DETAIL",
         ]
     );
     assert!(
@@ -272,15 +270,13 @@ fn storage_metrics_human_output_is_observed_and_explicitly_unavailable() {
     let config_dir = tempfile::tempdir().expect("create config dir");
     let (endpoint, _receiver, handle) = start_admin_sequence_test_server(vec![
         ("200 OK", CAPABILITY_INFO_RESPONSE),
-        ("200 OK", RUNTIME_CAPABILITIES_RESPONSE),
-        ("200 OK", EXTENSIONS_RESPONSE),
-        ("200 OK", SNAPSHOT_RESPONSE),
         ("200 OK", STORAGE_METRICS_RESPONSE),
     ]);
     let output = Command::new(rc_binary())
         .args(["admin", "info", "storage", "myalias", "--metrics"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -302,16 +298,13 @@ fn storage_metrics_human_output_is_observed_and_explicitly_unavailable() {
 #[test]
 fn storage_metrics_fail_closed_when_capability_is_unknown() {
     let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
-        ("200 OK", UNKNOWN_CAPABILITY_INFO_RESPONSE),
-        ("200 OK", RUNTIME_CAPABILITIES_RESPONSE),
-        ("200 OK", EXTENSIONS_RESPONSE),
-        ("200 OK", SNAPSHOT_RESPONSE),
-    ]);
+    let (endpoint, receiver, handle) =
+        start_admin_sequence_test_server(vec![("200 OK", UNKNOWN_CAPABILITY_INFO_RESPONSE)]);
     let output = Command::new(rc_binary())
         .args(["--json", "admin", "info", "storage", "myalias", "--metrics"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -322,7 +315,7 @@ fn storage_metrics_fail_closed_when_capability_is_unknown() {
         value["error"]["capability"],
         "admin.diagnostics.drive-observations"
     );
-    let requests = (0..4)
+    let requests = (0..1)
         .map(|_| {
             receiver
                 .recv_timeout(Duration::from_secs(5))
@@ -332,7 +325,7 @@ fn storage_metrics_fail_closed_when_capability_is_unknown() {
     assert!(
         requests
             .iter()
-            .all(|request| request.target != "/rustfs/admin/v3/storageinfo")
+            .all(|request| request.target != "/rustfs/admin/v5/storage?view=DETAIL")
     );
     handle.join().expect("admin test server finished");
 }

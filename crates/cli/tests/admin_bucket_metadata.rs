@@ -7,6 +7,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use admin_support::{rc_binary, rc_host_alias, start_admin_binary_sequence_test_server};
+use serde_json::json;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -14,11 +15,67 @@ fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in entries {
         writer
-            .start_file(*name, SimpleFileOptions::default())
+            .start_file(
+                *name,
+                SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .last_modified_time(zip::DateTime::default())
+                    .unix_permissions(0o600),
+            )
             .expect("start ZIP entry");
         writer.write_all(bytes).expect("write ZIP entry");
     }
     writer.finish().expect("finish ZIP").into_inner()
+}
+
+type Reply = (&'static str, &'static str, Vec<u8>);
+
+fn digest(bytes: &[u8]) -> String {
+    use tokio_rustls::rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256;
+    let hash = TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .unwrap()
+        .common
+        .hash_provider
+        .hash(bytes);
+    hash.as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn reply(value: serde_json::Value) -> Reply {
+    ("200 OK", "application/json", value.to_string().into_bytes())
+}
+
+fn completed(value: serde_json::Value) -> Reply {
+    reply(json!({"name":"operations/export-test","done":true,"response":value}))
+}
+
+fn export_replies(bytes: Vec<u8>) -> Vec<Reply> {
+    vec![
+        completed(
+            json!({"name":"artifacts/meta","mediaType":"application/zip","sizeBytes":bytes.len().to_string(),"sha256":digest(&bytes)}),
+        ),
+        ("200 OK", "application/zip", bytes),
+    ]
+}
+
+fn assert_export(receiver: &std::sync::mpsc::Receiver<admin_support::CapturedAdminRequest>) {
+    let request = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(request.method, "POST");
+    assert!(
+        request
+            .target
+            .starts_with("/rustfs/admin/v5/bucketMetadataExports?requestId=")
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+        json!({"buckets":["alpha"]})
+    );
+    let download = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(download.method, "GET");
+    assert_eq!(download.target, "/rustfs/admin/media/v5/artifacts/meta");
 }
 
 fn protected_archive(directory: &tempfile::TempDir, bytes: &[u8]) -> String {
@@ -38,6 +95,7 @@ fn run(args: &[&str], endpoint: &str, config_dir: &tempfile::TempDir) -> std::pr
         .args(args)
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", endpoint)
         .output()
         .expect("run rc command")
 }
@@ -66,10 +124,9 @@ fn export_is_selected_deterministic_atomic_and_v3() {
         ("alpha/quota.json", br#"{"quota":10}"#),
         ("alpha/policy.json", br#"{"Version":"2012-10-17"}"#),
     ]);
-    let (endpoint, receiver, handle) = start_admin_binary_sequence_test_server(vec![
-        ("200 OK", "application/zip", response.clone()),
-        ("200 OK", "application/zip", response),
-    ]);
+    let mut replies = export_replies(response.clone());
+    replies.extend(export_replies(response));
+    let (endpoint, receiver, handle) = start_admin_binary_sequence_test_server(replies);
     let first = config_dir.path().join("first.zip");
     let second = config_dir.path().join("second.zip");
 
@@ -116,16 +173,8 @@ fn export_is_selected_deterministic_atomic_and_v3() {
         std::fs::read(first).expect("first"),
         std::fs::read(second).expect("second")
     );
-    for _ in 0..2 {
-        let request = receiver
-            .recv_timeout(Duration::from_secs(5))
-            .expect("export request");
-        assert_eq!(request.method, "GET");
-        assert_eq!(
-            request.target,
-            "/rustfs/admin/v3/export-bucket-metadata?bucket=alpha"
-        );
-    }
+    assert_export(&receiver);
+    assert_export(&receiver);
     handle.join().expect("server finished");
 }
 
@@ -138,7 +187,7 @@ fn dry_run_reports_conflicts_without_mutation() {
     );
     let current = archive(&[("alpha/policy.json", b"old-policy")]);
     let (endpoint, receiver, handle) =
-        start_admin_binary_sequence_test_server(vec![("200 OK", "application/zip", current)]);
+        start_admin_binary_sequence_test_server(export_replies(current));
 
     let output = run(
         &[
@@ -149,6 +198,8 @@ fn dry_run_reports_conflicts_without_mutation() {
             "myalias",
             "--file",
             &source,
+            "--bucket",
+            "alpha",
             "--conflict",
             "overwrite",
             "--dry-run",
@@ -164,10 +215,7 @@ fn dry_run_reports_conflicts_without_mutation() {
     let value = assert_v3(&output.stdout);
     assert_eq!(value["data"]["operations"][0]["changed"], false);
     assert_eq!(value["data"]["operations"][0]["result"]["conflicts"], 1);
-    let request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("preflight export");
-    assert_eq!(request.method, "GET");
+    assert_export(&receiver);
     assert!(receiver.recv_timeout(Duration::from_millis(100)).is_err());
     handle.join().expect("server finished");
 }
@@ -178,15 +226,17 @@ fn confirmed_import_sends_one_bounded_zip_and_never_retries() {
     let source_bytes = archive(&[("alpha/policy.json", b"new-policy")]);
     let source = protected_archive(&config_dir, &source_bytes);
     let current = archive(&[("alpha/policy.json", b"old-policy")]);
-    let (endpoint, receiver, handle) = start_admin_binary_sequence_test_server(vec![
-        ("200 OK", "application/zip", current),
-        (
-            "500 Internal Server Error",
-            "application/json",
-            b"{}".to_vec(),
-        ),
-    ]);
-
+    let mut replies = export_replies(current);
+    for state in ["PENDING", "READY"] {
+        replies.push(reply(json!({"name":"uploads/meta","state":state,"sha256":digest(&source_bytes),"sizeBytes":source_bytes.len().to_string(),"purpose":"BUCKET_METADATA_IMPORT","target":"bucketMetadataImports"})));
+    }
+    replies.push(completed(json!({"failed":"0","planId":"plan-one"})));
+    replies.push((
+        "500 Internal Server Error",
+        "application/json",
+        b"{}".to_vec(),
+    ));
+    let (endpoint, receiver, handle) = start_admin_binary_sequence_test_server(replies);
     let output = run(
         &[
             "--json",
@@ -196,6 +246,8 @@ fn confirmed_import_sends_one_bounded_zip_and_never_retries() {
             "myalias",
             "--file",
             &source,
+            "--bucket",
+            "alpha",
             "--conflict",
             "overwrite",
             "--yes",
@@ -205,28 +257,51 @@ fn confirmed_import_sends_one_bounded_zip_and_never_retries() {
     );
     assert_eq!(output.status.code(), Some(3));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("partially applied"));
     let error = assert_v3(stderr.as_bytes());
     assert_eq!(error["error"]["type"], "network_error");
     assert_eq!(error["error"]["outcome"], "unknown_partial");
     assert_eq!(error["error"]["retryable"], false);
-    let preflight = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("preflight");
-    let mutation = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("mutation");
-    assert_eq!(preflight.method, "GET");
+    assert_export(&receiver);
+    let upload = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(upload.method, "POST");
+    assert!(
+        upload
+            .target
+            .starts_with("/rustfs/admin/v5/uploads?requestId=")
+    );
+    let binding: serde_json::Value = serde_json::from_slice(&upload.body).unwrap();
+    assert_eq!(binding["purpose"], "BUCKET_METADATA_IMPORT");
+    assert_eq!(binding["sha256"], digest(&source_bytes));
+    let mutation = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(mutation.method, "PUT");
-    assert_eq!(mutation.target, "/rustfs/admin/v3/import-bucket-metadata");
+    assert_eq!(mutation.target, "/rustfs/admin/media/v5/uploads/meta");
     assert!(
         mutation
             .headers
             .to_ascii_lowercase()
-            .contains("application/zip")
+            .contains("application/octet-stream")
     );
-    let imported = ZipArchive::new(Cursor::new(mutation.body)).expect("valid uploaded ZIP");
-    assert_eq!(imported.len(), 1);
+    assert_eq!(mutation.body, source_bytes);
+    assert_eq!(
+        ZipArchive::new(Cursor::new(mutation.body)).unwrap().len(),
+        1
+    );
+    for expected in [
+        json!({"validateOnly":true,"upload":"uploads/meta"}),
+        json!({"validateOnly":false,"upload":"uploads/meta","planId":"plan-one"}),
+    ] {
+        let request = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(request.method, "POST");
+        assert!(
+            request
+                .target
+                .starts_with("/rustfs/admin/v5/bucketMetadataImports?requestId=")
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+            expected
+        );
+    }
     assert!(receiver.recv_timeout(Duration::from_millis(200)).is_err());
     handle.join().expect("server finished");
 }
@@ -278,7 +353,7 @@ fn malformed_archive_and_redacted_target_fail_before_network() {
 
 #[test]
 fn access_denial_and_unsupported_route_are_distinct() {
-    for (status, expected) in [("403 Forbidden", 4), ("404 Not Found", 7)] {
+    for (status, expected) in [("403 Forbidden", 4), ("501 Not Implemented", 7)] {
         let config_dir = tempfile::tempdir().expect("config dir");
         let destination = config_dir.path().join("archive.zip");
         let (endpoint, receiver, handle) = start_admin_binary_sequence_test_server(vec![(

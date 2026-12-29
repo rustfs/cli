@@ -54,6 +54,9 @@ pub struct IamArchiveImportSection {
 /// Secret-safe typed summary of an IAM import.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct IamArchiveImportResult {
+    /// Applied and skipped counts for redacted v5 reports.
+    #[serde(skip)]
+    pub totals: Option<(usize, usize)>,
     pub skipped: IamArchiveResultEntities,
     pub removed: IamArchiveResultEntities,
     pub added: IamArchiveResultEntities,

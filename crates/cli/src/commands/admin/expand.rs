@@ -33,24 +33,8 @@ pub enum ExpandCommands {
 /// Execute an expansion workflow subcommand
 pub async fn execute(cmd: ExpandCommands, formatter: &Formatter) -> ExitCode {
     match cmd {
-        ExpandCommands::Start(args) => {
-            rebalance::execute_start_with_messages(
-                args,
-                formatter,
-                "Expansion rebalance started successfully",
-                "Failed to start expansion rebalance",
-            )
-            .await
-        }
+        ExpandCommands::Start(args) => rebalance::execute_start(args, formatter).await,
         ExpandCommands::Status(args) => rebalance::execute_status(args, formatter).await,
-        ExpandCommands::Stop(args) => {
-            rebalance::execute_stop_with_messages(
-                args,
-                formatter,
-                "Expansion rebalance stopped successfully",
-                "Failed to stop expansion rebalance",
-            )
-            .await
-        }
+        ExpandCommands::Stop(args) => rebalance::execute_stop(args, formatter).await,
     }
 }

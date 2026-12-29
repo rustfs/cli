@@ -46,6 +46,7 @@ comfy-table.workspace = true
 console.workspace = true
 
 # Utilities
+uuid = { workspace = true, features = ["v5"] }
 jiff.workspace = true
 humansize.workspace = true
 fundu.workspace = true
@@ -71,6 +72,7 @@ tempfile.workspace = true
 insta.workspace = true
 jsonschema.workspace = true
 h2 = "0.4"
+http.workspace = true
 rcgen = "0.14"
 # Exercise protocol retries without enabling HTTP/2 in production builds.
 reqwest = { workspace = true, features = ["http2"] }

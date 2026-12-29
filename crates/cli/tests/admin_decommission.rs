@@ -1,220 +1,179 @@
 #![cfg(not(windows))]
-
 mod admin_support;
-
-use std::process::Command;
-use std::time::Duration;
-
-use admin_support::{rc_binary, rc_host_alias, start_admin_test_server};
+mod native_support;
+use native_support::run;
+use serde_json::json;
 
 #[test]
 fn decommission_start_dispatches_by_id_pool_json() {
-    let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_test_server("");
-
-    let output = Command::new(rc_binary())
-        .args([
-            "--json",
-            "admin",
-            "decommission",
-            "start",
-            "myalias",
-            "1,2",
-            "--by-id",
-        ])
-        .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
-        .output()
-        .expect("run rc command");
-
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+    let (out, requests) = run(
+        &["decommission", "start", "myalias", "2", "--by-id"],
+        vec![
+            (
+                "GET",
+                "pools?view=OPERATIONS".into(),
+                json!({"pools": [{"poolIndex":2,"name":format!("pools/{}", "a".repeat(64))}], "snapshotEtag": "\"s\""}),
+            ),
+            (
+                "POST",
+                "decommissions?requestId=".into(),
+                json!({"name": "decommissions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "pools": ["pools/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "progress": {"state": "RUNNING"}, "etag": "\"d\""}),
+            ),
+        ],
     );
-
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
-    let payload: serde_json::Value = serde_json::from_str(&stdout).expect("JSON output");
-    assert_eq!(payload["success"], true);
-    assert_eq!(payload["message"], "Decommission started successfully");
-    assert_eq!(payload["pool"], "1,2");
-
-    let request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured admin request");
-    assert_eq!(request.method, "POST");
     assert_eq!(
-        request.target,
-        "/rustfs/admin/v3/pools/decommission?pool=1%2C2&by-id=true"
+        serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap(),
+        json!({"pools":["pools/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"etag":"\"s\""})
     );
-
-    handle.join().expect("admin test server finished");
+    assert_eq!(out["progress"]["state"], "RUNNING");
 }
 
 #[test]
 fn decommission_status_without_pool_dispatches_to_decommission_status_json() {
-    let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_test_server(
-        r#"{"pools":[{"id":0,"cmdline":"/data/pool0/disk{1...4}","status":"none","poolStatus":"active","decommissionInfo":null}]}"#,
+    let (out, _) = run(
+        &["decommission", "status", "myalias"],
+        vec![(
+            "GET",
+            "decommissions".into(),
+            json!({"decommissions": [{"name": "decommissions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "pools": ["pools/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "progress": {"state": "RUNNING"}, "etag": "\"d\""}]}),
+        )],
     );
-
-    let output = Command::new(rc_binary())
-        .args(["--json", "admin", "decommission", "status", "myalias"])
-        .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
-        .output()
-        .expect("run rc command");
-
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+    assert_eq!(
+        out["decommissions"][0]["pools"][0],
+        "pools/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     );
-
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
-    let payload: serde_json::Value = serde_json::from_str(&stdout).expect("JSON output");
-    let pools = payload["pools"].as_array().expect("pools array");
-    assert_eq!(pools.len(), 1);
-    assert_eq!(pools[0]["id"], 0);
-    assert_eq!(pools[0]["cmdline"], "/data/pool0/disk{1...4}");
-    assert_eq!(pools[0]["status"], "none");
-    assert_eq!(pools[0]["poolStatus"], "active");
-
-    let request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured admin request");
-    assert_eq!(request.method, "GET");
-    assert_eq!(request.target, "/rustfs/admin/v3/decommission/status");
-
-    handle.join().expect("admin test server finished");
 }
 
 #[test]
 fn decommission_status_with_pool_dispatches_to_decommission_status_json() {
-    let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_test_server(
-        r#"{"id":1,"cmdline":"/data/pool1/disk{1...4}","status":"failed","poolStatus":"blocked","decommissionInfo":null}"#,
-    );
-
-    let output = Command::new(rc_binary())
-        .args([
-            "--json",
-            "admin",
-            "decommission",
-            "status",
-            "myalias",
-            "1",
-            "--by-id",
-        ])
-        .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
-        .output()
-        .expect("run rc command");
-
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
-    let payload: serde_json::Value = serde_json::from_str(&stdout).expect("JSON output");
-    let pools = payload["pools"].as_array().expect("pools array");
-    assert_eq!(pools.len(), 1);
-    assert_eq!(pools[0]["id"], 1);
-    assert_eq!(pools[0]["status"], "failed");
-    assert_eq!(pools[0]["poolStatus"], "blocked");
-
-    let request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured admin request");
-    assert_eq!(request.method, "GET");
+    let (out,_)=run(&["decommission", "status", "myalias", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--by-id"],vec![("GET","decommissions?pool=pools%2Faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),json!({"decommissions": [{"name": "decommissions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "pools": ["pools/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "progress": {"state": "RUNNING"}, "etag": "\"d\""}]}))]);
     assert_eq!(
-        request.target,
-        "/rustfs/admin/v3/decommission/status?pool=1&by-id=true"
+        out["decommissions"][0]["pools"][0],
+        "pools/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     );
-
-    handle.join().expect("admin test server finished");
 }
 
 #[test]
 fn decom_cancel_dispatches_by_id_pool_json() {
-    let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_test_server("");
-
-    let output = Command::new(rc_binary())
-        .args([
-            "--json", "admin", "decom", "cancel", "myalias", "1", "--by-id",
-        ])
-        .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
-        .output()
-        .expect("run rc command");
-
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
-    let payload: serde_json::Value = serde_json::from_str(&stdout).expect("JSON output");
-    assert_eq!(payload["success"], true);
-    assert_eq!(payload["message"], "Decommission canceled successfully");
-    assert_eq!(payload["pool"], "1");
-
-    let request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured admin request");
-    assert_eq!(request.method, "POST");
+    let (out,requests)=run(&["decom", "cancel", "myalias", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--by-id"],vec![("GET","decommissions?pool=pools%2Faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),json!({"decommissions": [{"name": "decommissions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "pools": ["pools/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "progress": {"state": "RUNNING"}, "etag": "\"d\""}]})),("POST","decommissions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cancel".into(),json!({"name": "decommissions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "pools": ["pools/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "progress": {"state": "CANCELLED"}, "etag": "\"d\""}))]);
+    let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    rc_core::admin::recovery::validate_recovery_uuid(body["requestId"].as_str().unwrap()).unwrap();
     assert_eq!(
-        request.target,
-        "/rustfs/admin/v3/pools/cancel?pool=1&by-id=true"
+        serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap()["etag"],
+        "\"d\""
     );
-
-    handle.join().expect("admin test server finished");
+    assert_eq!(
+        out,
+        json!({"name": "decommissions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "pools": ["pools/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "progress": {"state": "CANCELLED"}, "etag": "\"d\""})
+    );
 }
 
 #[test]
 fn decommission_clear_dispatches_by_id_pool_json() {
-    let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_test_server("");
-
-    let output = Command::new(rc_binary())
-        .args([
-            "--json",
-            "admin",
-            "decommission",
-            "clear",
-            "myalias",
-            "3",
-            "--by-id",
-        ])
-        .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
-        .output()
-        .expect("run rc command");
-
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
-    let payload: serde_json::Value = serde_json::from_str(&stdout).expect("JSON output");
-    assert_eq!(payload["success"], true);
-    assert_eq!(payload["message"], "Decommission cleared successfully");
-    assert_eq!(payload["pool"], "3");
-
-    let request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured admin request");
-    assert_eq!(request.method, "POST");
+    let (out,requests)=run(&["decommission", "clear", "myalias", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--by-id"],vec![("GET","decommissions?pool=pools%2Faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),json!({"decommissions": [{"name": "decommissions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "pools": ["pools/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "progress": {"state": "CANCELLED"}, "etag": "\"d\""}]})),("POST","decommissions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:clear".into(),json!({}))]);
+    let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    rc_core::admin::recovery::validate_recovery_uuid(body["requestId"].as_str().unwrap()).unwrap();
     assert_eq!(
-        request.target,
-        "/rustfs/admin/v3/pools/clear?pool=3&by-id=true"
+        serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap()["etag"],
+        "\"d\""
     );
+    assert_eq!(out, json!({}));
+}
 
-    handle.join().expect("admin test server finished");
+#[test]
+fn multi_pool_start_is_one_conditional_submission_across_pages() {
+    let first = format!("pools/{}", "b".repeat(64));
+    let second = format!("pools/{}", "a".repeat(64));
+    let (out, requests) = run(
+        &["decommission", "start", "myalias", "/data2,/data1"],
+        vec![
+            (
+                "GET",
+                "pools?view=OPERATIONS".into(),
+                json!({"pools":[{"name":second,"endpointSetHash":"sha256:2a3891a8ce3a016bbeb46a771da04c5c625fd36cd7cdccaa6f003d7ae2fadb1b"}],"snapshotEtag":"\"s\"","nextPageToken":"p+2"}),
+            ),
+            (
+                "GET",
+                "pools?view=OPERATIONS&pageToken=p%2B2".into(),
+                json!({"pools":[{"name":first,"endpointSetHash":"sha256:d5091f6da56ee2831bf82ae4226e28ed67825e2e935fad7a3b719be47d764503"}],"snapshotEtag":"\"s\""}),
+            ),
+            (
+                "POST",
+                "decommissions?requestId=".into(),
+                json!({"name":format!("decommissions/{}", "c".repeat(64)), "pools":[first],"etag":"\"run\"","progress":{"state":"RUNNING"}}),
+            ),
+        ],
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&requests[2].body).unwrap(),
+        json!({"pools":[first,second],"etag":"\"s\""})
+    );
+    assert_eq!(out["pools"], json!([first]));
+}
+
+#[test]
+fn invalid_pool_snapshots_and_wrong_decommission_receipts_never_trigger_retries() {
+    for (case, selector, expected_calls) in [
+        ("duplicate", "0,0", 1),
+        ("missing", "0,2", 1),
+        ("ambiguous", "0", 1),
+        ("stale", "0,1", 2),
+        ("wrong", "0,1", 2),
+    ] {
+        let config = tempfile::tempdir().unwrap();
+        let first = format!("pools/{}", "a".repeat(64));
+        let second = format!("pools/{}", "b".repeat(64));
+        let (endpoint, rx) = admin_support::start_routed_test_server(move |request| {
+            let value = if request.method == "POST" {
+                json!({"name":format!("decommissions/{}", "c".repeat(64)), "pools":[second],"progress":{"state":"RUNNING"},"etag":"\"running\""})
+            } else if case == "stale" {
+                if request.target.contains("pageToken=") {
+                    json!({"pools":[{"name":second,"poolIndex":1}],"snapshotEtag":"\"new\""})
+                } else {
+                    json!({"pools":[{"name":first,"poolIndex":0}],"snapshotEtag":"\"old\"","nextPageToken":"more"})
+                }
+            } else {
+                json!({"pools":[{"name":first,"poolIndex":0},{"name":second,"poolIndex":if case=="ambiguous"{0}else{1}}],"snapshotEtag":"\"current\""})
+            };
+            ("200 OK", value.to_string())
+        });
+        let out = std::process::Command::new(admin_support::rc_binary())
+            .args([
+                "--json",
+                "admin",
+                "decommission",
+                "start",
+                "myalias",
+                selector,
+                "--by-id",
+            ])
+            .env("RC_CONFIG_DIR", config.path())
+            .env(
+                "RC_HOST_myalias",
+                admin_support::rc_host_alias("http://127.0.0.1:1"),
+            )
+            .env("RC_ADMIN_ENDPOINT_myalias", endpoint)
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{case}");
+        let calls = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(calls.len(), expected_calls, "{case}");
+        assert_eq!(
+            calls.iter().filter(|r| r.method == "POST").count(),
+            usize::from(case == "wrong")
+        );
+        if case == "wrong" {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("outcome is unknown"));
+            let body: serde_json::Value = serde_json::from_slice(&calls[1].body).unwrap();
+            assert_eq!(
+                body["pools"],
+                json!([
+                    format!("pools/{}", "a".repeat(64)),
+                    format!("pools/{}", "b".repeat(64))
+                ])
+            );
+        }
+    }
 }

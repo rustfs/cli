@@ -435,6 +435,16 @@ impl Formatter {
         code
     }
 
+    /// A write may have succeeded even when its response was lost.
+    pub(crate) fn fail_unknown_write(&self, message: &str) -> ExitCode {
+        let mut descriptor = ErrorDescriptor::from_code(ExitCode::NetworkError, message);
+        descriptor.retryable = false;
+        self.emit_error(
+            descriptor.with_suggestion("Inspect the resource or operation before retrying."),
+        );
+        ExitCode::NetworkError
+    }
+
     /// Print an error with a recovery hint and return the provided exit code.
     pub fn fail_with_suggestion(
         &self,

@@ -26,6 +26,7 @@ fn run_status(json: bool) -> (Output, admin_support::CapturedAdminRequest) {
         .args(["bucket", "replication", "status", "myalias/source-bucket"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("execute replication status");
     let request = receiver
@@ -60,7 +61,7 @@ fn replication_status_human_accepts_minio_metrics() {
     );
     assert_eq!(
         request.target,
-        "/rustfs/admin/v3/replicationmetrics?bucket=source-bucket"
+        "/rustfs/admin/v5/replicationMetrics?bucket=source-bucket&view=DETAIL"
     );
 }
 
@@ -104,6 +105,6 @@ fn replication_status_json_accepts_minio_metrics() {
     );
     assert_eq!(
         request.target,
-        "/rustfs/admin/v3/replicationmetrics?bucket=source-bucket"
+        "/rustfs/admin/v5/replicationMetrics?bucket=source-bucket&view=DETAIL"
     );
 }

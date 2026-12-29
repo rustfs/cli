@@ -770,7 +770,7 @@ fn emit_error(error: &Error, formatter: &Formatter) -> ExitCode {
                         "Verify ExportBucketMetadata or ImportBucketMetadata permission."
                     }
                     ExitCode::UnsupportedFeature => {
-                        "Verify the RustFS server exposes the v3 bucket metadata routes."
+                        "Verify the RustFS server exposes the v5 bucket metadata archive methods."
                     }
                     _ => "Validate the protected archive, bucket selection, and command arguments.",
                 },

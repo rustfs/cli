@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 const TARGET_ARN: &str = "arn:rustfs:replication:us-east-1:target-id:target-bucket";
 const OTHER_ARN: &str = "arn:rustfs:replication:us-east-1:other-id:other-bucket";
 const TARGET_ENDPOINT: &str = "target.example.com:9000";
-const STORED_CA: &str = "-----BEGIN CERTIFICATE-----\nOLD\n-----END CERTIFICATE-----\n";
 const NEW_CA: &str = "-----BEGIN CERTIFICATE-----\nNEW\n-----END CERTIFICATE-----\n";
 const RULE_ERROR: &str = "Destination.StorageClass is not supported";
 const CLEANUP_ERROR: &str = "target store is read-only";
@@ -60,15 +59,18 @@ impl Server {
     fn respond(&self, request: &CapturedAdminRequest) -> (&'static str, String) {
         match kind(request) {
             Kind::Bucket => (OK, String::new()),
-            Kind::ListTargets => (self.list_status, json!(self.targets).to_string()),
+            Kind::ListTargets => (
+                self.list_status,
+                json!({"replicationTargets":self.targets}).to_string(),
+            ),
             Kind::ReadRules => (
                 self.config_status,
                 format!(
                     "<ReplicationConfiguration><Role>{OTHER_ARN}</Role><Rule><ID>rule-1</ID><Priority>1</Priority><Status>Enabled</Status><Destination><Bucket>{OTHER_ARN}</Bucket></Destination></Rule></ReplicationConfiguration>"
                 ),
             ),
-            Kind::Create => (OK, json!(TARGET_ARN).to_string()),
-            Kind::Update => (self.update_status, json!(TARGET_ARN).to_string()),
+            Kind::Create => (OK, stored_target().to_string()),
+            Kind::Update => (self.update_status, stored_target().to_string()),
             Kind::WriteRules if self.rule_status == OK => (OK, String::new()),
             Kind::WriteRules => (
                 self.rule_status,
@@ -90,8 +92,11 @@ impl Server {
 
     fn with_stored_scheme(secure: bool) -> Self {
         let mut target = stored_target();
-        target["secure"] = json!(secure);
-        target["caCertPem"] = json!(if secure { STORED_CA } else { "" });
+        target["source"]["endpoint"] = json!(format!(
+            "{}://{TARGET_ENDPOINT}",
+            if secure { "https" } else { "http" }
+        ));
+        target["options"]["hasCaCert"] = json!(secure);
         Self {
             targets: vec![other_target(), target],
             ..Self::default()
@@ -106,13 +111,27 @@ impl Server {
     fn add_over(&self, scheme: &str, flags: &[&str]) -> Run {
         let config_dir = tempfile::tempdir().expect("create isolated config dir");
         let server = self.clone();
-        let (endpoint, receiver) = start_routed_test_server(move |request| server.respond(request));
+        let created = std::cell::Cell::new(false);
+        let (endpoint, receiver) = start_routed_test_server(move |request| {
+            if kind(request) == Kind::Create
+                && !server.targets.iter().any(|t| t["arn"] == TARGET_ARN)
+            {
+                created.set(true);
+            }
+            if created.get() && kind(request) == Kind::ListTargets {
+                let mut visible = server.clone();
+                visible.targets.push(stored_target());
+                return visible.respond(request);
+            }
+            server.respond(request)
+        });
         let output = Command::new(rc_binary())
             .args(["bucket", "replication", "add", "source/source-bucket"])
             .args(["--remote-bucket", "target/target-bucket", "--id", "rule-2"])
             .args(flags)
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_source", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_source", &endpoint)
             .env(
                 "RC_HOST_target",
                 format!("{scheme}://target-access:target-secret@{TARGET_ENDPOINT}"),
@@ -141,14 +160,18 @@ fn kind(request: &CapturedAdminRequest) -> Kind {
     let target = request.target.as_str();
     match request.method.as_str() {
         "HEAD" => Kind::Bucket,
-        "GET" if target.contains("/list-remote-targets?") => Kind::ListTargets,
-        "GET" if target.contains("replication") => Kind::ReadRules,
-        "PUT" if target.contains("/set-remote-target?") && target.contains("update=true") => {
+        "GET" if target == COLLECTION => Kind::ListTargets,
+        "GET" if target.starts_with("/source-bucket") && target.contains("replication") => {
+            Kind::ReadRules
+        }
+        "POST" if target == COLLECTION => Kind::Create,
+        "PATCH" if target.starts_with(&format!("{COLLECTION}/target-id?updateMask=")) => {
             Kind::Update
         }
-        "PUT" if target.contains("/set-remote-target?") => Kind::Create,
-        "PUT" if target.contains("replication") => Kind::WriteRules,
-        "DELETE" if target.contains("/remove-remote-target?") => Kind::RemoveTarget,
+        "PUT" if target.starts_with("/source-bucket") && target.contains("replication") => {
+            Kind::WriteRules
+        }
+        "DELETE" if target == format!("{COLLECTION}/target-id?etag=%22r1%22") => Kind::RemoveTarget,
         method => panic!("unexpected request: {method} {target}"),
     }
 }
@@ -182,12 +205,8 @@ impl Run {
             .iter()
             .filter(|request| kind(request) == Kind::Update)
             .map(|request| {
-                let (_, query) = request.target.split_once('?').expect("update query");
-                query
-                    .split('&')
-                    .filter_map(|pair| pair.strip_suffix("=true"))
-                    .filter(|key| *key != "update")
-                    .collect()
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                field_groups(request, &body)
             })
             .collect()
     }
@@ -207,36 +226,20 @@ impl Run {
     }
 }
 
-/// The admin listing of a stored target: madmin field names, durations in
-/// nanoseconds and the secret key removed.
+const COLLECTION: &str = "/rustfs/admin/v5/buckets/source-bucket/replicationTargets";
+const RESOURCE: &str = "buckets/source-bucket/replicationTargets/target-id";
 fn stored_target() -> Value {
-    json!({
-        "sourcebucket": "source-bucket",
-        "endpoint": TARGET_ENDPOINT,
-        "credentials": {"accessKey": "target-access", "secretKey": "", "sessionToken": "", "expiration": null},
-        "targetbucket": "target-bucket",
-        "secure": true,
-        "path": "auto",
-        "api": "s3v4",
-        "arn": TARGET_ARN,
-        "type": "replication",
-        "region": "us-east-1",
-        "bandwidthlimit": 209_715_200,
-        "replicationSync": false,
-        "storageclass": "STANDARD",
-        "skipTlsVerify": false,
-        "caCertPem": STORED_CA,
-        "healthCheckDuration": 60_000_000_000_u64,
-        "disableProxy": false,
-        "isOnline": true
-    })
+    json!({"name":RESOURCE,"etag":"\"r1\"","arn":TARGET_ARN,
+        "source":{"provider":"S3","endpoint":format!("https://{TARGET_ENDPOINT}"),"bucket":"target-bucket","region":"us-east-1"},
+        "options":{"path":"auto","bandwidthLimit":209_715_200,"replicationSync":false,"storageClass":"STANDARD","skipTlsVerify":false,"hasCaCert":true,"hasCredentials":true,"healthCheckDuration":"60000000000","disableProxy":false}})
 }
 
 /// A target of another rule, which no `add` in this file may touch.
 fn other_target() -> Value {
     let mut target = stored_target();
     target["arn"] = json!(OTHER_ARN);
-    target["targetbucket"] = json!("other-bucket");
+    target["source"]["bucket"] = json!("other-bucket");
+    target["name"] = json!("buckets/source-bucket/replicationTargets/other-id");
     target
 }
 
@@ -260,10 +263,9 @@ fn rejected_rule_removes_the_target_that_add_created() {
         [Kind::Create, Kind::WriteRules, Kind::RemoveTarget]
     );
     let removal = run.requests.last().expect("removal request");
-    let query = removal.target.replace("%3A", ":");
-    assert!(
-        query.ends_with(&format!("?bucket=source-bucket&arn={TARGET_ARN}")),
-        "{query}"
+    assert_eq!(
+        removal.target,
+        format!("{COLLECTION}/target-id?etag=%22r1%22")
     );
     assert!(
         run.stderr().contains(RULE_ERROR),
@@ -290,7 +292,7 @@ fn rejected_rule_restores_the_settings_of_an_existing_target() {
         rule_status: BAD_REQUEST,
         ..Server::with_stored_target()
     };
-    let run = server.add(&["--bandwidth", "104857600", "--sync", "--insecure"]);
+    let run = server.add(&["--bandwidth", "104857600", "--sync"]);
 
     run.assert_exit(1);
     assert_eq!(
@@ -298,15 +300,15 @@ fn rejected_rule_restores_the_settings_of_an_existing_target() {
         [Kind::Create, Kind::Update, Kind::WriteRules, Kind::Update]
     );
     let groups = run.update_groups();
-    assert_eq!(groups[0], BTreeSet::from(["bandwidth", "creds", "sync"]));
+    assert_eq!(groups[0], BTreeSet::from(["bandwidth", "sync"]));
     assert_eq!(groups[1], groups[0]);
     let restored = &run.bodies(Kind::Update)[1];
-    assert_eq!(restored["arn"], TARGET_ARN);
-    assert_eq!(restored["bandwidth_limit"], 209_715_200);
-    assert_eq!(restored["replicationSync"], false);
-    assert_eq!(restored["skipTlsVerify"], false);
-    assert_eq!(restored["caCertPem"], STORED_CA);
-    assert_eq!(restored["credentials"]["secretKey"], "target-secret");
+    assert_eq!(restored["name"], RESOURCE);
+    assert_eq!(restored["options"]["bandwidthLimit"], 209_715_200);
+    assert_eq!(restored["options"]["replicationSync"], false);
+    assert!(restored.get("credentials").is_none());
+    assert!(restored["options"].get("caCertPem").is_none());
+    assert!(restored["options"].get("skipTlsVerify").is_none());
 }
 
 #[test]
@@ -320,7 +322,8 @@ fn failed_cleanup_reports_both_errors_and_the_remaining_target() {
 
     run.assert_exit(1);
     let stderr = run.stderr();
-    for expected in [RULE_ERROR, CLEANUP_ERROR, TARGET_ARN] {
+    assert!(!stderr.contains(CLEANUP_ERROR));
+    for expected in [RULE_ERROR, "could not be removed", TARGET_ARN] {
         assert!(stderr.contains(expected), "{expected} not in: {stderr}");
     }
 }
@@ -370,12 +373,12 @@ fn new_target_is_created_with_the_requested_settings() {
     run.assert_exit(0);
     assert_eq!(run.writes(), [Kind::Create, Kind::WriteRules]);
     let created = &run.bodies(Kind::Create)[0];
-    assert_eq!(created["bandwidth_limit"], 104_857_600);
-    assert_eq!(created["replicationSync"], true);
-    assert_eq!(created["healthCheckDuration"], 120);
-    assert_eq!(created["disableProxy"], true);
-    assert_eq!(created["caCertPem"], NEW_CA);
-    assert_eq!(created["storage_class"], "STANDARD");
+    assert_eq!(created["options"]["bandwidthLimit"], 104_857_600);
+    assert_eq!(created["options"]["replicationSync"], true);
+    assert_eq!(created["options"]["healthCheckDuration"], "120000000000");
+    assert_eq!(created["options"]["disableProxy"], true);
+    assert_eq!(created["options"]["caCertPem"], NEW_CA);
+    assert_eq!(created["options"]["storageClass"], "STANDARD");
 }
 
 #[test]
@@ -383,10 +386,10 @@ fn new_target_without_flags_gets_the_defaults() {
     let run = Server::default().add(&[]);
     run.assert_exit(0);
     let created = &run.bodies(Kind::Create)[0];
-    assert_eq!(created["bandwidth_limit"], 0);
-    assert_eq!(created["replicationSync"], false);
-    assert_eq!(created["healthCheckDuration"], 60);
-    assert_eq!(created["disableProxy"], false);
+    assert_eq!(created["options"]["bandwidthLimit"], 0);
+    assert_eq!(created["options"]["replicationSync"], false);
+    assert_eq!(created["options"]["healthCheckDuration"], "60000000000");
+    assert_eq!(created["options"]["disableProxy"], false);
 }
 
 #[test]
@@ -397,7 +400,7 @@ fn each_flag_is_applied_to_an_existing_target() {
         (
             vec!["--bandwidth", "0"],
             "bandwidth",
-            "bandwidth_limit",
+            "bandwidthLimit",
             json!(0),
         ),
         (vec!["--sync"], "sync", "replicationSync", json!(true)),
@@ -405,7 +408,7 @@ fn each_flag_is_applied_to_an_existing_target() {
             vec!["--healthcheck-seconds", "120"],
             "healthcheck",
             "healthCheckDuration",
-            json!(120),
+            json!("120000000000"),
         ),
         (
             vec!["--disable-proxy"],
@@ -422,6 +425,12 @@ fn each_flag_is_applied_to_an_existing_target() {
         ),
     ] {
         let run = Server::with_stored_target().add(&flags);
+        if group == "creds" {
+            run.assert_exit(6);
+            assert_eq!(run.writes(), [Kind::Create]);
+            assert!(run.stderr().contains("explicit update"));
+            continue;
+        }
         run.assert_exit(0);
         assert_eq!(
             run.writes(),
@@ -430,67 +439,41 @@ fn each_flag_is_applied_to_an_existing_target() {
         );
         assert_eq!(run.update_groups(), [BTreeSet::from([group])], "{flags:?}");
         let updated = &run.bodies(Kind::Update)[0];
-        assert_eq!(updated["arn"], TARGET_ARN, "{flags:?}");
-        assert_eq!(updated[field], value, "{flags:?}");
-        if group == "creds" {
-            // The server replaces the whole connection group.
-            assert_eq!(updated["endpoint"], TARGET_ENDPOINT);
-            assert_eq!(updated["secure"], true);
-            assert_eq!(updated["targetbucket"], "target-bucket");
-            assert_eq!(updated["credentials"]["accessKey"], "target-access");
-            assert_eq!(updated["credentials"]["secretKey"], "target-secret");
-        }
+        assert_eq!(updated["name"], RESOURCE, "{flags:?}");
+        assert_eq!(updated["options"][field], value, "{flags:?}");
     }
 }
 
 #[test]
-fn insecure_replaces_the_stored_ca_of_an_existing_target() {
+fn insecure_cannot_replace_an_unreadable_stored_ca() {
     let run = Server::with_stored_target().add(&["--insecure"]);
-    run.assert_exit(0);
-    // The server rejects a target that has both settings.
-    assert_eq!(run.bodies(Kind::Update)[0]["caCertPem"], Value::Null);
+    run.assert_exit(6);
+    assert_eq!(run.writes(), [Kind::Create]);
+    assert!(!run.stderr().contains("target-secret"));
 }
 
 #[test]
-fn existing_target_follows_the_scheme_of_the_destination_alias() {
+fn existing_target_requires_explicit_update_to_change_the_scheme() {
     // The server matches a stored target without comparing the scheme.
     for (scheme, secure) in [("https", true), ("http", false)] {
         let run = Server::with_stored_scheme(!secure).add_over(scheme, &[]);
-        run.assert_exit(0);
-        assert_eq!(
-            run.writes(),
-            [Kind::Create, Kind::Update, Kind::WriteRules],
-            "{scheme}"
-        );
-        assert_eq!(run.update_groups(), [BTreeSet::from(["creds"])], "{scheme}");
-        let updated = &run.bodies(Kind::Update)[0];
-        assert_eq!(updated["secure"], secure, "{scheme}");
-        assert_eq!(updated["endpoint"], TARGET_ENDPOINT, "{scheme}");
-        assert_eq!(updated["credentials"]["secretKey"], "target-secret");
-        // The server rejects TLS settings on an HTTP target.
-        assert_eq!(updated["caCertPem"], Value::Null, "{scheme}");
-        assert_eq!(updated["skipTlsVerify"], Value::Null, "{scheme}");
+        run.assert_exit(6);
+        assert_eq!(run.writes(), [Kind::Create], "{scheme}");
+        assert!(run.stderr().contains("explicit update"));
     }
 }
 
 #[test]
-fn rejected_rule_restores_the_scheme_of_an_existing_target() {
+fn scheme_change_is_refused_before_a_rule_can_fail() {
     for (scheme, secure) in [("https", true), ("http", false)] {
         let server = Server {
             rule_status: BAD_REQUEST,
             ..Server::with_stored_scheme(!secure)
         };
         let run = server.add_over(scheme, &[]);
-        run.assert_exit(1);
-        assert_eq!(
-            run.writes(),
-            [Kind::Create, Kind::Update, Kind::WriteRules, Kind::Update],
-            "{scheme}"
-        );
-        let restored = &run.bodies(Kind::Update)[1];
-        assert_eq!(restored["secure"], !secure, "{scheme}");
-        let stored_ca = if secure { "" } else { STORED_CA };
-        assert_eq!(restored["caCertPem"], stored_ca, "{scheme}");
+        run.assert_exit(6);
+        assert_eq!(run.writes(), [Kind::Create], "{scheme}");
+        assert!(run.stderr().contains("explicit update"));
     }
 }
 
@@ -542,4 +525,41 @@ fn rejected_target_update_writes_no_rule() {
         "stderr: {}",
         run.stderr()
     );
+}
+
+fn field_groups(request: &CapturedAdminRequest, body: &Value) -> BTreeSet<&'static str> {
+    assert!(request.headers.contains("AWS4-HMAC-SHA256"));
+    assert_eq!(body["name"], RESOURCE);
+    assert_eq!(body["etag"], "\"r1\"");
+    let mask = body
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "name" | "etag"))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("%2C");
+    assert_eq!(
+        request.target,
+        format!("{COLLECTION}/target-id?updateMask={mask}")
+    );
+    let mut groups = BTreeSet::new();
+    if body.get("credentials").is_some() {
+        assert!(body.get("source").is_some());
+        groups.insert("creds");
+    }
+    if let Some(options) = body["options"].as_object() {
+        for option in options.keys() {
+            groups.insert(match option.as_str() {
+                "replicationSync" => "sync",
+                "path" => "path",
+                "healthCheckDuration" => "healthcheck",
+                "bandwidthLimit" => "bandwidth",
+                "disableProxy" => "proxy",
+                "skipTlsVerify" | "caCertPem" => "creds",
+                _ => panic!("unexpected field {option}"),
+            });
+        }
+    }
+    groups
 }

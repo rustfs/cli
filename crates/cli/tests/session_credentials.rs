@@ -21,12 +21,17 @@ fn run(
             command.env_remove(key);
         }
     }
-    let authority = endpoint.strip_prefix("http://").unwrap();
+    let authority = if args.contains(&"admin") {
+        "127.0.0.1:1"
+    } else {
+        endpoint.strip_prefix("http://").unwrap()
+    };
     command
         .args(args)
         .env_remove("RUST_LOG")
         .env("RC_CONFIG_DIR", config)
         .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("RC_ADMIN_ENDPOINT_temporary", endpoint)
         .env("RC_HOST_temporary", format!(
             "http://temporary-access:temporary-secret@{authority}?session_token=temporary-TOKEN%2B%2F%3D"
         ));
@@ -57,11 +62,21 @@ fn s3_and_admin_sign_with_the_same_process_only_session_token() {
     ] {
         for (args, body) in [
             (vec!["--debug", "ls", "temporary/bucket"], LIST),
-            (vec!["--debug", "admin", "user", "list", "temporary"], "{}"),
+            (
+                vec!["--debug", "admin", "user", "list", "temporary"],
+                r#"{"users":[]}"#,
+            ),
         ] {
             let config = tempfile::tempdir().unwrap();
-            let (endpoint, requests, server) =
-                start_admin_response_test_server("200 OK", "application/xml", body.into());
+            let (endpoint, requests, server) = start_admin_response_test_server(
+                "200 OK",
+                if args.contains(&"admin") {
+                    "application/json"
+                } else {
+                    "application/xml"
+                },
+                body.into(),
+            );
             let output = run(&endpoint, config.path(), &args, log_filter);
             assert!(
                 output.status.success(),
@@ -88,6 +103,9 @@ fn s3_and_admin_sign_with_the_same_process_only_session_token() {
                     .contains("signedheaders=")
             );
             assert!(!request.target.contains("session_token"));
+            if args.contains(&"admin") {
+                assert_eq!(request.target, "/rustfs/admin/v5/users");
+            }
             assert!(!config.path().join("config.toml").exists());
             server.join().unwrap();
         }
@@ -103,14 +121,27 @@ fn expired_or_invalid_tokens_return_auth_error_without_changing_aliases() {
             let saved = "schema_version = 1\n[[aliases]]\nname = 'temporary'\nendpoint = 'http://stored.local'\naccess_key = 'stored-access'\nsecret_key = 'stored-secret'\n";
             std::fs::write(&config_path, saved).unwrap();
             let body = if admin {
-                format!(r#"{{"Code":"{code}","Message":"{TOKEN} temporary-secret"}}"#)
+                format!(
+                    r#"{{"error":{{"status":"UNAUTHENTICATED","reason":"{code}","message":"{TOKEN} temporary-secret"}}}}"#
+                )
             } else {
                 format!(
                     "<Error><Code>{code}</Code><Message>{TOKEN} temporary-secret</Message></Error>"
                 )
             };
-            let (endpoint, requests, server) =
-                start_admin_response_test_server("400 Bad Request", "application/xml", body);
+            let (endpoint, requests, server) = start_admin_response_test_server(
+                if admin {
+                    "401 Unauthorized"
+                } else {
+                    "400 Bad Request"
+                },
+                if admin {
+                    "application/json"
+                } else {
+                    "application/xml"
+                },
+                body,
+            );
             let args = if admin {
                 vec!["--json", "admin", "user", "list", "temporary"]
             } else {

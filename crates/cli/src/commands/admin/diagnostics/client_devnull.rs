@@ -195,6 +195,7 @@ fn human_result_lines(
             "Client-to-server devnull throughput ({})",
             formatter.sanitize_text(alias)
         ),
+        "Management endpoint only. S3 object bandwidth is not measured.".to_string(),
         format!(
             "Requested: {}",
             humansize::format_size(result.requested_bytes, humansize::BINARY)
@@ -239,6 +240,8 @@ struct AdminOperationOutput {
 #[derive(Debug, Serialize)]
 struct ClientDevnullOutput {
     direction: &'static str,
+    measurement_scope: &'static str,
+    measures_object_bandwidth: bool,
     requested_bytes: u64,
     received_bytes: u64,
     concurrency: u8,
@@ -260,6 +263,8 @@ fn success_output(alias: &str, result: ClientDevnullResult) -> AdminOperationsSu
                 changed: false,
                 result: ClientDevnullOutput {
                     direction: "client-to-server",
+                    measurement_scope: "management_endpoint",
+                    measures_object_bandwidth: false,
                     requested_bytes: result.requested_bytes,
                     received_bytes: result.received_bytes,
                     concurrency: result.concurrency,
@@ -511,14 +516,11 @@ mod tests {
         let value = serde_json::to_value(success_output("local", result()))
             .expect("success output should serialize");
         assert_eq!(value["type"], "admin_operations");
-        assert_eq!(
-            value["data"]["operations"][0]["result"]["direction"],
-            "client-to-server"
-        );
-        assert_eq!(
-            value["data"]["operations"][0]["result"]["requested_bytes"],
-            DEFAULT_CLIENT_DEVNULL_BYTES
-        );
+        let result = &value["data"]["operations"][0]["result"];
+        assert_eq!(result["direction"], "client-to-server");
+        assert_eq!(result["measurement_scope"], "management_endpoint");
+        assert_eq!(result["measures_object_bandwidth"], false);
+        assert_eq!(result["requested_bytes"], DEFAULT_CLIENT_DEVNULL_BYTES);
         assert!(output_v3_validator().is_valid(&value));
     }
 
@@ -527,6 +529,7 @@ mod tests {
         let lines = human_result_lines("local", result(), &formatter()).join("\n");
         for expected in [
             "Client-to-server",
+            "Management endpoint only. S3 object bandwidth is not measured.",
             "Requested:",
             "Received:",
             "Concurrency: 1",

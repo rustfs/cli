@@ -242,6 +242,7 @@ mod tests {
         config.aliases.push(Alias {
             name: "test".to_string(),
             endpoint: "http://localhost:9000".to_string(),
+            admin_endpoint: None,
             access_key: "accesskey".to_string(),
             secret_key: "secretkey".to_string(),
             anonymous: false,

@@ -9,6 +9,7 @@ The `rc alias` operation manages named S3-compatible service endpoints in the lo
 ```bash
 rc [GLOBAL OPTIONS] alias <COMMAND>
 rc [GLOBAL OPTIONS] alias set [OPTIONS] <NAME> <ENDPOINT> [ACCESS_KEY] [SECRET_KEY]
+rc [GLOBAL OPTIONS] alias migrate <NAME> <--admin-endpoint URL|--legacy-shared>
 rc [GLOBAL OPTIONS] alias list [-l|--long]
 rc [GLOBAL OPTIONS] alias remove <NAME>
 rc [GLOBAL OPTIONS] alias export [NAMES]... [--output <FILE>] [--include-credentials --acknowledge-credentials]
@@ -20,6 +21,7 @@ rc [GLOBAL OPTIONS] alias import <FILE> [--replace]
 | Command | Description |
 | --- | --- |
 | `set` | Add a new alias or replace an existing alias. |
+| `migrate` | Set the management endpoint of an existing stored alias, preserving its credentials and S3 settings. |
 | `list` | List configured aliases. |
 | `remove` | Remove an alias from local configuration. |
 | `export` | Write selected aliases, or every alias, as portable JSON. |
@@ -31,6 +33,8 @@ rc [GLOBAL OPTIONS] alias import <FILE> [--replace]
 | --- | --- |
 | `NAME` | Local alias name, such as `local`, `s3`, or `rustfs`. |
 | `ENDPOINT` | S3-compatible endpoint URL, such as `http://localhost:9000`. |
+| `--admin-endpoint <URL>` | Supply the RustFS Admin API v5 management address for `set` or `migrate`. Include any proxy path prefix. |
+| `--legacy-shared` | For `migrate` only, explicitly use the S3 address for management after confirming that it serves Admin API v5. |
 | `ACCESS_KEY` | Access key ID for the endpoint. Prompted on a terminal when omitted. |
 | `SECRET_KEY` | Secret access key for the endpoint. Prompted with hidden input on a terminal when omitted. |
 | `--region` | AWS region to associate with the alias. Defaults to `us-east-1`. |
@@ -106,6 +110,10 @@ rc alias import aliases.json --replace
 ```
 
 ## Behavior
+
+S3-only aliases need no management URL. For a new RustFS alias with separate S3 and management listeners, use `rc alias set local http://localhost:9000 --admin-endpoint http://localhost:9001`. To add management access to a stored alias, run `rc alias migrate local --admin-endpoint http://localhost:9001`. Check the result with `rc admin capabilities local`.
+
+`RC_ADMIN_ENDPOINT_<alias>` overrides the stored management address for the process. If `RC_HOST_<alias>` supplies an alias, set `RC_ADMIN_ENDPOINT_<alias>` alongside it for administrative commands. Using a shared address does not enable older Admin API versions.
 
 `alias set` overwrites an existing alias with the same name. `alias list` does
 not print secret keys. Commands that need a remote service resolve the alias

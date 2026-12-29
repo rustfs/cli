@@ -5,9 +5,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::future::try_join_all;
 use futures::{StreamExt, stream};
-use rc_core::admin::{
-    CapabilityApi, ClientDevnullRequest, ClientDevnullResult, DiagnosticApi, DiagnosticCapability,
-};
+use rc_core::admin::{ClientDevnullRequest, ClientDevnullResult, DiagnosticApi};
 use rc_core::{Error, Result};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap, HeaderValue};
 use reqwest::{Body, Method, Response, StatusCode};
@@ -77,7 +75,7 @@ impl AdminClient {
         );
         headers.insert(
             HOST,
-            HeaderValue::from_str(&self.get_host())
+            HeaderValue::from_str(self.get_host())
                 .map_err(|error| Error::Auth(format!("Invalid host header: {error}")))?,
         );
         headers.insert(
@@ -89,7 +87,7 @@ impl AdminClient {
 
     async fn client_devnull_once(&self, bytes: u64, payload_hash: &str) -> Result<u64> {
         let method = Method::POST;
-        let url = self.admin_url("/speedtest/client/devnull");
+        let url = format!("{}/rustfs/admin/media/v5/speedTest", self.endpoint);
         let headers = self.client_devnull_headers(bytes, payload_hash)?;
         let signed_headers = self
             .sign_request_with_body(
@@ -239,10 +237,6 @@ fn validate_client_devnull_response(
 #[async_trait]
 impl DiagnosticApi for AdminClient {
     async fn client_devnull(&self, request: ClientDevnullRequest) -> Result<ClientDevnullResult> {
-        let capabilities = self.discover_capabilities(false).await?;
-        capabilities
-            .require_diagnostic_capability(DiagnosticCapability::ClientDevnull)
-            .map_err(|error| Error::UnsupportedFeature(error.to_string()))?;
         self.run_client_devnull(request).await
     }
 }

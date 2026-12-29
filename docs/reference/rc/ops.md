@@ -34,7 +34,7 @@ rc ready local --json
 
 Bucket-relative targets select a directory. Both `rc du local/photos/logs` and `rc du local/photos/logs/` scan keys under `logs/`, so a sibling such as `logs-old/a` is excluded. Without a trailing slash, `rc` first lists at most one current key under the directory. A single object or a missing directory returns the `not_found` exit code (5). An explicit trailing slash also allows empty prefixes and directories containing only historical versions or incomplete uploads. This boundary applies to all scan modes.
 
-Use `--snapshot` for the last cluster or bucket totals from the RustFS background scanner. It uses `GET /rustfs/admin/v3/datausageinfo` when the server advertises `admin.data-usage`. Human and JSON output identify the source as `client_scan` or `server_snapshot`. For timestamped snapshots, JSON includes `snapshot_at` and `snapshot_age_seconds`. A snapshot older than one hour is marked `stale` and returned.
+Use `--snapshot` for the last cluster or bucket totals from the RustFS background scanner. It requires an explicit [management endpoint](alias.md) and uses `GET /rustfs/admin/v5/dataUsage?view=DETAIL` when the server advertises `GetDataUsage`. Human and JSON output identify the source as `client_scan` or `server_snapshot`. For timestamped snapshots, JSON includes `snapshot_at` and `snapshot_age_seconds`. A snapshot older than one hour is marked `stale` and returned.
 
 ### Options
 
@@ -86,8 +86,8 @@ All three commands use [output schema v3](output.md). Health records use the `he
 
 | Backend | `ping` / `ready` | Default `du` | `du --snapshot` |
 | --- | --- | --- | --- |
-| RustFS 1.0.0-beta.10 | `/health`, `/health/ready` | S3 listing | Supported |
-| Other RustFS versions | Supported when documented health routes exist | S3 listing | Requires the advertised data-usage capability |
+| RustFS 1.0.0-beta.10 | `/health`, `/health/ready` | S3 listing | Requires Admin API v5 with `GetDataUsage` |
+| Other RustFS versions | Supported when documented health routes exist | S3 listing | Requires Admin API v5 with `GetDataUsage` |
 | AWS S3, MinIO, other S3-compatible services | RustFS health routes are not assumed | Subject to the service's list/version/multipart support and permissions | Requires RustFS admin APIs |
 
 Prometheus scraping and control of the RustFS background scanner are intentionally outside these commands.

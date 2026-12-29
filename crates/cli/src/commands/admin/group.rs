@@ -221,7 +221,11 @@ async fn execute_add(args: AddArgs, formatter: &Formatter) -> ExitCode {
         })
         .unwrap_or_default();
 
-    if let Err(e) = client.add_group_members(&args.name, &members).await {
+    let result = client
+        .create_group(&args.name, Some(&members))
+        .await
+        .map(|_| ());
+    if let Err(e) = result {
         formatter.error(&format!("Failed to create group: {e}"));
         return ExitCode::GeneralError;
     }

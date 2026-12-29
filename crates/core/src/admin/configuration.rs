@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 /// A server configuration document. Its contents are intentionally omitted from debug output.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct ConfigDocument {
+    pub etag: String,
     pub content: String,
 }
 
@@ -113,8 +114,8 @@ pub struct ConfigDiff {
 pub trait ConfigApi: Send + Sync {
     async fn get_config(&self, selector: &str) -> Result<ConfigDocument>;
     async fn get_full_config(&self) -> Result<ConfigDocument>;
-    async fn set_config(&self, directive: &str) -> Result<ConfigMutationResult>;
-    async fn delete_config(&self, directive: &str) -> Result<ConfigMutationResult>;
+    async fn set_config(&self, directive: &str, etag: &str) -> Result<ConfigMutationResult>;
+    async fn delete_config(&self, directive: &str, etag: &str) -> Result<ConfigMutationResult>;
     async fn config_help(
         &self,
         subsystem: Option<&str>,
@@ -255,7 +256,8 @@ fn has_sensitive_keyword(key: &str) -> bool {
         || key.split('_').any(|part| part == "credential")
 }
 
-fn is_sensitive_key(key: &str) -> bool {
+/// Apply the same local redaction rules to structured and text configuration.
+pub fn is_sensitive_key(key: &str) -> bool {
     let key = key.trim().to_ascii_lowercase().replace(['-', '.'], "_");
     has_sensitive_keyword(&key) || SENSITIVE_FIELD_NAMES.contains(&key.as_str())
 }
@@ -293,16 +295,18 @@ fn redacted_value(key: &str, value: &str) -> String {
     }
 }
 
-fn document_map(input: &str, allow_bare_keys: bool) -> Result<BTreeMap<(String, String), String>> {
+fn document_map(
+    directives: impl IntoIterator<Item = ParsedDirective>,
+) -> BTreeMap<(String, String), String> {
     let mut values = BTreeMap::new();
-    for directive in parse_directives(input, allow_bare_keys)? {
+    for directive in directives {
         for (key, value) in directive.entries {
             if let Some(value) = value {
                 values.insert((directive.scope.clone(), key), value);
             }
         }
     }
-    Ok(values)
+    values
 }
 
 /// Validate the syntax accepted by the RustFS config mutation endpoints.
@@ -326,18 +330,46 @@ pub fn config_document_fields(input: &str) -> Result<Vec<(String, String)>> {
     Ok(fields)
 }
 
-/// Reject redacted placeholders before a full replacement can overwrite live secrets.
-pub fn validate_config_import(input: &str) -> Result<()> {
-    for directive in parse_directives(input, false)? {
-        for (key, value) in directive.entries {
-            if is_sensitive_key(&key) && value.as_deref() == Some("*redacted*") {
+/// Subsystems available to both V5 configuration sections and directive writes.
+pub const EDITABLE_CONFIG_SUBSYSTEMS: &[&str] = &[
+    "scanner",
+    "heal",
+    "storage_class",
+    "s3vectors_maintenance",
+    "identity_openid",
+];
+
+fn editable_directive(row: &ParsedDirective) -> bool {
+    let subsystem = row
+        .scope
+        .split_once(':')
+        .map_or(row.scope.as_str(), |(name, _)| name);
+    EDITABLE_CONFIG_SUBSYSTEMS.contains(&subsystem)
+}
+
+fn parse_import(input: &str) -> Result<Vec<ParsedDirective>> {
+    let directives = parse_directives(input, false)?;
+    for directive in &directives {
+        if !editable_directive(directive) {
+            return Err(Error::Config(format!(
+                "Only these configuration sections are editable through Admin V5: {}.",
+                EDITABLE_CONFIG_SUBSYSTEMS.join(", ")
+            )));
+        }
+        for (_, value) in &directive.entries {
+            if value.as_deref() == Some("*redacted*") {
                 return Err(Error::Config(
                     "Redacted secret placeholders cannot be imported".to_string(),
                 ));
             }
         }
     }
-    Ok(())
+    Ok(directives)
+}
+
+/// Reject non-editable sections and redaction markers before contacting the server.
+pub fn validate_config_import(input: &str) -> Result<()> {
+    parse_import(input).map(|_| ())
 }
 
 /// Redact secret-bearing fields in a RustFS line-oriented configuration document.
@@ -420,7 +452,7 @@ fn change(
 
 /// Build a client-side preflight diff for a set or delete mutation.
 pub fn config_mutation_diff(current: &str, directive: &str, delete: bool) -> Result<ConfigDiff> {
-    let current_values = document_map(current, false)?;
+    let current_values = document_map(parse_directives(current, false)?);
     let directives = parse_directives(directive, delete)?;
     let mut changes = Vec::new();
 
@@ -460,10 +492,31 @@ pub fn config_mutation_diff(current: &str, directive: &str, delete: bool) -> Res
     })
 }
 
-/// Build a client-side preflight diff for a full configuration replacement.
+/// V5 REPLACE resets only the editable sections. All other sections are preserved.
 pub fn config_import_diff(current: &str, replacement: &str) -> Result<ConfigDiff> {
-    let current_values = document_map(current, false)?;
-    let replacement_values = document_map(replacement, false)?;
+    let mut current = if current.trim().is_empty() {
+        Vec::new()
+    } else {
+        parse_directives(current, false)?
+    };
+    current.retain(editable_directive);
+    Ok(replacement_diff(current, parse_import(replacement)?))
+}
+
+/// Preview the full revision when a history entry includes its configuration.
+pub fn config_restore_diff(current: &str, revision: &str) -> Result<ConfigDiff> {
+    Ok(replacement_diff(
+        parse_directives(current, false)?,
+        parse_directives(revision, false)?,
+    ))
+}
+
+fn replacement_diff(
+    current: Vec<ParsedDirective>,
+    replacement: Vec<ParsedDirective>,
+) -> ConfigDiff {
+    let current_values = document_map(current);
+    let replacement_values = document_map(replacement);
     let keys = current_values
         .keys()
         .chain(replacement_values.keys())
@@ -479,15 +532,75 @@ pub fn config_import_diff(current: &str, replacement: &str) -> Result<ConfigDiff
             changes.push(change(scope, key, before, after));
         }
     }
-    Ok(ConfigDiff {
+    ConfigDiff {
         changes,
         replaces_full_config: true,
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_import_rejects_protected_rows_even_when_unchanged() {
+        let target = "notify_webhook:primary enable=on queue_limit=10";
+        let current = format!("scanner cycle=60\n{target}");
+        for rows in [
+            target.to_owned(),
+            format!("{target}\n{target}"),
+            "notify_webhook:primary enable=on\nnotify_webhook:primary queue_limit=10".into(),
+            "notify_webhook:primary queue_limit=10 enable=on".into(),
+            "notify_webhook:primary enable=on enable=on queue_limit=10".into(),
+            "identity_ldap".into(),
+            "notify_webhook:primary".into(),
+            "audit_webhook:logs enable=on".into(),
+            "identity_ldap server_addr=ldaps://example.invalid:636".into(),
+            "other_subsystem example=value".into(),
+        ] {
+            let input = format!("scanner cycle=61\n{rows}");
+            assert!(config_import_diff(&current, &input).is_err(), "{rows}");
+            assert!(validate_config_import(&input).is_err(), "{rows}");
+        }
+        assert!(config_import_diff(&current, target).is_err());
+        let restored = config_restore_diff(&current, "scanner cycle=60").unwrap();
+        assert_eq!(restored.changes.len(), 2);
+    }
+
+    #[test]
+    fn config_import_only_resets_omitted_editable_subsystems() {
+        let editable = concat!(
+            "scanner cycle=60\nheal bitrot_cycle=86400\nstorage_class standard=EC:2\n",
+            "s3vectors_maintenance enable=on\nidentity_openid:work config_url=https://issuer.invalid/discovery"
+        );
+        let current = format!(
+            "{editable}\nnotify_webhook:primary enable=on\naudit_webhook:logs enable=on\nidentity_ldap enable=on\nother_subsystem example=value"
+        );
+        assert!(validate_config_import(editable).is_ok());
+        assert!(
+            config_import_diff(&current, editable)
+                .unwrap()
+                .changes
+                .is_empty()
+        );
+        let diff = config_import_diff(&current, "scanner cycle=61").unwrap();
+        assert!(diff.replaces_full_config);
+        assert_eq!(diff.changes.len(), 5);
+        assert_eq!(diff.changes.iter().filter(|c| c.after.is_none()).count(), 4);
+        assert!(
+            diff.changes
+                .iter()
+                .any(|c| c.scope == "scanner" && c.after.as_deref() == Some("61"))
+        );
+    }
+
+    #[test]
+    fn config_import_can_populate_an_empty_export_but_not_import_empty_input() {
+        let diff = config_import_diff("", "scanner cycle=61").unwrap();
+        assert_eq!(diff.changes.len(), 1);
+        assert!(diff.changes[0].before.is_none());
+        assert!(config_import_diff("scanner cycle=60", "  ").is_err());
+    }
 
     #[test]
     fn validates_assignments_without_echoing_secret_values() {
@@ -511,6 +624,7 @@ mod tests {
     #[test]
     fn config_get_preserves_only_env_assignments_and_redacts_named_target_secrets() {
         let document = ConfigDocument {
+            etag: String::new(),
             content: concat!(
                 "# no assignment\n",
                 "# RUSTFS_SCANNER_SPEED\n",
@@ -626,6 +740,8 @@ mod tests {
 
     #[test]
     fn import_rejects_redacted_secret_placeholders() {
+        assert!(validate_config_import("scanner speed=*redacted*").is_err());
+        assert!(validate_config_import("scanner speed=normal").is_ok());
         let error = validate_config_import(
             r#"identity_openid client_id="console" client_secret="*redacted*""#,
         )

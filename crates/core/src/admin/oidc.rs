@@ -38,6 +38,11 @@ pub struct OidcProvider {
     pub claim_prefix: String,
     pub role_policy: String,
     pub groups_claim: String,
+    // Retain group restrictions for updates without changing the versioned CLI output.
+    #[serde(default, skip_serializing)]
+    pub allowed_groups: Vec<String>,
+    #[serde(default, skip_serializing)]
+    pub allowed_groups_claim: String,
     pub roles_claim: String,
     pub email_claim: String,
     pub username_claim: String,
@@ -113,6 +118,10 @@ pub struct OidcValidationRequest {
     pub claim_prefix: String,
     pub role_policy: String,
     pub groups_claim: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_groups: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub allowed_groups_claim: String,
     pub roles_claim: String,
     pub email_claim: String,
     pub username_claim: String,
@@ -140,6 +149,8 @@ impl OidcValidationRequest {
             claim_prefix: String::new(),
             role_policy: String::new(),
             groups_claim: "groups".to_string(),
+            allowed_groups: Vec::new(),
+            allowed_groups_claim: String::new(),
             roles_claim: "roles".to_string(),
             email_claim: "email".to_string(),
             username_claim: "preferred_username".to_string(),
@@ -164,6 +175,8 @@ impl OidcValidationRequest {
             claim_prefix: request.claim_prefix.clone(),
             role_policy: request.role_policy.clone(),
             groups_claim: request.groups_claim.clone(),
+            allowed_groups: request.allowed_groups.clone(),
+            allowed_groups_claim: request.allowed_groups_claim.clone(),
             roles_claim: request.roles_claim.clone(),
             email_claim: request.email_claim.clone(),
             username_claim: request.username_claim.clone(),
@@ -262,6 +275,10 @@ pub struct OidcMutationRequest {
     pub claim_prefix: String,
     pub role_policy: String,
     pub groups_claim: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_groups: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub allowed_groups_claim: String,
     pub roles_claim: String,
     pub email_claim: String,
     pub username_claim: String,
@@ -328,6 +345,8 @@ impl OidcMutationRequest {
             claim_prefix: String::new(),
             role_policy: String::new(),
             groups_claim: "groups".to_string(),
+            allowed_groups: Vec::new(),
+            allowed_groups_claim: String::new(),
             roles_claim: "roles".to_string(),
             email_claim: "email".to_string(),
             username_claim: "preferred_username".to_string(),
@@ -352,6 +371,8 @@ impl OidcMutationRequest {
             claim_prefix: provider.claim_prefix.clone(),
             role_policy: provider.role_policy.clone(),
             groups_claim: provider.groups_claim.clone(),
+            allowed_groups: provider.allowed_groups.clone(),
+            allowed_groups_claim: provider.allowed_groups_claim.clone(),
             roles_claim: provider.roles_claim.clone(),
             email_claim: provider.email_claim.clone(),
             username_claim: provider.username_claim.clone(),
@@ -485,6 +506,8 @@ mod tests {
             claim_prefix: String::new(),
             role_policy: String::new(),
             groups_claim: "groups".to_string(),
+            allowed_groups: Vec::new(),
+            allowed_groups_claim: String::new(),
             roles_claim: "roles".to_string(),
             email_claim: "email".to_string(),
             username_claim: "preferred_username".to_string(),

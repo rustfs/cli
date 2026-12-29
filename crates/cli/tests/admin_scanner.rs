@@ -64,6 +64,7 @@ fn scanner_status_json_is_typed_v3_output() {
         .args(["--json", "admin", "scanner", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -83,7 +84,7 @@ fn scanner_status_json_is_typed_v3_output() {
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
     assert_eq!(request.method, "GET");
-    assert_eq!(request.target, "/rustfs/admin/v3/scanner/status");
+    assert_eq!(request.target, "/rustfs/admin/v5/scanner?view=DETAIL");
     handle.join().expect("admin test server finished");
 }
 
@@ -128,6 +129,7 @@ fn scanner_status_human_output_makes_stale_empty_and_partial_states_explicit() {
             .args(["admin", "scanner", "status", "myalias"])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 
@@ -158,6 +160,7 @@ fn scanner_status_permission_denial_and_unsupported_have_distinct_exit_codes() {
             .args(["--json", "admin", "scanner", "status", "myalias"])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 
@@ -180,6 +183,7 @@ fn scanner_status_rejects_malformed_payload() {
         .args(["admin", "scanner", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -194,6 +198,7 @@ fn run_scanner(args: &[&str], endpoint: &str) -> std::process::Output {
         .args(args)
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", endpoint)
         .output()
         .expect("run rc scanner command")
 }
@@ -245,10 +250,15 @@ fn scanner_cycle_reset_requires_yes_before_contacting_server() {
 
 #[test]
 fn scanner_cycle_reset_posts_full_rescan_and_reports_acknowledgement() {
-    let ack = r#"{"status":"reset","mode":"full-rescan"}"#;
+    let ack = r#"{"name":"operations/reset-scanner-1","done":false,"metadata":{"state":"RUNNING","target":"scanner"}}"#;
     for json in [false, true] {
-        let (endpoint, receiver, handle) =
-            start_admin_response_test_server("200 OK", "application/json", ack.to_string());
+        let (endpoint, receiver, handle) = admin_support::start_admin_sequence_test_server(vec![
+            (
+                "200 OK",
+                r#"{"name":"scanner","state":"RUNNING","etag":"\"rev\""}"#,
+            ),
+            ("200 OK", ack),
+        ]);
         let mut args = vec!["reset", "cycle", "myalias", "--yes"];
         if json {
             args.push("--json");
@@ -261,20 +271,23 @@ fn scanner_cycle_reset_posts_full_rescan_and_reports_acknowledgement() {
         );
         if json {
             let value: Value = serde_json::from_slice(&output.stdout).expect("cycle reset JSON");
-            assert_eq!(value["type"], "scanner_cycle_reset");
             assert_eq!(
-                value["data"],
-                serde_json::from_str::<Value>(ack).expect("ack")
+                value,
+                serde_json::from_str::<Value>(ack).expect("operation")
             );
-            assert_valid_v3(&value);
         } else {
-            assert!(String::from_utf8_lossy(&output.stdout).contains("Scanner cycle state reset"));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("operations/reset-scanner-1"));
         }
+        let read = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scanner revision");
+        assert_eq!(read.method, "GET");
+        assert_eq!(read.target, "/rustfs/admin/v5/scanner");
         let request = receiver
             .recv_timeout(Duration::from_secs(5))
             .expect("reset request");
         assert_eq!(request.method, "POST");
-        assert_eq!(request.target, "/rustfs/admin/v3/scanner/cycle-state/reset");
+        assert_eq!(request.target, "/rustfs/admin/v5/scanner:resetCycle");
         assert!(
             request
                 .headers
@@ -289,7 +302,7 @@ fn scanner_cycle_reset_posts_full_rescan_and_reports_acknowledgement() {
         );
         assert_eq!(
             serde_json::from_slice::<Value>(&request.body).expect("request JSON"),
-            serde_json::json!({"mode": "full-rescan"})
+            serde_json::json!({"etag":"\"rev\"","reason":"Operator requested a full scanner cycle via rc"})
         );
         handle.join().expect("server finished");
     }

@@ -1,25 +1,18 @@
 //! Wire-level tests against a local HTTP server: signing, routes, query
 //! encoding, the plaintext body, and the fixture-pinned responses.
 
-use super::*;
+use crate::admin::AdminClient;
 use rc_core::Alias;
 use rc_core::admin::{
-    PathStyle, SkipExisting, SourceCredentialsRequest, SourceProvider, SourceRequest, TlsRequest,
+    BackfillStartRequest, OnDemandMigrationConfigRequest, PathStyle, SkipExisting,
+    SourceCredentialsRequest, SourceProvider, SourceRequest, TlsRequest,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use zeroize::Zeroizing;
 
 const SET_REQUEST: &str =
     include_str!("../../../../core/tests/fixtures/on_demand_migration/set_request.json");
-const SET_RESPONSE: &str =
-    include_str!("../../../../core/tests/fixtures/on_demand_migration/set_response.json");
-const GET_RESPONSE: &str =
-    include_str!("../../../../core/tests/fixtures/on_demand_migration/get_response.json");
-const STATUS: &str =
-    include_str!("../../../../core/tests/fixtures/on_demand_migration/status.json");
-const BACKFILL_JOB: &str =
-    include_str!("../../../../core/tests/fixtures/on_demand_migration/backfill_job.json");
-
 struct Captured {
     method: String,
     target: String,
@@ -63,12 +56,23 @@ async fn server(
             };
             let headers = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
             let mut request_line = headers.lines().next().unwrap().split_whitespace();
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: aws4-hmac-sha256")
+            );
             requests.push(Captured {
                 method: request_line.next().unwrap().to_string(),
                 target: request_line.next().unwrap().to_string(),
                 headers: headers.clone(),
                 body: bytes[header_end..].to_vec(),
             });
+            let body = if body.contains("REQUEST_ID") {
+                let input: Value = serde_json::from_slice(&bytes[header_end..]).unwrap();
+                body.replace("REQUEST_ID", input["requestId"].as_str().unwrap())
+            } else {
+                body
+            };
             let payload = if status == 204 { String::new() } else { body };
             stream
                 .write_all(
@@ -83,8 +87,11 @@ async fn server(
         }
         requests
     });
-    let mut client =
-        AdminClient::new(&Alias::new("a", &endpoint, "test-access", "test-secret")).unwrap();
+    let mut client = AdminClient::with_management_endpoint(
+        &Alias::new("a", "http://127.0.0.1:1", "test-access", "test-secret"),
+        Some(&endpoint),
+    )
+    .unwrap();
     client.http_client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -112,83 +119,147 @@ fn fixture_request() -> OnDemandMigrationConfigRequest {
     request
 }
 
-#[tokio::test]
-async fn set_signs_a_put_with_the_fixture_body_and_dry_run_query() {
-    let (client, server) = server(vec![(200, SET_RESPONSE.to_string())]).await;
-    let result = client
-        .set_on_demand_migration("photos", &fixture_request(), true)
-        .await
-        .unwrap();
-    assert_eq!(result.bucket, "photos");
-    assert!(result.probe.unwrap().reachable);
-    let requests = server.await.unwrap();
-    let request = &requests[0];
-    assert_eq!(request.method, "PUT");
+const TAG: &str = r#""aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#;
+const RUN: &str = "11111111-1111-4111-8111-111111111111";
+
+fn config() -> Value {
+    json!({"name":"buckets/photos/migration","bucketIncarnationId":RUN,"configured":false,"credentialsConfigured":false,"enabled":false,"etag":TAG})
+}
+fn status() -> Value {
+    json!({"name":"buckets/photos/migrationStatus","bucketIncarnationId":RUN,"configured":true,"enabled":true,"moduleEnabled":true,"queueDepth":"1","inflightPulls":"0","etag":TAG})
+}
+fn job() -> Value {
+    json!({"name":"buckets/photos/backfill","bucketIncarnationId":RUN,"job":{"runId":RUN,"state":"RUNNING"}})
+}
+fn response(v: Value) -> (u16, String) {
+    (200, v.to_string())
+}
+fn captured(request: &Captured, method: &str, path: &str) -> Value {
+    assert_eq!(request.method, method);
     assert_eq!(
         request.target,
-        "/rustfs/admin/v3/on-demand-migration/photos?dry-run=true"
+        format!("/rustfs/admin/v5/buckets/photos/{path}")
     );
-    let lower = request.headers.to_ascii_lowercase();
-    assert!(lower.contains("authorization: aws4-hmac-sha256"));
-    assert!(lower.contains("content-type: application/json"));
-    let body: Value = serde_json::from_slice(&request.body).unwrap();
-    let expected: Value = serde_json::from_str(SET_REQUEST).unwrap();
-    assert_eq!(body, expected);
+    if method == "GET" {
+        assert!(request.body.is_empty());
+        return Value::Null;
+    }
+    let mut body: Value = serde_json::from_slice(&request.body).unwrap();
+    let id = body.as_object_mut().unwrap().remove("requestId").unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(id.as_str().unwrap())
+            .unwrap()
+            .get_version_num(),
+        4
+    );
+    body
 }
 
 #[tokio::test]
-async fn set_without_dry_run_has_no_query_and_encodes_the_bucket() {
-    let (client, server) = server(vec![(200, SET_RESPONSE.to_string())]).await;
+async fn set_signs_a_conditional_patch_with_separate_credentials_and_dry_run() {
+    let (client, task) = server(vec![response(config()), response(config())]).await;
+    let fixture: Value = serde_json::from_str(SET_REQUEST).unwrap();
+    let request = fixture_request();
+    assert_eq!(
+        client
+            .v5_migration_set("photos", &request, true)
+            .await
+            .unwrap(),
+        config()
+    );
+    let calls = task.await.unwrap();
+    captured(&calls[0], "GET", "migration");
+    let r = &calls[1];
+    assert_eq!(r.method, "PATCH");
+    assert_eq!(
+        r.target,
+        "/rustfs/admin/v5/buckets/photos/migration?updateMask=enabled%2Csource%2Cfilter%2Cpolicy%2Ccredentials&validateOnly=true"
+    );
+    assert!(r.headers.to_ascii_lowercase().contains("application/json"));
+    let body: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(
+        body,
+        json!({"name":"buckets/photos/migration","etag":TAG,"enabled":true,"source":{"provider":"MINIO","bucket":"legacy-photos","endpoint":"https://source.example.com:9000","region":"us-east-1","pathStyle":"AUTO","options":{"skipTlsVerify":false,"caCertPem":null}},"credentials":{"accessKey":"AKIASOURCE","secretKey":"sourceSecretKey123","sessionToken":null},"filter":fixture["filter"],"policy":fixture["policy"]})
+    );
+}
+
+#[tokio::test]
+async fn set_without_dry_run_uses_request_id_and_encodes_the_bucket() {
+    let mut current = config();
+    current["name"] = json!("buckets/legacy%20photos/migration");
+    let (client, task) = server(vec![response(current.clone()), response(current)]).await;
     client
-        .set_on_demand_migration("my.bucket", &fixture_request(), false)
+        .v5_migration_set("legacy photos", &fixture_request(), false)
         .await
         .unwrap();
-    let requests = server.await.unwrap();
+    let calls = task.await.unwrap();
     assert_eq!(
-        requests[0].target,
-        "/rustfs/admin/v3/on-demand-migration/my.bucket"
+        calls[0].target,
+        "/rustfs/admin/v5/buckets/legacy%20photos/migration"
     );
+    let r = &calls[1];
+    assert_eq!(r.method, "PATCH");
+    let url = url::Url::parse(&format!("http://localhost{}", r.target)).unwrap();
+    assert_eq!(
+        url.path(),
+        "/rustfs/admin/v5/buckets/legacy%20photos/migration"
+    );
+    let query = url
+        .query_pairs()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        query["updateMask"],
+        "enabled,source,filter,policy,credentials"
+    );
+    assert_eq!(
+        uuid::Uuid::parse_str(&query["requestId"])
+            .unwrap()
+            .get_version_num(),
+        4
+    );
+    assert_ne!(query.get("validateOnly").map(|s| s.as_ref()), Some("true"));
 }
 
 #[tokio::test]
 async fn get_and_status_use_their_routes_and_parse_fixtures() {
-    let (client, server) = server(vec![
-        (200, GET_RESPONSE.to_string()),
-        (200, STATUS.to_string()),
-    ])
-    .await;
-    let config = client.get_on_demand_migration("photos").await.unwrap();
-    assert_eq!(config.updated_at.as_deref(), Some("2026-09-02T10:00:00Z"));
-    let status = client.on_demand_migration_status("photos").await.unwrap();
-    assert_eq!(status.served_by_source_ratio, None);
-    assert_eq!(status.queue_depth, 1);
-    let requests = server.await.unwrap();
-    assert_eq!(requests[0].method, "GET");
+    let (client, task) = server(vec![response(config()), response(status())]).await;
     assert_eq!(
-        requests[0].target,
-        "/rustfs/admin/v3/on-demand-migration/photos"
+        client.v5_migration("photos", "get", None).await.unwrap(),
+        config()
     );
     assert_eq!(
-        requests[1].target,
-        "/rustfs/admin/v3/on-demand-migration/photos/status"
+        client.v5_migration("photos", "status", None).await.unwrap(),
+        status()
+    );
+    let calls = task.await.unwrap();
+    captured(&calls[0], "GET", "migration");
+    captured(&calls[1], "GET", "migrationStatus");
+}
+
+#[tokio::test]
+async fn delete_resets_the_observed_revision() {
+    let (client, task) = server(vec![response(config()), response(json!({}))]).await;
+    assert_eq!(
+        client.v5_migration("photos", "remove", None).await.unwrap(),
+        json!({})
+    );
+    let calls = task.await.unwrap();
+    captured(&calls[0], "GET", "migration");
+    assert_eq!(
+        captured(&calls[1], "POST", "migration:reset"),
+        json!({"etag":TAG})
     );
 }
 
 #[tokio::test]
-async fn delete_accepts_no_content() {
-    let (client, server) = server(vec![(204, String::new())]).await;
-    client.delete_on_demand_migration("photos").await.unwrap();
-    let requests = server.await.unwrap();
-    assert_eq!(requests[0].method, "DELETE");
-    assert!(requests[0].body.is_empty());
-}
-
-#[tokio::test]
-async fn backfill_routes_carry_the_op_selector_and_optional_body() {
-    let (client, server) = server(vec![
-        (200, BACKFILL_JOB.to_string()),
-        (200, BACKFILL_JOB.to_string()),
-        (200, BACKFILL_JOB.to_string()),
+async fn backfill_routes_bind_observed_status_and_run_id() {
+    let op = json!({"name":"operations/start-bucket-backfill-REQUEST_ID","done":false,"metadata":{"target":"buckets/photos/backfill","runId":RUN,"state":"RUNNING"}});
+    let (client, task) = server(vec![
+        response(status()),
+        response(op.clone()),
+        response(job()),
+        response(job()),
+        response(job()),
     ])
     .await;
     let request = BackfillStartRequest {
@@ -196,132 +267,148 @@ async fn backfill_routes_carry_the_op_selector_and_optional_body() {
         skip_existing: Some(SkipExisting::EtagOrSize),
         dry_run: true,
     };
-    let started = client
-        .start_on_demand_migration_backfill("photos", &request)
+    let receipt = client
+        .v5_migration("photos", "start", Some(&request))
         .await
         .unwrap();
-    assert_eq!(started.job.unwrap().state, "running");
-    client
-        .cancel_on_demand_migration_backfill("photos")
-        .await
-        .unwrap();
-    client
-        .on_demand_migration_backfill_status("photos")
-        .await
-        .unwrap();
-    let requests = server.await.unwrap();
-    assert_eq!(requests[0].method, "POST");
+    assert_eq!(receipt["metadata"], op["metadata"]);
     assert_eq!(
-        requests[0].target,
-        "/rustfs/admin/v3/on-demand-migration/photos/backfill?op=start"
+        client.v5_migration("photos", "cancel", None).await.unwrap(),
+        job()
     );
-    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert_eq!(
-        body,
-        serde_json::json!({"prefix":"photos/","skip_existing":"etag_or_size","dry_run":true})
+        client
+            .v5_migration("photos", "backfill", None)
+            .await
+            .unwrap(),
+        job()
     );
-    assert_eq!(requests[1].method, "POST");
+    let calls = task.await.unwrap();
+    let input: Value = serde_json::from_slice(&calls[1].body).unwrap();
     assert_eq!(
-        requests[1].target,
-        "/rustfs/admin/v3/on-demand-migration/photos/backfill?op=cancel"
+        receipt["name"],
+        format!(
+            "operations/start-bucket-backfill-{}",
+            input["requestId"].as_str().unwrap()
+        )
     );
-    assert!(requests[1].body.is_empty());
-    assert_eq!(requests[2].method, "GET");
+    captured(&calls[0], "GET", "migrationStatus");
     assert_eq!(
-        requests[2].target,
-        "/rustfs/admin/v3/on-demand-migration/photos/backfill"
+        captured(&calls[1], "POST", "backfill:start"),
+        json!({"etag":TAG,"dryRun":true,"prefix":"photos/","skipExisting":false})
     );
+    captured(&calls[2], "GET", "backfill");
+    assert_eq!(
+        captured(&calls[3], "POST", "backfill:cancel"),
+        json!({"runId":RUN})
+    );
+    captured(&calls[4], "GET", "backfill");
 }
 
 #[tokio::test]
 async fn route_absence_is_reported_as_unsupported_not_as_not_found() {
-    let (client, server) = server(vec![(404, String::new())]).await;
-    let error = client.get_on_demand_migration("photos").await.unwrap_err();
-    assert_eq!(error.exit_code(), 7);
-    assert!(error.to_string().contains(UNSUPPORTED_MESSAGE));
-    server.await.unwrap();
+    for status in [405, 501] {
+        let (client, task) = server(vec![(status, String::new())]).await;
+        assert_eq!(
+            client
+                .v5_migration("photos", "get", None)
+                .await
+                .unwrap_err()
+                .exit_code(),
+            7
+        );
+        task.await.unwrap();
+    }
 }
 
 #[tokio::test]
 async fn unset_configuration_is_not_found() {
-    let (client, server) = server(vec![(
+    let (client, task) = server(vec![(
         404,
-        r#"{"Code":"NoSuchConfiguration","Message":"on-demand migration is not configured for bucket photos"}"#.into(),
+        json!({"error":{"status":"NOT_FOUND"}}).to_string(),
     )])
     .await;
-    let error = client.get_on_demand_migration("photos").await.unwrap_err();
-    assert_eq!(error.exit_code(), 5);
-    assert!(error.to_string().contains("NoSuchConfiguration"));
-    server.await.unwrap();
+    assert_eq!(
+        client
+            .v5_migration("photos", "get", None)
+            .await
+            .unwrap_err()
+            .exit_code(),
+        5
+    );
+    task.await.unwrap();
 }
 
 #[tokio::test]
 async fn backfill_conflict_and_source_unreachable_keep_their_classes() {
-    let (client, server) = server(vec![
-        (
-            409,
-            r#"{"Code":"OnDemandMigrationBackfillRunning","Message":"a backfill job is already running"}"#.into(),
-        ),
-        (
-            400,
-            r#"{"Code":"OnDemandMigrationSourceUnreachable","Message":"connect"}"#.into(),
-        ),
-        (403, r#"{"Code":"AccessDenied","Message":"licence"}"#.into()),
+    let (client, task) = server(vec![
+        response(status()),
+        (409, String::new()),
+        response(config()),
+        (503, String::new()),
+        response(config()),
+        (403, String::new()),
     ])
     .await;
-    let conflict = client
-        .start_on_demand_migration_backfill("photos", &BackfillStartRequest::default())
-        .await
-        .unwrap_err();
-    assert_eq!(conflict.exit_code(), 6);
-    let unreachable = client
-        .set_on_demand_migration("photos", &fixture_request(), true)
-        .await
-        .unwrap_err();
-    assert_eq!(unreachable.exit_code(), 3);
-    let licence = client
-        .set_on_demand_migration("photos", &fixture_request(), false)
-        .await
-        .unwrap_err();
-    assert_eq!(licence.exit_code(), 4);
-    server.await.unwrap();
+    assert_eq!(
+        client
+            .v5_migration("photos", "start", Some(&BackfillStartRequest::default()))
+            .await
+            .unwrap_err()
+            .exit_code(),
+        6
+    );
+    assert_eq!(
+        client
+            .v5_migration_set("photos", &fixture_request(), true)
+            .await
+            .unwrap_err()
+            .exit_code(),
+        3
+    );
+    assert_eq!(
+        client
+            .v5_migration_set("photos", &fixture_request(), false)
+            .await
+            .unwrap_err()
+            .exit_code(),
+        4
+    );
+    task.await.unwrap();
 }
 
 #[tokio::test]
 async fn error_bodies_never_echo_the_admin_credentials() {
-    let (client, server) = server(vec![(
-        400,
-        r#"{"Code":"InvalidArgument","Message":"signed with test-secret by test-access"}"#.into(),
+    let (client, task) = server(vec![(
+        403,
+        json!({"error":{"message":"test-access test-secret"}}).to_string(),
     )])
     .await;
-    let error = client.get_on_demand_migration("photos").await.unwrap_err();
-    let text = error.to_string();
-    assert!(!text.contains("test-secret"));
-    assert!(!text.contains("test-access"));
-    assert!(text.contains("[REDACTED]"));
-    server.await.unwrap();
+    let err = client
+        .v5_migration("photos", "get", None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 4);
+    assert!(!format!("{err:?} {err}").contains("test-"));
+    task.await.unwrap();
 }
 
 #[tokio::test]
 async fn invalid_bucket_or_config_never_reaches_the_network() {
-    let (client, server) = server(vec![]).await;
+    let (client, task) = server(vec![]).await;
+    assert!(matches!(
+        client.v5_migration("a/b", "get", None).await,
+        Err(rc_core::Error::General(_) | rc_core::Error::InvalidPath(_))
+    ));
+    let mut r = fixture_request();
+    r.source.endpoint = None;
     assert_eq!(
         client
-            .get_on_demand_migration("a/b")
+            .v5_migration_set("photos", &r, false)
             .await
             .unwrap_err()
             .exit_code(),
         2
     );
-    let mut request = fixture_request();
-    request.source.endpoint = None;
-    assert_eq!(
-        client
-            .set_on_demand_migration("photos", &request, false)
-            .await
-            .unwrap_err()
-            .exit_code(),
-        2
-    );
-    assert!(server.await.unwrap().is_empty());
+    assert!(task.await.unwrap().is_empty());
 }

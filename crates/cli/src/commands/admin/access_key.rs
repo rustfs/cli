@@ -9,11 +9,12 @@ use super::get_admin_client;
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
 use rc_core::Error;
+#[cfg(test)]
+use rc_core::admin::AccessKeyInfo;
 use rc_core::admin::{
-    AccessKeyDetails, AccessKeyInfo, AccessKeyListType, AccessKeyProvider, AccessKeyRecord,
-    AdminApi, BulkAccessKeyApi, BulkAccessKeyQuery, CapabilityApi, CapabilityAvailability,
-    IAM_ACCESS_KEYS_BULK_CAPABILITY, MAX_IAM_ACCESS_KEY_RESULTS, MAX_IAM_ACCESS_KEY_SELECTORS,
-    OpenIdAccessKeyInfo,
+    AccessKeyListType, AccessKeyProvider, AccessKeyRecord, BulkAccessKeyApi, BulkAccessKeyQuery,
+    CapabilityApi, CapabilityAvailability, IAM_ACCESS_KEYS_BULK_CAPABILITY,
+    MAX_IAM_ACCESS_KEY_RESULTS, MAX_IAM_ACCESS_KEY_SELECTORS,
 };
 
 const DEFAULT_PAGE_LIMIT: usize = 1_000;
@@ -587,101 +588,12 @@ async fn execute_info(args: InfoArgs, formatter: &Formatter) -> ExitCode {
         Err(code) => return code,
     };
 
-    match client.get_access_key_info(&args.access_key).await {
-        Ok(info) => {
-            if formatter.is_json() {
-                formatter.json(&info);
-            } else {
-                print_access_key_info(&info, formatter);
-            }
-            ExitCode::Success
-        }
-        Err(rc_core::Error::NotFound(_)) => {
-            formatter.error(&format!("Access key '{}' not found", args.access_key));
-            ExitCode::NotFound
-        }
-        Err(e) if is_access_key_not_found_error(&e) => {
-            formatter.error(&format!("Access key '{}' not found", args.access_key));
-            ExitCode::NotFound
-        }
-        Err(e) => formatter.fail(
-            ExitCode::GeneralError,
-            &format!("Failed to get access key info: {e}"),
-        ),
-    }
+    super::emit_v5(client.v5_access_key(&args.access_key).await, formatter)
 }
 
+#[cfg(test)]
 fn is_access_key_not_found_error(error: &rc_core::Error) -> bool {
     error.to_string().contains("access key not exist")
-}
-
-fn print_access_key_info(info: &AccessKeyInfo, formatter: &Formatter) {
-    let styled_key = formatter.style_name(&info.access_key);
-    formatter.println(&format!("Access Key:    {styled_key}"));
-    formatter.println(&format!("User Type:     {}", info.user_type));
-    formatter.println(&format!("Provider:      {}", info.user_provider));
-
-    print_common_info(&info.info, formatter);
-
-    if let Some(username) = &info.ldap_specific_info.username {
-        formatter.println(&format!("LDAP Username: {username}"));
-    }
-
-    print_openid_info(&info.open_id_specific_info, formatter);
-}
-
-fn print_common_info(info: &AccessKeyDetails, formatter: &Formatter) {
-    if let Some(parent) = &info.parent_user {
-        formatter.println(&format!("Parent User:   {parent}"));
-    }
-
-    if let Some(status) = &info.account_status {
-        formatter.println(&format!("Status:        {status}"));
-    }
-
-    if let Some(expiration) = &info.expiration {
-        formatter.println(&format!("Expiration:    {expiration}"));
-    }
-
-    if let Some(name) = &info.name {
-        formatter.println(&format!("Name:          {name}"));
-    }
-
-    if let Some(description) = &info.description {
-        formatter.println(&format!("Description:   {description}"));
-    }
-
-    if let Some(implied_policy) = info.implied_policy {
-        formatter.println(&format!("Implied Policy: {implied_policy}"));
-    }
-
-    if let Some(policy) = &info.policy {
-        formatter.println("");
-        formatter.println("Policy:");
-        formatter.println(policy);
-    }
-}
-
-fn print_openid_info(info: &OpenIdAccessKeyInfo, formatter: &Formatter) {
-    if let Some(config_name) = &info.config_name {
-        formatter.println(&format!("OpenID Config: {config_name}"));
-    }
-
-    if let Some(user_id) = &info.user_id {
-        formatter.println(&format!("OpenID User:   {user_id}"));
-    }
-
-    if let Some(user_id_claim) = &info.user_id_claim {
-        formatter.println(&format!("User Claim:    {user_id_claim}"));
-    }
-
-    if let Some(display_name) = &info.display_name {
-        formatter.println(&format!("Display Name:  {display_name}"));
-    }
-
-    if let Some(display_name_claim) = &info.display_name_claim {
-        formatter.println(&format!("Display Claim: {display_name_claim}"));
-    }
 }
 
 #[cfg(test)]

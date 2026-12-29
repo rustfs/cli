@@ -7,6 +7,8 @@
 #![cfg(not(windows))]
 
 mod admin_support;
+#[path = "admin_account/v5.rs"]
+mod v5;
 
 use std::fs;
 use std::process::Command;
@@ -24,9 +26,24 @@ use admin_support::{
 /// usage error being asserted.
 const UNREACHABLE_ENDPOINT: &str = "http://127.0.0.1:1";
 
-const ACCOUNT_INFO_BODY: &str = r#"{"access_key":"admin","identity_type":"root","is_admin":true,"status":"enabled","credentials_source":"env","mutable":{"password":false,"username":false},"mfa":{"enabled":false,"pending":false,"recovery_codes_remaining":0,"enrollment_available":true}}"#;
-
-const RECOVERY_CODES_BODY: &str = r#"{"recovery_codes":["AAAA1111BBBB2222CCCC","DDDD3333EEEE4444FFFF"],"generated_at":"2026-01-01T00:00:00Z"}"#;
+const ACCOUNT_INFO_BODY: &str = r#"{"name":"account","accessKey":"admin","isOwner":true}"#;
+const USER: &str =
+    r#"{"name":"users/analyst","accessKey":"analyst","status":"ENABLED","etag":"\"user-1\""}"#;
+const RECOVERY_CODES_BODY: &str = r#"{"recoveryCodes":["AAAA1111BBBB2222CCCC","DDDD3333EEEE4444FFFF"],"generateTime":"2026-01-01T00:00:00Z"}"#;
+fn assert_read(
+    receiver: &std::sync::mpsc::Receiver<admin_support::CapturedAdminRequest>,
+    path: &str,
+) {
+    let request = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(request.method, "GET");
+    assert_eq!(request.target, format!("/rustfs/admin/v5/{path}"));
+    assert!(
+        request
+            .headers
+            .to_lowercase()
+            .contains("authorization: aws4-hmac-sha256")
+    );
+}
 
 fn rc() -> Command {
     Command::new(rc_binary())
@@ -44,7 +61,8 @@ fn account_info_succeeds_against_a_server_that_answers() {
     let output = rc()
         .args(["--json", "admin", "account", "info", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -58,7 +76,7 @@ fn account_info_succeeds_against_a_server_that_answers() {
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
     assert_eq!(request.method, "GET");
-    assert_eq!(request.target, "/rustfs/admin/v3/account/info");
+    assert_eq!(request.target, "/rustfs/admin/v5/account");
     handle.join().expect("admin test server finished");
 }
 
@@ -74,7 +92,8 @@ fn account_info_reports_auth_error_when_the_server_refuses() {
     let output = rc()
         .args(["--json", "admin", "account", "info", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -109,6 +128,7 @@ fn account_passwd_rejects_two_sources_for_one_secret_before_connecting() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", UNREACHABLE_ENDPOINT)
         .output()
         .expect("run rc command");
 
@@ -128,7 +148,10 @@ fn account_passwd_sends_a_secret_longer_than_the_former_thirty_three_byte_bound(
     fs::write(&current, "old-password\n").expect("write current password");
     fs::write(&new, format!("{long_secret}\n")).expect("write new password");
 
-    let (endpoint, receiver, handle) = start_admin_test_server(r#"{"sessions_revoked":0}"#);
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("200 OK", v5::AVAILABLE),
+        ("200 OK", r#"{"sessionsRevoked":false}"#),
+    ]);
 
     let output = rc()
         .args([
@@ -143,7 +166,8 @@ fn account_passwd_sends_a_secret_longer_than_the_former_thirty_three_byte_bound(
             new.to_str().expect("utf-8 path"),
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -153,6 +177,7 @@ fn account_passwd_sends_a_secret_longer_than_the_former_thirty_three_byte_bound(
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_read(&receiver, "apiCapabilities");
     let request = receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
@@ -165,14 +190,11 @@ fn account_passwd_sends_a_secret_longer_than_the_former_thirty_three_byte_bound(
 }
 
 #[test]
-fn account_passwd_json_succeeds_when_the_optional_identity_lookup_fails() {
+fn account_passwd_json_succeeds_without_an_identity_lookup() {
     let config_dir = tempfile::tempdir().expect("create config dir");
     let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
-        ("200 OK", r#"{"sessions_revoked":3}"#),
-        (
-            "403 Forbidden",
-            r#"{"Code":"AccessDenied","Message":"identity lookup denied"}"#,
-        ),
+        ("200 OK", v5::AVAILABLE),
+        ("200 OK", r#"{"sessionsRevoked":true}"#),
     ]);
 
     let output = rc()
@@ -188,7 +210,8 @@ fn account_passwd_json_succeeds_when_the_optional_identity_lookup_fails() {
             "RC_TEST_NEW",
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .env("RC_TEST_CURRENT", "old-password")
         .env("RC_TEST_NEW", "new-password")
         .output()
@@ -203,22 +226,22 @@ fn account_passwd_json_succeeds_when_the_optional_identity_lookup_fails() {
     let json: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("password change JSON output");
     assert_eq!(json["success"], true);
-    assert_eq!(json["sessions_revoked"], 3);
+    assert_eq!(json["sessions_revoked"], true);
     assert!(
         json.get("access_key").is_none(),
-        "an optional identity lookup failure must omit the key, output: {json}"
+        "a password receipt must omit the key, output: {json}"
     );
 
+    assert_read(&receiver, "apiCapabilities");
     let password_request = receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("captured password request");
     assert_eq!(password_request.method, "POST");
-    assert_eq!(password_request.target, "/rustfs/admin/v3/account/password");
-    let identity_request = receiver
-        .recv_timeout(Duration::from_secs(5))
-        .expect("captured identity request");
-    assert_eq!(identity_request.method, "GET");
-    assert_eq!(identity_request.target, "/rustfs/admin/v3/account/info");
+    assert_eq!(
+        password_request.target,
+        "/rustfs/admin/v5/account:changePassword"
+    );
+    assert!(receiver.try_recv().is_err());
     handle.join().expect("admin test server finished");
 }
 
@@ -236,7 +259,8 @@ fn mfa_status_succeeds_against_a_server_that_answers() {
     let output = rc()
         .args(["--json", "admin", "account", "mfa", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -249,7 +273,7 @@ fn mfa_status_succeeds_against_a_server_that_answers() {
     let request = receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
-    assert_eq!(request.target, "/rustfs/admin/v3/account/mfa");
+    assert_eq!(request.target, "/rustfs/admin/v5/account/mfa");
     handle.join().expect("admin test server finished");
 }
 
@@ -258,20 +282,23 @@ fn mfa_enroll_reports_unsupported_when_at_rest_protection_is_missing() {
     // 501, which the server sends when `RUSTFS_IAM_MASTER_KEY` is unset. Not to
     // be confused with an absent route, which is a 404 and a different code.
     let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_response_test_server(
-        "501 Not Implemented",
-        "application/json",
-        r#"{"Code":"NotImplemented","Message":"at-rest protection is not configured"}"#.to_string(),
-    );
-
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("200 OK", v5::AVAILABLE),
+        (
+            "501 Not Implemented",
+            r#"{"Code":"NotImplemented","Message":"at-rest protection is not configured"}"#,
+        ),
+    ]);
     let output = rc()
         .args(["--json", "admin", "account", "mfa", "enroll", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
     assert_eq!(output.status.code(), Some(7), "expected UnsupportedFeature");
+    assert_read(&receiver, "apiCapabilities");
     receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
@@ -308,6 +335,7 @@ fn mfa_activate_refuses_an_occupied_output_path_before_the_server_rotates() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", UNREACHABLE_ENDPOINT)
         .output()
         .expect("run rc command");
 
@@ -330,7 +358,10 @@ fn mfa_activate_writes_the_codes_to_a_fresh_owner_only_file() {
     let config_dir = tempfile::tempdir().expect("create config dir");
     let out_dir = tempfile::tempdir().expect("create output dir");
     let target = out_dir.path().join("codes.txt");
-    let (endpoint, receiver, handle) = start_admin_test_server(RECOVERY_CODES_BODY);
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("200 OK", v5::AVAILABLE),
+        ("200 OK", RECOVERY_CODES_BODY),
+    ]);
 
     let output = rc()
         .args([
@@ -346,7 +377,8 @@ fn mfa_activate_writes_the_codes_to_a_fresh_owner_only_file() {
             target.to_str().expect("utf-8 path"),
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -368,6 +400,7 @@ fn mfa_activate_writes_the_codes_to_a_fresh_owner_only_file() {
             & 0o777;
         assert_eq!(mode, 0o600, "codes file must be owner-only");
     }
+    assert_read(&receiver, "apiCapabilities");
     receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
@@ -384,7 +417,10 @@ fn recovery_codes_prints_the_set_when_the_file_cannot_be_written() {
     let out_dir = tempfile::tempdir().expect("create output dir");
     let target = out_dir.path().join("no-such-directory").join("codes.txt");
 
-    let (endpoint, receiver, handle) = start_admin_test_server(RECOVERY_CODES_BODY);
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("200 OK", v5::AVAILABLE),
+        ("200 OK", RECOVERY_CODES_BODY),
+    ]);
 
     let output = rc()
         .args([
@@ -399,7 +435,8 @@ fn recovery_codes_prints_the_set_when_the_file_cannot_be_written() {
             target.to_str().expect("utf-8 path"),
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -413,6 +450,7 @@ fn recovery_codes_prints_the_set_when_the_file_cannot_be_written() {
         stdout.contains("AAAA1111BBBB2222CCCC"),
         "the codes must be printed rather than lost, stdout: {stdout}"
     );
+    assert_read(&receiver, "apiCapabilities");
     receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
@@ -446,6 +484,7 @@ fn mfa_disable_reports_conflicting_password_flags_before_consuming_a_code() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", UNREACHABLE_ENDPOINT)
         .output()
         .expect("run rc command");
 
@@ -464,6 +503,7 @@ fn mfa_disable_requires_a_password_source_without_a_terminal() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", UNREACHABLE_ENDPOINT)
         .output()
         .expect("run rc command");
 
@@ -477,7 +517,7 @@ fn mfa_disable_requires_a_password_source_without_a_terminal() {
 #[test]
 fn user_add_reads_secret_from_environment() {
     let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_test_server("");
+    let (endpoint, receiver, handle) = start_admin_test_server(USER);
 
     let output = rc()
         .args([
@@ -491,7 +531,8 @@ fn user_add_reads_secret_from_environment() {
             "ANALYST_SECRET",
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .env("ANALYST_SECRET", "env-secret-value")
         .output()
         .expect("run rc command");
@@ -505,21 +546,22 @@ fn user_add_reads_secret_from_environment() {
     let request = receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
-    assert_eq!(request.method, "PUT");
-    assert_eq!(
-        request.target,
-        "/rustfs/admin/v3/add-user?accessKey=analyst"
-    );
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.target, "/rustfs/admin/v5/users?userId=analyst");
     let body: serde_json::Value =
         serde_json::from_slice(&request.body).expect("add-user body should be JSON");
     assert_eq!(body["secretKey"], "env-secret-value");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("env-secret-value"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("env-secret-value"));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON output");
+    assert!(result.get("secret_key").is_none());
     handle.join().expect("admin test server finished");
 }
 
 #[test]
 fn user_add_reads_the_first_line_of_stdin_secret_file() {
     let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_test_server("");
+    let (endpoint, receiver, handle) = start_admin_test_server(USER);
     let mut command = rc();
     command
         .args([
@@ -533,7 +575,8 @@ fn user_add_reads_the_first_line_of_stdin_secret_file() {
             "-",
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint));
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint);
 
     let output = run_with_stdin(command, "stdin-secret-value\nignored-second-line\n");
 
@@ -560,6 +603,7 @@ fn user_add_requires_a_secret_source_without_a_terminal() {
         .args(["--json", "admin", "user", "add", "myalias", "analyst"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", UNREACHABLE_ENDPOINT)
         .output()
         .expect("run rc command");
 
@@ -581,6 +625,7 @@ fn user_passwd_requires_a_password_source_without_a_terminal() {
         .args(["--json", "admin", "user", "passwd", "myalias", "analyst"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", UNREACHABLE_ENDPOINT)
         .output()
         .expect("run rc command");
 
@@ -594,7 +639,10 @@ fn user_passwd_targets_the_named_identity() {
     let password = secret_dir.path().join("password");
     fs::write(&password, "a-new-password\n").expect("write password");
 
-    let (endpoint, receiver, handle) = start_admin_test_server(r#"{"sessions_revoked":2}"#);
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("200 OK", USER),
+        ("200 OK", r#"{"sessionsRevoked":true}"#),
+    ]);
 
     let output = rc()
         .args([
@@ -608,7 +656,8 @@ fn user_passwd_targets_the_named_identity() {
             password.to_str().expect("utf-8 path"),
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -618,14 +667,14 @@ fn user_passwd_targets_the_named_identity() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_read(&receiver, "users/analyst");
     let request = receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
-    assert_eq!(request.method, "PUT");
-    assert_eq!(
-        request.target,
-        "/rustfs/admin/v3/set-user-secret-key?accessKey=analyst"
-    );
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.target, "/rustfs/admin/v5/users/analyst:resetSecret");
+    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["etag"], "\"user-1\"");
     handle.join().expect("admin test server finished");
 }
 
@@ -639,6 +688,7 @@ fn user_mfa_reset_requires_yes_in_json_mode() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", UNREACHABLE_ENDPOINT)
         .output()
         .expect("run rc command");
 
@@ -646,16 +696,23 @@ fn user_mfa_reset_requires_yes_in_json_mode() {
 }
 
 #[test]
-fn user_mfa_reset_sends_the_delete_when_confirmed() {
+fn user_mfa_reset_sends_the_conditioned_action_when_confirmed() {
     let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_test_server("");
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        (
+            "200 OK",
+            r#"{"name":"users/analyst/mfa","enabled":true,"etag":"\"mfa-1\""}"#,
+        ),
+        ("200 OK", "{}"),
+    ]);
 
     let output = rc()
         .args([
             "--json", "admin", "user", "mfa", "reset", "myalias", "analyst", "--yes",
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -665,14 +722,14 @@ fn user_mfa_reset_sends_the_delete_when_confirmed() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_read(&receiver, "users/analyst/mfa");
     let request = receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
-    assert_eq!(request.method, "DELETE");
-    assert_eq!(
-        request.target,
-        "/rustfs/admin/v3/user/mfa?accessKey=analyst"
-    );
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.target, "/rustfs/admin/v5/users/analyst:resetMfa");
+    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["etag"], "\"mfa-1\"");
     handle.join().expect("admin test server finished");
 }
 
@@ -690,7 +747,8 @@ fn user_mfa_status_reports_auth_error_when_the_server_refuses() {
             "--json", "admin", "user", "mfa", "status", "myalias", "analyst",
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -705,32 +763,33 @@ fn user_mfa_status_reports_auth_error_when_the_server_refuses() {
 // The exit-code table in docs/reference/rc/admin.md
 // ---------------------------------------------------------------------------
 
-/// The reference documents how each failure is classified, and that file is a
-/// protected contract. These pin the two rows a reader is most likely to build
-/// retry logic around, so the table cannot drift away from the code silently.
 #[test]
-fn a_lockout_is_reported_as_retryable_rather_than_a_refusal() {
-    // The server answers `SlowDown` once the attempt limit is reached. That maps
-    // to the network code, which normally means "retry" — the reference says why
-    // it means "retry later" here, and this holds it to that class.
+fn mfa_activation_unavailable_after_dispatch_is_unconfirmed_and_not_retried() {
     let config_dir = tempfile::tempdir().expect("create config dir");
-    let (endpoint, receiver, handle) = start_admin_response_test_server(
-        "503 Service Unavailable",
-        "application/json",
-        r#"{"Code":"SlowDown","Message":"too many attempts; try again in 900 seconds"}"#
-            .to_string(),
-    );
-
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("200 OK", v5::AVAILABLE),
+        (
+            "503 Service Unavailable",
+            r#"{"error":{"status":"UNAVAILABLE","message":"untrusted-response"}}"#,
+        ),
+    ]);
     let output = rc()
         .args([
             "--json", "admin", "account", "mfa", "activate", "myalias", "--code", "123456",
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
-    assert_eq!(output.status.code(), Some(3), "expected NetworkError");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("outcome is unknown"));
+    assert!(!stderr.contains("untrusted-response"));
+    let result: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(result["details"]["retryable"], false);
+    assert_read(&receiver, "apiCapabilities");
     receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
@@ -752,7 +811,8 @@ fn an_absent_route_is_reported_as_not_found() {
     let output = rc()
         .args(["--json", "admin", "account", "mfa", "status", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -764,12 +824,7 @@ fn an_absent_route_is_reported_as_not_found() {
 }
 
 #[test]
-fn a_wrong_current_password_is_a_general_error_not_an_authentication_one() {
-    // The account handler answers a wrong current secret with `InvalidRequest`,
-    // not `AccessDenied`, so that its message is indistinguishable from the
-    // new-password validation failures and cannot be probed. `map_error` sends
-    // 400 to `General`, so a password change reports 1 where `mfa disable`
-    // reports 4 for the same mistake. The table says so; this holds it there.
+fn a_rejected_password_change_is_a_usage_error_without_echoing_the_reason() {
     let config_dir = tempfile::tempdir().expect("create config dir");
     let secret_dir = tempfile::tempdir().expect("create secret dir");
     let current = secret_dir.path().join("current");
@@ -777,12 +832,13 @@ fn a_wrong_current_password_is_a_general_error_not_an_authentication_one() {
     fs::write(&current, "wrong-password\n").expect("write current password");
     fs::write(&new, "a-sufficiently-long-new-password\n").expect("write new password");
 
-    let (endpoint, receiver, handle) = start_admin_response_test_server(
-        "400 Bad Request",
-        "application/json",
-        r#"{"Code":"InvalidRequest","Message":"the current secret key is incorrect"}"#.to_string(),
-    );
-
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("200 OK", v5::AVAILABLE),
+        (
+            "400 Bad Request",
+            r#"{"error":{"status":"INVALID_ARGUMENT","message":"untrusted-response"}}"#,
+        ),
+    ]);
     let output = rc()
         .args([
             "--json",
@@ -796,16 +852,19 @@ fn a_wrong_current_password_is_a_general_error_not_an_authentication_one() {
             new.to_str().expect("utf-8 path"),
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
     assert_eq!(
         output.status.code(),
-        Some(1),
-        "expected GeneralError, stderr: {}",
+        Some(2),
+        "expected UsageError, stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("untrusted-response"));
+    assert_read(&receiver, "apiCapabilities");
     receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
@@ -822,12 +881,13 @@ fn a_wrong_password_on_mfa_disable_is_an_authentication_error() {
     let current = secret_dir.path().join("current");
     fs::write(&current, "wrong-password\n").expect("write current password");
 
-    let (endpoint, receiver, handle) = start_admin_response_test_server(
-        "403 Forbidden",
-        "application/json",
-        r#"{"Code":"AccessDenied","Message":"the current secret key is incorrect"}"#.to_string(),
-    );
-
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("200 OK", v5::AVAILABLE),
+        (
+            "403 Forbidden",
+            r#"{"Code":"AccessDenied","Message":"the current secret key is incorrect"}"#,
+        ),
+    ]);
     let output = rc()
         .args([
             "--json",
@@ -842,7 +902,8 @@ fn a_wrong_password_on_mfa_disable_is_an_authentication_error() {
             current.to_str().expect("utf-8 path"),
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_HOST_myalias", rc_host_alias(UNREACHABLE_ENDPOINT))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -852,6 +913,7 @@ fn a_wrong_password_on_mfa_disable_is_an_authentication_error() {
         "expected AuthError, stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_read(&receiver, "apiCapabilities");
     receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");

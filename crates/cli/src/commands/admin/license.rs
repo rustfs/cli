@@ -16,12 +16,12 @@ const CAPABILITY: &str = "admin.server-license";
 
 #[derive(Subcommand)]
 pub enum LicenseCommands {
-    /// Print the deployment ID to use at checkout and the installed license status
+    /// Print the deployment ID for checkout and the installed support period
     Show { alias: String },
-    /// Verify and install a server license across the deployment
+    /// Show purchased support in Console without changing storage features or capacity
     Import {
         alias: String,
-        /// Local file, signed HTTPS link, or '-' to read a link or license from stdin
+        /// Local file, signed HTTPS link, or '-' to read a link or file from stdin
         source: String,
     },
 }
@@ -93,11 +93,11 @@ fn admin_client(alias_name: &str) -> Result<AdminClient> {
 
 pub async fn execute(command: LicenseCommands, formatter: &Formatter) -> ExitCode {
     let (alias, source, error_context) = match command {
-        LicenseCommands::Show { alias } => (alias, None, "Failed to show server license"),
+        LicenseCommands::Show { alias } => (alias, None, "Failed to show support status"),
         LicenseCommands::Import { alias, source } => (
             alias,
             Some(Zeroizing::new(source)),
-            "Failed to import server license",
+            "Failed to import support credential",
         ),
     };
     let client = match admin_client(&alias) {
@@ -127,8 +127,10 @@ pub async fn execute(command: LicenseCommands, formatter: &Formatter) -> ExitCod
                 }));
             } else {
                 let status = match report.status {
-                    LicenseStatus::Unconfigured => "UNCONFIGURED (no trusted server license key)",
-                    LicenseStatus::Missing => "MISSING (no paid license installed)",
+                    LicenseStatus::Unconfigured => {
+                        "UNCONFIGURED (no trusted service verification key)"
+                    }
+                    LicenseStatus::Missing => "MISSING (no support credential installed)",
                     LicenseStatus::Active => "ACTIVE",
                     LicenseStatus::Expired => "EXPIRED",
                     LicenseStatus::NotYetValid => "NOT_YET_VALID",
@@ -139,6 +141,12 @@ pub async fn execute(command: LicenseCommands, formatter: &Formatter) -> ExitCod
                 ));
                 if let Some(id) = report.license_id {
                     formatter.println(&format!("License ID: {}", formatter.sanitize_text(&id)));
+                }
+                if let Some(plan) = report.plan_code {
+                    formatter.println(&format!("Support plan: {}", formatter.sanitize_text(&plan)));
+                }
+                if let Some(start) = report.starts_at {
+                    formatter.println(&format!("Starts: {}", formatter.sanitize_text(&start)));
                 }
                 if let Some(expiry) = report.expires_at {
                     formatter.println(&format!("Expires: {}", formatter.sanitize_text(&expiry)));

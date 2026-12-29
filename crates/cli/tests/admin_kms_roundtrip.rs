@@ -160,6 +160,9 @@ fn kms_roundtrip_uses_sse_kms_verifies_and_permanently_cleans_up() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:1")
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
         .output()
         .expect("run roundtrip command");
 
@@ -237,6 +240,9 @@ fn kms_roundtrip_debug_output_does_not_disclose_temporary_path() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", "http://127.0.0.1:1")
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
         .output()
         .expect("run debug roundtrip command");
 
@@ -283,4 +289,52 @@ fn kms_roundtrip_refuses_without_confirmation_before_alias_lookup() {
     let stderr = String::from_utf8(output.stderr).expect("stderr should be UTF-8");
     assert!(stderr.contains("requires --yes"));
     assert!(!stderr.contains("Alias 'missing-alias' not found"));
+}
+
+#[test]
+fn kms_roundtrip_uses_the_published_default_key_id_verbatim() {
+    let config = tempfile::tempdir().unwrap();
+    let (s3, requests, server) = start_roundtrip_server();
+    let (admin, reads) = admin_support::start_routed_test_server(|_| {
+        ("200 OK", serde_json::json!({
+            "name":"kms","state":"RUNNING","provider":"local","etag":"\"one\"",
+            "configuration":{"provider":"local"},"configEtag":"\"two\"","defaultKey":"kmsKeys/archive%2Fkey"
+        }).to_string())
+    });
+    let output = Command::new(rc_binary())
+        .args([
+            "--json",
+            "admin",
+            "kms",
+            "roundtrip",
+            "myalias",
+            "diagnostic-bucket",
+            "--yes",
+        ])
+        .env("RC_CONFIG_DIR", config.path())
+        .env("RC_HOST_myalias", rc_host_alias(&s3))
+        .env("RC_ADMIN_ENDPOINT_myalias", admin)
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let reads = reads.try_iter().collect::<Vec<_>>();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].method, "GET");
+    assert_eq!(reads[0].target, "/rustfs/admin/v5/kms");
+    assert!(reads[0].headers.contains("AWS4-HMAC-SHA256"));
+    server.join().unwrap();
+    let put = requests.recv().unwrap();
+    assert_eq!(
+        put.header("x-amz-server-side-encryption-aws-kms-key-id"),
+        Some("kmsKeys/archive%2Fkey")
+    );
+    assert_eq!(report["data"]["key_id"], "kmsKeys/archive%2Fkey");
+    assert_eq!(report["data"]["cleanup_passed"], true);
 }

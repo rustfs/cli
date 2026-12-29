@@ -78,8 +78,8 @@ For native NIXL/UCX and NVIDIA cuObject transfers, [build the Linux CLI](docs/rd
 ### Configure Aliases
 
 ```bash
-# Add local S3 service
-rc alias set local http://localhost:9000 accesskey secretkey
+# Add a local RustFS service
+rc alias set local http://localhost:9000 accesskey secretkey --admin-endpoint http://localhost:9001
 
 # Add AWS S3
 rc alias set s3 https://s3.amazonaws.com AKIAIOSFODNN7EXAMPLE wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
@@ -88,11 +88,28 @@ rc alias set s3 https://s3.amazonaws.com AKIAIOSFODNN7EXAMPLE wJalrXUtnFEMI/K7MD
 rc alias list
 ```
 
-### Buy and install a server license
+The positional URL serves S3 requests. Set `--admin-endpoint` to the configured
+RustFS management address, including the proxy path prefix if present. If one address serves both S3 and Admin API v5, pass it for both arguments. Existing aliases remain usable for S3 operations.
 
-Use an alias for any node in the target cluster. If the admin API runs on a separate listener, point the alias at the management address. Run `rc admin license show local` to find the deployment ID. Compare the trusted key ID with [RustFS Connect](https://connect.rustfs.com/buy) before paying. If the node reports `UNCONFIGURED`, first configure the trusted server license public key on all nodes.
+For an existing stored alias, run `rc alias migrate local --admin-endpoint http://localhost:9001`.
+Use `rc alias migrate local --legacy-shared` if you have confirmed that the service serves Admin API v5 on the alias's S3 address. The command displays the
+previous and new management addresses and retains the alias's credentials and
+S3 settings.
 
-New customers can [register with an email address](https://connect.rustfs.com/register), verify it, and create an organization. Existing users can sign in with a password or a linked GitHub account. As an owner or admin, enter the deployment ID and confirm the subscription in Stripe. After the confirmation email, open **My licenses**. Import once per cluster using one of these methods. Replace the example filename with the downloaded file.
+`RC_ADMIN_ENDPOINT_<alias>` overrides the stored management address for one
+process. When `RC_HOST_<alias>` supplies the alias, set its management address
+with `RC_ADMIN_ENDPOINT_<alias>` as well. Keep a separate alias file for an
+older `rc` version if that version rejects or drops the management address.
+
+Run `rc admin capabilities local` to see the current Admin API v5 methods, views, and features. This request uses the management address and does not require `admin:ServerInfo`. Admin commands require v5. They never retry a failed request against an older API. If a write returns an unknown outcome, check the resource or use `rc admin operation` with its operation name before retrying.
+
+### Show a support plan in Console
+
+A support subscription covers one deployment. Importing a service credential or letting it expire leaves storage access, enterprise features and capacity limits unchanged. Private editions keep their existing license provider.
+
+Use the management endpoint of any node in the target cluster. The server needs an explicit `RUSTFS_ADMIN_LEGACY_ON_S3` setting to enable Admin API v5. Set it to `true` during migration if older admin clients still use S3, or `false` for separate management only. Configure the alias as described above. Before buying, check for both `GetServerLicense` and `ImportServerLicense` with `rc admin capabilities local`. Each command checks its own method before proceeding. Run `rc admin license show local` to find the deployment ID. Compare the trusted key ID with [RustFS Connect](https://connect.rustfs.com/buy) before paying. If the node reports `UNCONFIGURED`, first configure the trusted service verification key on all nodes.
+
+New customers can [register with an email address](https://connect.rustfs.com/register), verify it, and create an organization. Existing users can sign in with a password or a linked GitHub account. As an owner or admin, enter the deployment ID and confirm the subscription in Stripe. After the confirmation email, open **My services**. Import once per cluster using one of these methods. Replace the example filename with the downloaded file.
 
 ```bash
 rc admin license import local ./rustfs.license
@@ -105,7 +122,7 @@ rc admin license import local "$SIGNED_LICENSE_URL"
 rc admin license show local --json
 ```
 
-A successful import reports `ACTIVE`. The CLI downloads signed links directly over HTTPS without redirects or cluster credentials. Keep the URL and file private. Prefer standard input to avoid exposing the URL in process arguments. Download and import the new file after renewal.
+A successful import reports `ACTIVE`. Open **License** in Console or look for `data.planCode`, `data.startsAt` and `data.expiresAt` in the JSON output. Older servers can omit the plan and start time. The displayed period comes from the last import. Check Connect for current billing details. The CLI downloads signed links directly over HTTPS without redirects or cluster credentials. Keep the URL and file private. Prefer standard input to avoid exposing the URL in process arguments. Download and import the new file after renewal.
 
 ### Basic Operations
 
@@ -305,7 +322,7 @@ rc bucket lifecycle rule import local/runner-cache hourly.json --scope hourly
 rc bucket lifecycle rule remove local/runner-cache --scope hourly --id RULE_ID
 ```
 
-Use `--scope hourly` to manage the hourly configuration. When the RustFS admin API uses a separate address, pass `--admin-endpoint` to these commands.
+Use `--scope hourly` to manage the hourly configuration. An explicit `--admin-endpoint` on these commands overrides the alias's management address for that invocation.
 
 ### Bucket Replication
 
@@ -511,6 +528,8 @@ For full command documentation, see the [`rc` command reference](docs/reference/
 | `ilm tier remove` | Remove a storage tier                    |
 | `ilm restore`     | Restore a transitioned (archived) object |
 
+For a finished job, `rc admin ilm transition cancel <ALIAS> <JOB_ID>` returns `conflict` (exit code 6) and `rc admin ilm transition status <ALIAS> <JOB_ID>` shows the final state.
+
 ### Replicate Subcommands
 
 | Command            | Description                                |
@@ -672,11 +691,16 @@ cargo build --workspace
 # Unit tests
 cargo test --workspace
 
-# Integration tests (requires S3-compatible backend)
-docker compose -f docker/docker-compose.yml up -d
-cargo test --workspace --features integration
+# S3 tests use the test credentials configured in docker/docker-compose.yml.
+docker compose -f docker/docker-compose.yml up -d rustfs
+export TEST_S3_ENDPOINT=http://127.0.0.1:9000
+export TEST_S3_ACCESS_KEY="$(docker compose -f docker/docker-compose.yml exec -T rustfs printenv RUSTFS_ACCESS_KEY)"
+export TEST_S3_SECRET_KEY="$(docker compose -f docker/docker-compose.yml exec -T rustfs printenv RUSTFS_SECRET_KEY)"
+NO_PROXY=127.0.0.1,localhost cargo test --locked --package rustfs-cli --features integration --test integration -- --test-threads=1
 docker compose -f docker/docker-compose.yml down
 ```
+
+The [Admin V5 tests](docs/testing/rustfs-compatibility.md#run-locally) start their own server with separate S3 and management listeners. Set `RC_REAL_RUSTFS_BINARY` to the matching RustFS executable before running them.
 
 ### Lint
 

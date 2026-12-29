@@ -46,6 +46,8 @@ use rc_s3::AdminClient;
 /// Admin subcommands for IAM and cluster management
 #[derive(Subcommand, Debug)]
 pub enum AdminCommands {
+    /// Inspect an existing v5 operation without resubmitting the request
+    Operation { alias: String, name: String },
     /// Inspect and verify explicit objects, or migrate qualified objects to new keys
     #[command(subcommand)]
     Integrity(integrity::IntegrityCommands),
@@ -71,7 +73,7 @@ pub enum AdminCommands {
     #[command(subcommand)]
     Config(config::ConfigCommands),
 
-    /// Show or install a paid license on a RustFS deployment
+    /// Show or import a support credential for a RustFS deployment
     #[command(subcommand)]
     License(license::LicenseCommands),
 
@@ -160,6 +162,13 @@ pub async fn execute(cmd: AdminCommands, output_config: OutputConfig) -> ExitCod
     let formatter = Formatter::new(output_config);
 
     match cmd {
+        AdminCommands::Operation { alias, name } => {
+            let client = match get_admin_client(&alias, &formatter) {
+                Ok(client) => client,
+                Err(code) => return code,
+            };
+            emit_v5(client.v5_operation(&name).await, &formatter)
+        }
         AdminCommands::Integrity(command) => integrity::execute(command, &formatter).await,
         AdminCommands::Table(cmd) => super::table::execute_admin(cmd, &formatter).await,
         AdminCommands::Account(account_cmd) => account::execute(account_cmd, &formatter).await,
@@ -222,6 +231,47 @@ struct AdminV3Error<'a> {
     suggestion: Option<&'static str>,
 }
 
+pub(super) fn emit_v5(
+    result: rc_core::Result<serde_json::Value>,
+    formatter: &Formatter,
+) -> ExitCode {
+    match result {
+        Ok(v) => {
+            if formatter.is_json() {
+                formatter.json(&v)
+            } else {
+                formatter.println(&format!("{v:#}"))
+            }
+            if v["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("siteResyncs/"))
+                && (matches!(v["progress"]["state"].as_str(), Some("FAILED" | "CONFLICT"))
+                    || v["failedBuckets"]
+                        .as_str()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .is_some_and(|n| n > 0))
+                || v["done"] == true
+                    && (v.get("error").is_some_and(|e| !e.is_null())
+                        || matches!(
+                            v["metadata"]["state"].as_str(),
+                            Some("PARTIAL" | "FAILED" | "CANCELLED" | "ABORTED")
+                        ))
+            {
+                ExitCode::GeneralError
+            } else {
+                ExitCode::Success
+            }
+        }
+        Err(Error::Network(message)) if message.contains("outcome is unknown") => {
+            formatter.fail_unknown_write(&message)
+        }
+        Err(e) => formatter.fail(
+            ExitCode::from_i32(e.exit_code()).unwrap_or(ExitCode::GeneralError),
+            &e.to_string(),
+        ),
+    }
+}
+
 fn emit_observability_error(
     output_type: &str,
     capability: &str,
@@ -240,7 +290,7 @@ fn emit_observability_error(
             error: AdminV3Error {
                 error_type: observability_error_type(error),
                 message,
-                retryable: matches!(error, Error::Network(_)),
+                retryable: matches!(error, Error::Network(message) if !message.contains("outcome is unknown")),
                 capability: unsupported.then_some(capability),
                 server: None,
                 suggestion: observability_error_suggestion(error),
@@ -268,6 +318,9 @@ fn observability_error_type(error: &Error) -> &'static str {
 fn observability_error_suggestion(error: &Error) -> Option<&'static str> {
     match error {
         Error::InvalidPath(_) | Error::Config(_) => Some("Review the command arguments and retry."),
+        Error::Network(message) if message.contains("outcome is unknown") => {
+            Some("Inspect the resource or operation before retrying.")
+        }
         Error::Network(_) => Some("Verify the endpoint and network connectivity, then retry."),
         Error::Auth(_) => Some("Verify credentials and required admin permissions, then retry."),
         Error::UnsupportedFeature(_) => Some("Use a RustFS release that supports this operation."),
@@ -729,12 +782,35 @@ mod tests {
             _ => panic!("Unexpected KMS restore dry-run command"),
         }
 
+        assert!(TestCli::try_parse_from(["rc", "kms", "restore", "abort", "local"]).is_err());
+        let local_abort = TestCli::parse_from([
+            "rc",
+            "kms",
+            "restore",
+            "abort",
+            "local",
+            "--confirm-target-key-dir",
+            "/var/lib/kms",
+        ]);
+        let AdminCommands::Kms(kms::KmsCommands::Restore(args)) = local_abort.command else {
+            panic!("Expected local restore abort")
+        };
+        let Some(kms::KmsRestoreCommands::Abort(local)) = args.command else {
+            panic!("Expected directory confirmation")
+        };
+        assert!(local.operation.is_none());
+        assert_eq!(
+            local.confirm_target_key_dir.as_deref(),
+            Some("/var/lib/kms")
+        );
         let restore_abort = TestCli::parse_from([
             "rc",
             "kms",
             "restore",
             "abort",
             "local",
+            "--operation",
+            "operations/restore-job",
             "--confirm-target-key-dir",
             "/var/lib/kms",
         ]);

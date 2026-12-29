@@ -45,6 +45,33 @@ class CompatibilityManifestTests(unittest.TestCase):
                     },
                 },
                 {
+                    "id": "admin-v3",
+                    "surface": "admin-v3",
+                    "probe": "rc-integration",
+                    "expectations": {
+                        "1.0.0-beta.9": "unsupported",
+                        "1.0.0-beta.10": "unsupported",
+                    },
+                },
+                {
+                    "id": "admin-v5",
+                    "surface": "admin-v5",
+                    "probe": "rc-integration",
+                    "expectations": {
+                        "1.0.0-beta.9": "not-implemented",
+                        "1.0.0-beta.10": "not-implemented",
+                    },
+                },
+                {
+                    "id": "explicit-admin-endpoint",
+                    "surface": "admin-v5",
+                    "probe": "rc-integration",
+                    "expectations": {
+                        "1.0.0-beta.9": "supported",
+                        "1.0.0-beta.10": "supported",
+                    },
+                },
+                {
                     "id": "admin-v4-runtime-capabilities",
                     "surface": "admin-v4",
                     "probe": "signed-http",
@@ -77,6 +104,23 @@ class CompatibilityManifestTests(unittest.TestCase):
     def test_validate_accepts_pinned_floor_and_target(self):
         self.module.validate_manifest(self.manifest)
 
+    def test_s3_matrix_cannot_claim_implicit_admin_support(self):
+        manifest = self.manifest
+        check = next(item for item in manifest["capabilities"] if item["id"] == "explicit-admin-endpoint")
+        check["surface"] = "admin-v3"
+        with self.assertRaisesRegex(ValueError, "admin-v5"):
+            self.module.validate_manifest(manifest)
+
+    def test_rejects_ambiguous_admin_compatibility_classification(self):
+        for identifier in ("admin-v3", "admin-v5", "explicit-admin-endpoint"):
+            with self.subTest(identifier=identifier):
+                capabilities = self.manifest["capabilities"]
+                item = next(c for c in capabilities if c["id"] == identifier)
+                capabilities.remove(item)
+                with self.assertRaisesRegex(ValueError, identifier):
+                    self.module.validate_manifest(self.manifest)
+                capabilities.append(item)
+
     def test_validate_rejects_latest_image(self):
         self.manifest["servers"][1]["image"] = "rustfs/rustfs:latest"
 
@@ -93,6 +137,34 @@ class CompatibilityManifestTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "batch-jobs"):
             self.module.validate_manifest(self.manifest)
+
+    def test_validate_rejects_supported_admin_v3(self):
+        admin_v3 = next(
+            capability
+            for capability in self.manifest["capabilities"]
+            if capability["id"] == "admin-v3"
+        )
+        admin_v3["expectations"]["1.0.0-beta.10"] = "supported"
+
+        with self.assertRaisesRegex(ValueError, "admin-v3"):
+            self.module.validate_manifest(self.manifest)
+
+    def test_repository_manifest_documents_s3_only_pre_v5_compatibility(self):
+        root = Path(__file__).resolve().parents[2]
+        manifest = json.loads(
+            (root / ".github/rustfs-compatibility.json").read_text(encoding="utf-8")
+        )
+        self.module.validate_manifest(manifest)
+        self.module.validate_repository(root, manifest)
+        by_id = {cap["id"]: cap for cap in manifest["capabilities"]}
+        self.assertEqual(
+            by_id["admin-v3"]["expectations"],
+            {"1.0.0-beta.9": "unsupported", "1.0.0-beta.10": "unsupported"},
+        )
+        self.assertEqual(
+            by_id["admin-v5"]["expectations"],
+            {"1.0.0-beta.9": "not-implemented", "1.0.0-beta.10": "not-implemented"},
+        )
 
     def test_report_combines_expectations_and_probe_results(self):
         probes = {

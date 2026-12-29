@@ -11,21 +11,21 @@
 //! only when the output is human-readable, the same values may be prompted for
 //! instead.
 
+mod v5;
+
 use std::path::PathBuf;
 
 use clap::Subcommand;
 use serde::Serialize;
 
-use super::get_admin_client;
+use super::{get_admin_alias, get_admin_client};
 use crate::exit_code::ExitCode;
 use crate::output::{Formatter, qr};
 use crate::private_file::write_private_file;
 use crate::secret_input::{SecretSource, can_prompt, read_code_interactive};
-use rc_core::admin::{
-    AccountApi, AccountInfo, AccountMfaApi, CredentialsSource, IdentityType, MfaEnrollment,
-    MfaStatus, RecoveryCodes, SecretValue,
-};
+use rc_core::admin::{MfaEnrollment, RecoveryCodes, SecretValue};
 use rc_core::{Error, Result};
+use rc_s3::AdminClient;
 
 const PASSWD_AFTER_HELP: &str = "\
 Examples:
@@ -43,6 +43,11 @@ Examples:
 Note: `rc` signs requests with the alias access key, which two-factor
 authentication does not gate. The second factor guards interactive console
 logins, so enabling it never breaks a script.";
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
+enum AccountVersion {
+    V5,
+}
 
 /// Self-service account subcommands
 #[derive(Subcommand, Debug)]
@@ -67,6 +72,10 @@ pub struct InfoArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct PasswdArgs {
+    /// Use the selected API only. v5 requires the advertised account method.
+    #[arg(long, value_enum, default_value = "v5")]
+    api_version: AccountVersion,
+
     /// Alias name of the server
     pub alias: String,
 
@@ -115,16 +124,41 @@ pub struct MfaStatusArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct MfaEnrollArgs {
+    /// Use the selected API only. v5 requires the advertised account method.
+    #[arg(long, value_enum, default_value = "v5")]
+    api_version: AccountVersion,
+
     /// Alias name of the server
     pub alias: String,
 
     /// Do not render the QR code; print only the setup key and URI
     #[arg(long)]
     pub no_qr: bool,
+
+    /// Replace an active v5 factor using its code from this environment variable
+    #[arg(long, value_name = "NAME")]
+    pub code_from_env: Option<String>,
+
+    /// Current account password for replacement, from this environment variable
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "code_from_env",
+        conflicts_with = "password_file"
+    )]
+    pub password_from_env: Option<String>,
+
+    /// Current account password for replacement, from the first line of this file
+    #[arg(long, value_name = "PATH", requires = "code_from_env")]
+    pub password_file: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]
 pub struct MfaCodeArgs {
+    /// Use the selected API only. v5 requires the advertised account method.
+    #[arg(long, value_enum, default_value = "v5")]
+    api_version: AccountVersion,
+
     /// Alias name of the server
     pub alias: String,
 
@@ -143,6 +177,10 @@ pub struct MfaCodeArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct MfaDisableArgs {
+    /// Use the selected API only. v5 requires the advertised account method.
+    #[arg(long, value_enum, default_value = "v5")]
+    api_version: AccountVersion,
+
     /// Alias name of the server
     pub alias: String,
 
@@ -168,50 +206,7 @@ pub struct MfaDisableArgs {
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
-struct AccountInfoOutput {
-    access_key: String,
-    identity_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session_access_key: Option<String>,
-    is_admin: bool,
-    status: String,
-    credentials_source: String,
-    password_mutable: bool,
-    username_mutable: bool,
-    policies: Vec<String>,
-    member_of: Vec<String>,
-    mfa_enabled: bool,
-    mfa_pending: bool,
-    recovery_codes_remaining: u32,
-    mfa_enrollment_available: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mfa_enrollment_blocked_reason: Option<String>,
-}
-
-impl From<AccountInfo> for AccountInfoOutput {
-    fn from(info: AccountInfo) -> Self {
-        Self {
-            access_key: info.access_key,
-            identity_type: info.identity_type.to_string(),
-            session_access_key: info.session_access_key,
-            is_admin: info.is_admin,
-            status: info.status,
-            credentials_source: info.credentials_source.to_string(),
-            password_mutable: info.mutable.password,
-            username_mutable: info.mutable.username,
-            policies: info.policies,
-            member_of: info.member_of,
-            mfa_enabled: info.mfa.enabled,
-            mfa_pending: info.mfa.pending,
-            recovery_codes_remaining: info.mfa.recovery_codes_remaining,
-            mfa_enrollment_available: info.mfa.enrollment_available,
-            mfa_enrollment_blocked_reason: info.mfa.enrollment_blocked_reason,
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct PasswordChangeOutput {
+struct PasswordChangeOutput<T> {
     success: bool,
     /// Absent when the identity could not be read.
     ///
@@ -219,42 +214,8 @@ struct PasswordChangeOutput {
     /// for an alias called `prod` reads as an access key and is not one.
     #[serde(skip_serializing_if = "Option::is_none")]
     access_key: Option<String>,
-    sessions_revoked: u32,
+    sessions_revoked: T,
     message: String,
-}
-
-#[derive(Serialize)]
-struct MfaStatusOutput {
-    enabled: bool,
-    pending: bool,
-    algorithm: String,
-    digits: u8,
-    period_seconds: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    activated_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_verified_at: Option<String>,
-    recovery_codes_remaining: u32,
-    enrollment_available: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    enrollment_blocked_reason: Option<String>,
-}
-
-impl From<MfaStatus> for MfaStatusOutput {
-    fn from(status: MfaStatus) -> Self {
-        Self {
-            enabled: status.enabled,
-            pending: status.pending,
-            algorithm: status.algorithm,
-            digits: status.digits,
-            period_seconds: status.period_seconds,
-            activated_at: status.activated_at,
-            last_verified_at: status.last_verified_at,
-            recovery_codes_remaining: status.recovery_codes_remaining,
-            enrollment_available: status.enrollment_available,
-            enrollment_blocked_reason: status.enrollment_blocked_reason,
-        }
-    }
 }
 
 /// The enrollment secret, echoed for a caller that will complete setup itself.
@@ -299,102 +260,18 @@ async fn execute_info(args: InfoArgs, formatter: &Formatter) -> ExitCode {
         Err(code) => return code,
     };
 
-    match client.account_info().await {
-        Ok(info) => {
-            if formatter.is_json() {
-                formatter.json(&AccountInfoOutput::from(info));
-            } else {
-                print_account_info(&info, formatter);
-            }
-            ExitCode::Success
-        }
-        Err(error) => fail(formatter, "Failed to read account information", error),
-    }
+    super::emit_v5(client.v5_account(false).await, formatter)
 }
 
-fn print_account_info(info: &AccountInfo, formatter: &Formatter) {
-    formatter.println(&format!(
-        "Username:    {}",
-        formatter.style_name(&info.access_key)
-    ));
-    formatter.println(&format!("Identity:    {}", info.identity_type));
-    formatter.println(&format!(
-        "Role:        {}",
-        if info.is_admin {
-            "administrator"
-        } else {
-            "user"
-        }
-    ));
-    formatter.println(&format!(
-        "Status:      {}",
-        formatter.sanitize_text(&info.status)
-    ));
-    formatter.println(&format!("Credentials: {}", info.credentials_source));
-
-    if let Some(session) = &info.session_access_key {
-        formatter.println(&format!(
-            "Session key: {}",
-            formatter.sanitize_text(session)
-        ));
-    }
-    if !info.policies.is_empty() {
-        formatter.println(&format!(
-            "Policies:    {}",
-            formatter.sanitize_text(&info.policies.join(", "))
-        ));
-    }
-    if !info.member_of.is_empty() {
-        formatter.println(&format!(
-            "Groups:      {}",
-            formatter.sanitize_text(&info.member_of.join(", "))
-        ));
-    }
-
-    formatter.println(&format!(
-        "2FA:         {}",
-        if info.mfa.enabled { "on" } else { "off" }
-    ));
-    if info.mfa.enabled {
-        formatter.println(&format!(
-            "Recovery:    {} codes remaining",
-            info.mfa.recovery_codes_remaining
-        ));
-    }
-
-    // Say why a mutation is unavailable rather than letting the user discover it
-    // by having the request rejected.
-    if !info.mutable.password {
-        formatter.println("");
-        formatter.println("This identity's password cannot be changed here.");
-        formatter.println(&format!("  {}", password_immutability_hint(info)));
-    }
-}
-
-/// Explain an immutable password from the fields the server actually sends.
-///
-/// There is no per-field reason on the wire: `AccountMutability` is two bools,
-/// and `enrollment_blocked_reason` belongs to enrollment. Reading that field
-/// here attributed a two-factor restriction to the password, and printed
-/// nothing at all in the environment-root case where it is absent — which is
-/// the one case a user is most likely to hit.
-fn password_immutability_hint(info: &AccountInfo) -> &'static str {
-    match (info.credentials_source, info.identity_type) {
-        (CredentialsSource::Env, _) => {
-            "It is provisioned from the server environment (RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY) and cannot be changed while the server is running."
-        }
-        (_, IdentityType::Sts) => {
-            "It is a temporary session credential. Change the password of the identity it was minted from."
-        }
-        (_, IdentityType::ServiceAccount) => {
-            "It is a service account. Change the password of its parent identity."
-        }
-        _ => "The server reports this identity's secret as read-only.",
-    }
+fn write_client(alias: &str, formatter: &Formatter) -> std::result::Result<AdminClient, ExitCode> {
+    let alias = get_admin_alias(alias, formatter)?;
+    // Disable protocol retries for single-use account proofs.
+    AdminClient::for_recovery_write(&alias)
+        .map_err(|e| fail(formatter, "Failed to create admin client", e))
 }
 
 async fn execute_passwd(args: PasswdArgs, formatter: &Formatter) -> ExitCode {
-    let client = match get_admin_client(&args.alias, formatter) {
+    let client = match write_client(&args.alias, formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
@@ -428,39 +305,7 @@ async fn execute_passwd(args: PasswdArgs, formatter: &Formatter) -> ExitCode {
         Err(error) => return usage_failure(formatter, error),
     };
 
-    match client.account_change_password(&current, &new).await {
-        Ok(result) => {
-            let message = if result.sessions_revoked > 0 {
-                format!(
-                    "Password updated. {} session(s) were signed out.",
-                    result.sessions_revoked
-                )
-            } else {
-                "Password updated.".to_string()
-            };
-
-            if formatter.is_json() {
-                // Only the JSON shape names the identity, so the human path does
-                // not pay for the extra round-trip. Reporting the identity is a
-                // convenience: failing to read it leaves the field out rather
-                // than blocking a rotation that already succeeded.
-                let access_key = client.account_info().await.ok().map(|info| info.access_key);
-                formatter.json(&PasswordChangeOutput {
-                    success: true,
-                    access_key,
-                    sessions_revoked: result.sessions_revoked,
-                    message,
-                });
-            } else {
-                formatter.println(&message);
-                formatter.println(
-                    "Update the alias with `rc alias set` so future commands use the new key.",
-                );
-            }
-            ExitCode::Success
-        }
-        Err(error) => fail(formatter, "Failed to change the password", error),
-    }
+    v5::password(&client, &current, &new, formatter).await
 }
 
 async fn execute_mfa(cmd: MfaCommands, formatter: &Formatter) -> ExitCode {
@@ -479,67 +324,47 @@ async fn execute_mfa_status(args: MfaStatusArgs, formatter: &Formatter) -> ExitC
         Err(code) => return code,
     };
 
-    match client.account_mfa_status().await {
-        Ok(status) => {
-            if formatter.is_json() {
-                formatter.json(&MfaStatusOutput::from(status));
-            } else {
-                formatter.println(&format!(
-                    "Two-factor authentication: {}",
-                    if status.enabled { "on" } else { "off" }
-                ));
-                if status.enabled {
-                    formatter.println(&format!(
-                        "  Algorithm: {} / {} digits / {}s period",
-                        formatter.sanitize_text(&status.algorithm),
-                        status.digits,
-                        status.period_seconds
-                    ));
-                    if let Some(activated) = &status.activated_at {
-                        formatter.println(&format!(
-                            "  Enabled on: {}",
-                            formatter.sanitize_text(activated)
-                        ));
-                    }
-                    if let Some(last) = &status.last_verified_at {
-                        formatter
-                            .println(&format!("  Last used:  {}", formatter.sanitize_text(last)));
-                    }
-                    formatter.println(&format!(
-                        "  Recovery:   {} code(s) remaining",
-                        status.recovery_codes_remaining
-                    ));
-                    if status.recovery_codes_remaining == 0 {
-                        formatter.println(
-                            "  No recovery codes left. Run `rc admin account mfa recovery-codes` to generate a new set.",
-                        );
-                    }
-                }
-                if status.pending {
-                    formatter.println("  A pending enrollment is waiting for `mfa activate`.");
-                }
-                if !status.enrollment_available
-                    && let Some(reason) = &status.enrollment_blocked_reason
-                {
-                    formatter.println(&format!(
-                        "  Enrollment unavailable: {}",
-                        formatter.sanitize_text(reason)
-                    ));
-                }
-            }
-            ExitCode::Success
-        }
-        Err(error) => fail(formatter, "Failed to read two-factor state", error),
-    }
+    super::emit_v5(client.v5_account(true).await, formatter)
 }
 
 async fn execute_mfa_enroll(args: MfaEnrollArgs, formatter: &Formatter) -> ExitCode {
-    let client = match get_admin_client(&args.alias, formatter) {
+    let client = match write_client(&args.alias, formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
 
-    match client.account_mfa_enroll().await {
+    let result = match args.api_version {
+        AccountVersion::V5 => {
+            let proof = if let Some(name) = args.code_from_env {
+                let password = match SecretSource::resolve(
+                    args.password_from_env,
+                    args.password_file,
+                    false,
+                    "password",
+                )
+                .and_then(|source| source.load(""))
+                {
+                    Ok(value) => SecretValue::new(value.to_string()),
+                    Err(error) => return usage_failure(formatter, error),
+                };
+                let code = match resolve_code(None, Some(name), formatter) {
+                    Ok(value) => value,
+                    Err(exit) => return exit,
+                };
+                Some((code, password))
+            } else {
+                None
+            };
+            v5::run(
+                &client,
+                "EnrollAccountMfa",
+                client
+                    .enroll_v5_account_mfa(proof.as_ref().map(|(code, password)| (code, password))),
+            )
+            .await
+        }
+    };
+    match result {
         Ok(enrollment) => {
             if formatter.is_json() {
                 // Moved, not cloned: the branches are exclusive, and the
@@ -611,7 +436,7 @@ fn group_secret(secret: &str) -> String {
 }
 
 async fn execute_mfa_activate(args: MfaCodeArgs, formatter: &Formatter) -> ExitCode {
-    let client = match get_admin_client(&args.alias, formatter) {
+    let client = match write_client(&args.alias, formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
@@ -625,14 +450,24 @@ async fn execute_mfa_activate(args: MfaCodeArgs, formatter: &Formatter) -> ExitC
         Err(exit) => return exit,
     };
 
-    match client.account_mfa_activate(&code).await {
+    let result = match args.api_version {
+        AccountVersion::V5 => {
+            v5::run(
+                &client,
+                "ActivateAccountMfa",
+                client.activate_v5_account_mfa(&code),
+            )
+            .await
+        }
+    };
+    match result {
         Ok(codes) => emit_recovery_codes(codes, args.output_file, formatter, true),
         Err(error) => fail(formatter, "Failed to confirm the enrollment", error),
     }
 }
 
 async fn execute_mfa_recovery_codes(args: MfaCodeArgs, formatter: &Formatter) -> ExitCode {
-    let client = match get_admin_client(&args.alias, formatter) {
+    let client = match write_client(&args.alias, formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
@@ -646,14 +481,24 @@ async fn execute_mfa_recovery_codes(args: MfaCodeArgs, formatter: &Formatter) ->
         Err(exit) => return exit,
     };
 
-    match client.account_mfa_recovery_codes(&code).await {
+    let result = match args.api_version {
+        AccountVersion::V5 => {
+            v5::run(
+                &client,
+                "RegenerateMfaRecoveryCodes",
+                client.regenerate_v5_mfa_recovery_codes(&code),
+            )
+            .await
+        }
+    };
+    match result {
         Ok(codes) => emit_recovery_codes(codes, args.output_file, formatter, false),
         Err(error) => fail(formatter, "Failed to generate recovery codes", error),
     }
 }
 
 async fn execute_mfa_disable(args: MfaDisableArgs, formatter: &Formatter) -> ExitCode {
-    let client = match get_admin_client(&args.alias, formatter) {
+    let client = match write_client(&args.alias, formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
@@ -683,7 +528,17 @@ async fn execute_mfa_disable(args: MfaDisableArgs, formatter: &Formatter) -> Exi
         Err(error) => return usage_failure(formatter, error),
     };
 
-    match client.account_mfa_disable(&code, &password).await {
+    let result = match args.api_version {
+        AccountVersion::V5 => {
+            v5::run(
+                &client,
+                "DisableAccountMfa",
+                client.disable_v5_account_mfa(&code, &password),
+            )
+            .await
+        }
+    };
+    match result {
         Ok(()) => {
             let message = "Two-factor authentication is off.".to_string();
             if formatter.is_json() {

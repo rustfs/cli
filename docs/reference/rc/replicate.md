@@ -67,9 +67,9 @@ Replication generally requires versioning on source and destination buckets. The
 
 `replication import` applies the bandwidth, sync, health check, proxy, and path values in the file to a target that already exists on the bucket. The same alias and storage class rules apply when the file changes that target's TLS settings, access key, or storage class. An import stops at the first target that fails and keeps the updates it already made to earlier targets. Files exported by `rc` 0.1.40 or earlier can record a bandwidth limit of `0` for a target that has one, so check that value before importing them.
 
-`replication diff` calls the RustFS Admin API to scan object versions that are pending or failed replication. It reports object keys, version IDs, delete-marker state, sizes, replication statuses, and last-modified timestamps. The request has no body and may be narrowed with `--prefix`.
+`replication diff` calls the RustFS Admin API to scan object versions that are pending or failed replication. It reports object keys, version IDs, delete-marker state, sizes, replication statuses, and last-modified timestamps. The [management endpoint](alias.md) receives `POST /rustfs/admin/v5/replicationDiffs` with the bucket and optional `--prefix` in the request body. The CLI downloads the completed report.
 
-The command accepts at most 8 MiB for either a successful or error response. JSON output uses output schema v3 with the `replication` family and `diff` operation. Unknown server fields are preserved under `extensions`.
+The downloaded report is limited to 8 MiB. JSON output uses output schema v3 with the `replication` family and `diff` operation. Unknown server fields are preserved under `extensions`.
 
 The server may stop after its bounded scan and return `truncated: true`. Such output is explicitly partial and non-resumable. Narrow `--prefix` and run the command again; do not interpret an empty truncated result as proof that no backlog exists. The command does not provide time-range, metrics, MRF, or resume-token behavior.
 

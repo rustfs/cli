@@ -10,6 +10,8 @@ The `rc admin` operation manages the RustFS Admin API, including scanner and sto
 
 ```bash
 rc [GLOBAL OPTIONS] admin <COMMAND>
+rc admin capabilities <ALIAS> [--api-version v5]
+rc admin operation <ALIAS> <NAME>
 rc admin account info <ALIAS>
 rc admin account passwd <ALIAS> [--current-password-from-env NAME|--current-password-file PATH] [--new-password-from-env NAME|--new-password-file PATH]
 rc admin account mfa status <ALIAS>
@@ -51,11 +53,11 @@ rc admin kms key <rotate|enable|disable> <ALIAS> <KEY_ID>
 rc admin kms key set-description <ALIAS> <KEY_ID> [<DESCRIPTION>|--description TEXT|--clear]
 rc admin kms key tag <ALIAS> <KEY_ID> [--tag KEY=VALUE]... [KEY=VALUE]...
 rc admin kms key untag <ALIAS> <KEY_ID> [--tag-key KEY]... [KEY]...
-rc admin kms backup status <ALIAS>
-rc admin kms backup create <ALIAS> [--backup-id BACKUP_ID]
-rc admin kms restore <ALIAS> <BUNDLE> [--observed-generation N] [--dry-run]
-rc admin kms restore <ALIAS> <BUNDLE> [--observed-generation N] [--execute] --confirm-backup-id <BACKUP_ID> --confirm-conflict-policy restore-into-empty-target
-rc admin kms restore abort <ALIAS> --confirm-target-key-dir <PATH>
+rc admin kms backup status <ALIAS> [--artifact]
+rc admin kms backup create <ALIAS> [--backup-id BACKUP_ID] [--artifact | --request-id UUID]
+rc admin kms restore <ALIAS> <BUNDLE> [--local] [--observed-generation N] [--dry-run]
+rc admin kms restore <ALIAS> <BUNDLE> [--local] [--observed-generation N] [--execute] --confirm-backup-id <BACKUP_ID> --confirm-conflict-policy restore-into-empty-target [--request-id UUID [--plan-id PLAN_ID]]
+rc admin kms restore abort <ALIAS> [--operation <OPERATION> | --request-id UUID] --confirm-target-key-dir <PATH>
 rc admin kms rekey start <ALIAS> [--bucket BUCKET]... [--prefix PREFIX]
 rc admin kms rekey <status|cancel> <ALIAS>
 rc admin heal <status|start|stop> <ALIAS> [OPTIONS]
@@ -75,7 +77,7 @@ rc admin access-key info <ALIAS> <ACCESS_KEY>
 rc admin access-key ls <ALIAS> [--provider builtin|ldap|openid]... [--user USER]... [--all] [OPTIONS]
 rc admin group <ls|add|info|rm|enable|disable|add-members|rm-members> ...
 rc admin service-account <ls|create|info|rm> ...
-rc admin service <restart|stop|freeze|unfreeze> <ALIAS>
+rc admin service <restart|stop|freeze|unfreeze> <ALIAS> [--node <NAME> --etag <ETAG> --reason <TEXT> [--request-id <UUID>]]
 rc admin diagnostics client-devnull <ALIAS> [--size <SIZE>] [--timeout <DURATION>] [--concurrency <N>] --yes
 rc admin config <get|set|delete|help|history|restore|export|import> ...
 rc admin config module-switch <get|set> ...
@@ -87,8 +89,9 @@ rc admin bucket migration backfill <cancel|status> <ALIAS>/<BUCKET> [--watch [--
 rc admin replicate add <ALIAS> <ALIAS> [<ALIAS>...]
 rc admin replicate <info|status> <ALIAS> [OPTIONS]
 rc admin replicate edit <ALIAS> --site <DEPLOYMENT_ID|NAME> [EDIT OPTIONS] --yes
-rc admin replicate resync <start|cancel> <ALIAS> --site <DEPLOYMENT_ID|NAME> --yes
-rc admin replicate resync status <ALIAS> --site <DEPLOYMENT_ID|NAME>
+rc admin replicate resync start <ALIAS> --site <DEPLOYMENT_ID|NAME> --yes
+rc admin replicate resync status <ALIAS> --site <RESYNC_NAME>
+rc admin replicate resync cancel <ALIAS> --site <RESYNC_NAME> --yes
 rc admin replicate remove <ALIAS> <--all|--site <NAME>>
 ```
 
@@ -96,6 +99,8 @@ rc admin replicate remove <ALIAS> <--all|--site <NAME>>
 
 | Command | Description |
 | --- | --- |
+| `capabilities` | List Admin API v5 methods, views, and features on the management endpoint. |
+| `operation` | Inspect a named v5 operation without resubmitting the original request. |
 | `account` | Inspect and manage the identity the alias authenticates as: password and two-factor authentication. |
 | `diagnostics` | Read bounded authenticated snapshots or run explicitly confirmed bounded probes. |
 | `info` | Display cluster, server, or disk information. |
@@ -284,12 +289,7 @@ mutation; `--conflict overwrite` must be selected explicitly when replacement
 is intended. `--dry-run` validates and reports counts without calling the import
 route, while a real import additionally requires `--yes`.
 
-Safe GET exports retry transient network failures up to three times. Import
-mutations are never retried automatically: a disconnect can leave an unknown
-outcome, so inspect destination IAM state before retrying. Structured output
-uses the v3 `admin_iam_archive` family and reports entity counts only; it never
-contains secret keys, tokens, credential values, archive contents, or
-server-provided failure text.
+An export starts an `iamExports` operation and downloads its artifact. A real import uploads the archive, validates it through `iamImports` and applies the returned plan only after validation succeeds. A disconnect can leave the outcome unknown. Inspect destination IAM state before retrying. Structured output uses the v3 `admin_iam_archive` family and reports entity counts only. It never includes credentials, archive contents, or server-provided failure text.
 
 ## Examples
 
@@ -418,7 +418,7 @@ Inspect policy-to-entity mappings:
 # List every policy with its directly attached users and groups.
 rc admin policy entities local
 
-# Inspect direct and inherited policies for selected users and groups.
+# Inspect direct policy bindings for selected users and groups.
 rc admin policy entities local --user analyst --group operations
 
 # Find the users and groups attached to selected policies.
@@ -432,7 +432,7 @@ rc admin service-account create local SA_ACCESS_KEY SA_SECRET_KEY --policy ./pol
 rc admin service-account create local SA_ACCESS_KEY SA_SECRET_KEY --user test-user
 ```
 
-`--user` on create sends `targetUser` so an owner alias can parent the key to another IAM user. Omit it to keep the existing parent-is-the-caller behavior. `rc admin service-account ls --user` already lists another user's keys.
+`--user` on create sets the v5 `parent` field to `users/<USER>` so an owner alias can parent the key to another IAM user. Omit it to keep the existing parent-is-the-caller behavior. `rc admin service-account ls --user` already lists another user's keys.
 
 ### BREAKING service-account targetUser contract migration
 
@@ -445,7 +445,7 @@ rc admin replicate add site1 site2
 rc admin replicate info site1
 rc admin replicate edit site1 --site <DEPLOYMENT_ID> --name edge-eu --yes
 rc admin replicate resync start site1 --site edge-eu --yes
-rc admin replicate resync status site1 --site edge-eu
+rc admin replicate resync status site1 --site <RESYNC_NAME>
 rc admin replicate status site1
 ```
 
@@ -464,7 +464,9 @@ rc admin diagnostics client-devnull local --size 8MiB --timeout 30s --concurrenc
 
 ## Behavior
 
-Admin operations use the configured alias to create a RustFS admin client. The credentials behind the alias must have permissions for the requested administrative API. The command accepts aliases with or without a trailing slash.
+Admin requests use the alias's explicit [management endpoint](alias.md) and require RustFS Admin API v5. For a stored alias, run `rc alias migrate <ALIAS> --admin-endpoint <URL>` and check `rc admin capabilities <ALIAS>`. The alias credentials must have permission for the requested operation. Aliases may include a trailing slash.
+
+The client never retries a request against an older Admin API. If the outcome of a write is unknown, inspect the affected resource or run `rc admin operation <ALIAS> <NAME>` with the returned operation name before retrying.
 
 `rc admin diagnostics health`, `rc admin diagnostics cluster`, and `rc admin diagnostics extensions` perform bounded read-only requests. Each JSON response for these three snapshot commands is limited to 8 MiB. The health command reads the authenticated RustFS health snapshot and is separate from public liveness or readiness probes. Its drive throughput and latency fields are live observations, not active benchmarks, and the command preserves the server's `unsupported_probes` list instead of claiming `mc support diag` parity. Cluster output represents `snapshot: null` as `initializing_or_unavailable`. Extension diagnostics read schemas and runtime capability summaries only; they never request extension instance configuration.
 
@@ -478,7 +480,7 @@ If the scanner is blocked by invalid cycle state, run `rc admin scanner reset cy
 
 ## Observability Workflow
 
-The read-only observability commands target RustFS Admin API v3 routes introduced with the beta.10 diagnostics surface.
+Scanner and storage snapshots use `GET /rustfs/admin/v5/scanner?view=DETAIL` and `GET /rustfs/admin/v5/storage?view=DETAIL`. Realtime metrics use the authenticated media stream at `GET /rustfs/admin/media/v5/realtime`.
 
 | Command | Description |
 | --- | --- |
@@ -500,62 +502,29 @@ The read-only observability commands target RustFS Admin API v3 routes introduce
 
 Normalized metrics always use one compact v3 JSON object per line, including numeric samples, labels, per-sample timestamps, errors, partial/final markers, and the retained raw snapshot. Raw mode intentionally omits the v3 wrapper. The client rejects responses above 16 MiB, individual records above 1 MiB, and records beyond the requested sample count.
 
-`admin info storage --metrics` reads only `/rustfs/admin/v3/storageinfo` after
-confirming the `admin.diagnostics.drive-observations` capability. It reports
-server-observed throughput, latency, utilization, and operation counters; it
-does not run `/v3/speedtest/drive` and must not be interpreted as a benchmark.
-Missing observations are shown as `unavailable` in human output and `null` in
-JSON rather than being fabricated as zero.
+`admin info storage --metrics` checks for `GetStorage` and reads the same storage snapshot. It reports observed throughput, latency, utilization, and operation counters without running a benchmark. Missing observations appear as `unavailable` in human output and `null` in JSON.
 
 Permission failures return the authentication exit code. A missing observability route returns `unsupported_feature`, allowing automation to distinguish an older RustFS server from missing credentials. Malformed and oversized responses fail without emitting partial normalized records.
 
 ## IAM Policy-Entity Inspection
 
-`rc admin policy entities` is a read-only view of the native RustFS
-`/rustfs/admin/v3/idp/builtin/policy-entities` route. With no filters it returns
-policy-to-user/group mappings. Repeated `--user`, `--group`, and `--policy`
-filters are URL encoded independently, so names containing spaces, slashes, or
-identity-provider characters are not split or concatenated.
+`rc admin policy entities` reads all matching pages with `POST /rustfs/admin/v5/policyBindings:search`. Without filters it lists direct user and group policy bindings. Repeated `--user` and `--group` selectors become separate entries in `principals`. Repeated `--policy` selectors become entries in `policies`.
 
-Before sending the IAM request, the CLI requires capability discovery to
-advertise `admin.iam.policy-entities` as available. Missing, unknown, disabled,
-stubbed, and version-gated states fail closed with the
-`unsupported_feature` exit code. Permission denial remains an authentication
-error. Responses are limited to 8 MiB.
+The command requires discovery to advertise `SearchPolicyBindings`. An unavailable method returns `unsupported_feature`, and permission denial remains an authentication error. Each response is limited to 16 MiB.
 
-JSON output uses schema v3 with the `iam_policy_entities` family. It includes
-only the server timestamp, user mappings, inherited group mappings, group
-mappings, and policy mappings. Unknown response fields are discarded, and
-secret keys, session tokens, credentials, and raw server error bodies are never
-included in output.
+The schema-v3 `iam_policy_entities` result includes a client timestamp, direct user and group mappings, and a reverse index by policy. The command does not expand inherited group memberships. Secret keys, session tokens, and raw server error bodies are excluded.
 
 ## IAM Policy Detach
 
-`rc admin policy detach` uses the native RustFS
-`POST /rustfs/admin/v3/idp/builtin/policy/detach` mutation. The target must be
-exactly one `--user` or `--group`; policy and entity selectors are validated
-before capability discovery or mutation traffic. The command fails closed
-unless the server advertises `admin.iam.policy-detach` as available.
+`rc admin policy detach` requires exactly one `--user` or `--group`. The CLI validates selectors before discovery and requires the `DetachPolicies` method. It looks up the current binding with `policyBindings:search`, sends its `etag` with `POST /rustfs/admin/v5/policyBindings:detach`, and checks the returned principal and remaining policies.
 
-Detach is idempotent. JSON schema-v3 output uses the `iam_policy_detach` family
-and reports the affected entity, the server-reported `attached` and `detached`
-sets, and an `unchanged` set derived from requested policies that were already
-detached. A successful retry therefore returns `changed: false` instead of
-turning a prior success into an error. Requests are bounded to 512 KiB and
-responses to 1 MiB;
-malformed and oversized replies fail without displaying their contents.
-Authentication denial, missing entities, unsupported routes, validation
-failures, conflicts, and network failures retain distinct error classes and
-exit codes.
+The schema-v3 `iam_policy_detach` result reports the target and the policies removed from its direct bindings in `detached`. Already absent policies appear in `unchanged` and `attached` is empty. A successful repeat with nothing left to remove reports `changed: false`. The encoded principal and policy selectors are limited to 512 KiB and each response to 16 MiB. Malformed and oversized replies fail without displaying their contents. Authentication denial, missing entities, unsupported routes, validation failures, conflicts, and network failures retain distinct error classes and exit codes.
 
 ## Bulk Access-Key Inspection
 
-`rc admin access-key ls` reads RustFS's bulk access-key routes through a typed
-response model. The default provider is `builtin`; repeat `--provider` (or use
-a comma-separated value) to combine `builtin`, `ldap`, and `openid` scopes.
-LDAP and OpenID requests are sent only when capability discovery marks their
-exact provider route available. Missing, disabled, stubbed, unknown, and
-permission-denied capability states fail closed without probing the route.
+`rc admin access-key ls` defaults to the `builtin` provider. Repeat `--provider` or pass a comma-separated list to combine `builtin`, `ldap`, and `openid`. The CLI checks for `SearchAccessKeys` and keeps each provider's results and errors separate.
+
+Without selectors, the CLI pages through `GET /rustfs/admin/v5/accessKeys` for the caller. Both `--user` and `--all` use `POST /rustfs/admin/v5/accessKeys:search`. The former sends the selected principals and the latter sends an empty `principals` list to request all visible owners. A denied search never falls back to the caller's keys.
 
 Use repeated `--user` selectors for specific parent identities, no selector
 for the caller's own identity, or `--all` for every identity visible to the
@@ -586,11 +555,11 @@ rc --json admin access-key ls local --provider openid --all --offset 100 --limit
 
 ## KMS Key Lifecycle Workflow
 
-The KMS commands target the native RustFS beta.10 Admin API. They do not implement the MinIO KMS admin protocol.
+KMS management uses RustFS Admin API v5. The paths below are relative to `/rustfs/admin/v5`.
 
 | Command | Description |
 | --- | --- |
-| `rc admin kms status <ALIAS>` | Show `not-configured`, `configured`, `running`, `error`, or `unknown` service state plus a non-secret configuration summary. |
+| `rc admin kms status <ALIAS>` | Show `NOT_CONFIGURED`, `CONFIGURED`, `RUNNING`, or `ERROR` and a non-secret service summary. |
 | `rc admin kms configure <ALIAS> <--config-file PATH\|--stdin>` | Validate and install an initial Local, Vault KV2, or Vault Transit JSON configuration. |
 | `rc admin kms reconfigure <ALIAS> <--config-file PATH\|--stdin>` | Replace configuration through RustFS's native stop, reconfigure, persist, and restart workflow. |
 | `rc admin kms start <ALIAS>` | Start a configured KMS service. |
@@ -598,47 +567,51 @@ The KMS commands target the native RustFS beta.10 Admin API. They do not impleme
 | `rc admin kms stop <ALIAS> --yes` | Stop KMS after explicit confirmation. |
 | `rc admin kms roundtrip <ALIAS> <BUCKET> [--key-id KEY_ID] --yes` | Verify a real SSE-KMS object write/read cycle in an explicit existing bucket, using the configured default key when `--key-id` is omitted. |
 | `rc admin kms key list <ALIAS> [--limit N] [--marker TOKEN]` | List native RustFS KMS keys with pagination. The limit range is `1..=1000`. |
-| `rc admin kms key status <ALIAS> [KEY_ID]` | Show key metadata and lifecycle state. When `KEY_ID` is omitted, use the configured default key ID. |
+| `rc admin kms key status <ALIAS> [KEY_ID]` | Show key metadata and lifecycle state, including `origin`, `keyManager`, and RFC 3339 `createTime` when available. When `KEY_ID` is omitted, use the configured default key ID. |
 | `rc admin kms key create <ALIAS> [--name NAME] [--description TEXT] [--tag KEY=VALUE]...` | Create a key. Names are sent through RustFS's reserved `name` tag. Tags reject malformed, duplicate, reserved-name, and control-character input. |
 | `rc admin kms key delete <ALIAS> <KEY_ID> [--pending-window-days 7..30] --yes` | Schedule deletion. The pending window defaults to seven days and `--yes` is mandatory. |
-| `rc admin kms key delete <ALIAS> <KEY_ID> --immediate --yes --confirm-immediate` | Permanently delete a key with two explicit non-interactive acknowledgements. Immediate deletion cannot be cancelled. |
+| `rc admin kms key delete <ALIAS> <KEY_ID> --immediate --yes --confirm-immediate` | Permanently destroy a key already pending deletion after two explicit confirmations. Immediate deletion cannot be cancelled. |
 | `rc admin kms key cancel-deletion <ALIAS> <KEY_ID>` | Cancel a previously scheduled deletion. |
-| `rc admin kms reload <ALIAS>` | Reload persisted cluster KMS configuration without resubmitting secrets (`POST /kms/reload`). |
-| `rc admin kms clear-cache <ALIAS>` | Clear the server-side KMS metadata cache (`POST /kms/clear-cache`). |
-| `rc admin kms key status <ALIAS> [KEY_ID] --impact` | Include the configuration reference report (`GET /kms/keys/{key_id}?impact=true`) covering scanned and unscanned scopes. |
-| `rc admin kms key delete <ALIAS> <KEY_ID> --immediate --yes --confirm-key-id <KEY_ID>` | Expedite deletion of a `PendingDeletion` key while echoing `confirm_key_id` alongside `force_immediate`. |
-| `rc admin kms key rotate <ALIAS> <KEY_ID>` | Rotate a KMS key while retaining prior versions for decryption (`POST /kms/keys/rotate`). |
-| `rc admin kms key enable <ALIAS> <KEY_ID>` | Enable a disabled KMS key (`POST /kms/keys/enable`). |
-| `rc admin kms key disable <ALIAS> <KEY_ID>` | Disable an active KMS key (`POST /kms/keys/disable`). |
-| `rc admin kms key set-description <ALIAS> <KEY_ID> [<DESCRIPTION>\|--description TEXT\|--clear]` | Replace or clear a KMS key description (`POST /kms/keys/update-description`). |
-| `rc admin kms key tag <ALIAS> <KEY_ID> [--tag KEY=VALUE]... [KEY=VALUE]...` | Add or overwrite non-reserved key metadata tags (`POST /kms/keys/tag`). |
-| `rc admin kms key untag <ALIAS> <KEY_ID> [--tag-key KEY]... [KEY]...` | Remove non-reserved key metadata tag keys (`POST /kms/keys/untag`). |
-| `rc admin kms backup status <ALIAS>` | Show non-secret KMS backup subsystem readiness (`GET /kms/backup`). |
-| `rc admin kms backup create <ALIAS> [--backup-id BACKUP_ID]` | Export a server-side KMS backup bundle (`POST /kms/backup`); reports metadata and digest only, never KEK material. |
-| `rc admin kms restore <ALIAS> <BUNDLE> [--observed-generation N]` | Run a zero-write restore preflight (`POST /kms/restore/dry-run`) by default. Executing `POST /kms/restore` requires both `--confirm-backup-id` and `--confirm-conflict-policy`. |
-| `rc admin kms restore abort <ALIAS> --confirm-target-key-dir <PATH>` | Roll back an interrupted Local KMS restore (`POST /kms/restore/abort`) after explicit target directory confirmation. |
-| `rc admin kms rekey start <ALIAS> [--bucket BUCKET]... [--prefix PREFIX]` | Start a cluster-scoped bulk DEK envelope rekey sweep (`POST /kms/keys/rekey`). |
-| `rc admin kms rekey <status\|cancel> <ALIAS>` | Inspect progress or request cooperative cancellation of a bulk DEK rekey sweep (`GET /kms/keys/rekey/status`, `POST /kms/keys/rekey/cancel`). |
+| `rc admin kms reload <ALIAS>` | Reload persisted cluster KMS configuration without resubmitting secrets (`POST /kms:reload`). A terminal `PARTIAL` result means the local reload succeeded but some peers have not confirmed it. The command succeeds with a warning and preserves `metadata.state` in JSON. |
+| `rc admin kms clear-cache <ALIAS>` | Clear the server-side KMS metadata cache (`POST /kms:clearCache`). |
+| `rc admin kms key status <ALIAS> [KEY_ID] --impact` | Include the configuration reference report (`GET /kmsKeys/{key}?includeImpact=true`) covering scanned and unscanned scopes. |
+| `rc admin kms key delete <ALIAS> <KEY_ID> --immediate --yes --confirm-key-id <KEY_ID>` | Confirm the exact key ID for irreversible deletion (`POST /kmsKeys/{key}:destroy`). |
+| `rc admin kms key rotate <ALIAS> <KEY_ID>` | Rotate a KMS key while retaining prior versions for decryption (`POST /kmsKeys/{key}:rotate`). |
+| `rc admin kms key enable <ALIAS> <KEY_ID>` | Enable a disabled KMS key (`POST /kmsKeys/{key}:enable`). |
+| `rc admin kms key disable <ALIAS> <KEY_ID>` | Disable an active KMS key (`POST /kmsKeys/{key}:disable`). |
+| `rc admin kms key set-description <ALIAS> <KEY_ID> [<DESCRIPTION>\|--description TEXT\|--clear]` | Replace or clear a KMS key description (`PATCH /kmsKeys/{key}?updateMask=description`). |
+| `rc admin kms key tag <ALIAS> <KEY_ID> [--tag KEY=VALUE]... [KEY=VALUE]...` | Add or overwrite non-reserved key metadata tags (`POST /kmsKeys/{key}:addTags`). |
+| `rc admin kms key untag <ALIAS> <KEY_ID> [--tag-key KEY]... [KEY]...` | Remove non-reserved key metadata tag keys (`POST /kmsKeys/{key}:removeTags`). |
+| `rc admin kms backup status <ALIAS> [--artifact]` | Show local backup readiness (`GET /kms/localBackupStatus`). Use `--artifact` for downloadable archive readiness (`GET /kms/backupStatus`). |
+| `rc admin kms backup create <ALIAS> [--backup-id BACKUP_ID] [--artifact \| --request-id UUID]` | Create a named bundle under the server backup root (`POST /kmsLocalBackups`). Use `--artifact` to start a downloadable backup (`POST /kmsBackups`) and keep its operation ID for restore. |
+| `rc admin kms restore <ALIAS> <BUNDLE> [--local] [--observed-generation N]` | Validate a server-side bundle with `POST /kmsLocalRestores:validate` or an archive with `POST /kmsRestores:validate`. The preflight leaves the target unchanged. |
+| `rc admin kms restore abort <ALIAS> [--operation <OPERATION> \| --request-id UUID] --confirm-target-key-dir <PATH>` | Confirm the exact directory and abort an interrupted local restore (`POST /kmsLocalRestores:abort`). For an archive restore, supply its restore operation ID (`POST /kmsRestores/{restore}:abort`). |
+| `rc admin kms rekey start <ALIAS> [--bucket BUCKET]... [--prefix PREFIX]` | Start a cluster-scoped bulk DEK envelope rekey sweep (`POST /kms:rekey`). |
+| `rc admin kms rekey <status\|cancel> <ALIAS>` | Inspect progress or request cooperative cancellation of a bulk DEK rekey sweep (`GET /kms/rekeyStatus?view=FULL`, `POST /operations/{operation}:cancel`). |
 
-An unconfigured KMS service is a successful status result with `state=not-configured`; it is not treated as a network failure. Permission failures return the authentication exit code. Missing status or list routes return `unsupported_feature`, while a missing explicitly requested key returns `not_found`.
+`kms status` returns `state: NOT_CONFIGURED` successfully for an unconfigured service. For `RUNNING` it reads both `GET /kms` and `GET /kms/status`. The response includes backend checks, cache status and a `capabilities` matrix with fields such as `generateDataKey`, `enableDisable` and `scheduleDeletion`.
 
-Human output includes service state, backend family, health, default key ID, cache state, and key metadata. JSON output uses the v3 `kms` family. Configuration responses are normalized instead of passed through: Vault tokens, AppRole secret IDs, local master keys, plaintext data keys, and ciphertext blobs are never part of the KMS inspection output.
+For JSON consumers, `configure`, `reconfigure` and `roundtrip` keep the schema-v3 `kms` success envelope. Other KMS commands return v5 resources, lists, receipts, previews or operations directly. Read `kmsKeys`, `nextPageToken` and `unreadableKeyIds` from key lists. Pass the next token to `--marker`. For a pending operation, use `rc admin operation <ALIAS> <NAME>` to check completion.
 
-Mutation responses use `key_create`, `key_delete`, and `key_cancel_deletion` operations in the v3 `kms` family. Server error messages are classified into stable permission, missing-key, conflict, unavailable, rejected-request, and malformed-response failures without echoing response bodies. Create and cancellation results deserialize only lifecycle metadata; unknown key-material fields are ignored. These commands do not configure, start, or stop the KMS service and never request or export data keys.
+Key changes use the current key `etag`. If the server denies `DescribeKey` when scheduling, canceling or executing deletion, the CLI can retrieve the revision of that key alone with `GET /kmsKeys?deleteRevisionFor=<KEY_ID>`. This requires `ListKeys` and `DeleteKey` for the selected key. Immediate destruction also requires a pending deletion, a running Local backend on one node and explicit server opt-in. Historical object references are not scanned. If the outcome is unknown, inspect the key before taking further action.
 
-Configuration is never accepted through field-specific command-line flags or positional JSON. Use exactly one of `--config-file PATH` or `--stdin`. Input is limited to 1 MiB and must match one strict `backend_type` request shape: `Local`, `VaultKV2`, or `VaultTransit`. Unknown fields, missing required fields, invalid URLs, relative Local key directories, zero timeout/retry/cache values, insecure production Vault transport, and unsafe Local key-file modes are rejected locally before network access. Vault addresses cannot contain URL credentials, query parameters, or fragments, which prevents hidden secrets from bypassing owned-buffer zeroization. Reconfiguration may use an empty Vault Token value to retain server-stored credentials because RustFS beta.10 defines that sentinel for an existing token; initial configuration may not. AppRole has no equivalent sentinel in beta.10, so both `role_id` and `secret_id` remain mandatory and partial credentials are always rejected.
+Configuration is never accepted through field-specific command-line flags or positional JSON. Use exactly one of `--config-file PATH` or `--stdin`. Input is limited to 1 MiB and must match one strict `backend_type` request shape: `Local`, `VaultKV2`, or `VaultTransit`. Unknown fields, missing required fields, invalid URLs, relative Local key directories, zero timeout/retry/cache values, insecure production Vault transport, and unsafe Local key-file modes are rejected locally before network access. Vault addresses cannot contain URL credentials, query parameters, or fragments, which prevents hidden secrets from bypassing owned-buffer zeroization. During reconfiguration, an empty Vault Token retains the server-stored token. Initial configuration requires a non-empty token. For AppRole, both `role_id` and `secret_id` remain mandatory and partial credentials are always rejected.
 
-On Unix, `--config-file` accepts only a regular non-symlink file with no group or other permission bits; mode `0600` is recommended and modes such as `0640` or `0644` are rejected. Standard input has no filesystem permission check and should come from a protected pipe or secret manager. The CLI stores raw input, typed secret fields, serialized request bytes, and the HTTP request body in zeroizing containers. Client errors are static and server response bodies are never copied into diagnostics, so Local master keys, Vault tokens, AppRole IDs, and AppRole secrets are not emitted in debug, human, JSON, or error output.
+On Unix, `--config-file` accepts only a regular non-symlink file with no group or other permission bits. Use mode `0600`. Standard input has no filesystem permission check and should come from a protected pipe or secret manager. Configuration output excludes Local master keys, Vault credentials, plaintext data keys, and ciphertext blobs.
 
-The v3 lifecycle success operations are `configure`, `reconfigure`, `start`, `restart`, and `stop`, each with the resulting service `state`. Unconfigured start is `not_found`; permission denial is `auth_error`; unavailable service/storage is `network_error`; malformed or rejected responses are `general_error`; missing lifecycle routes are `unsupported_feature`. Restart and stop refuse to contact the server unless `--yes` is present.
+Both configuration commands read `GET /kms/config?view=REVISION_ONLY`, then send the `etag` and a request ID to `POST /kms:configure` or `POST /kms:reconfigure`. Restart and stop require `--yes` before contacting the server.
 
 `kms roundtrip` refuses to run without `--yes`. It generates exactly 4 KiB of random test content internally, writes one randomly named temporary object with explicit SSE-KMS headers, reads and compares the decrypted bytes without creating or reporting a digest, and always attempts permanent deletion even when write, read, or verification fails. The read is bounded to 4 KiB. Application-owned plaintext buffers are zeroized; the temporary object name, plaintext, ciphertext, digest, and generated key material never appear in debug, human, JSON, or error output. A successful v3 result reports only `bucket`, `key_id`, `passed`, `cleanup_passed`, and write/read/cleanup/total milliseconds. Cleanup failure is a distinct error, and a primary failure explicitly reports when cleanup also failed.
 
-`kms key status` describes native RustFS key lifecycle metadata. It does not claim compatibility with the `mc admin kms key status` encryption/decryption probe. The round-trip diagnostic uses only the S3 object API and does not call an Admin API key-generation route. RustFS beta.10 has no direct decrypt-test Admin API or KMS-specific metrics route/selector contract, so `rc` does not offer KMS-specific metrics and intentionally does not expose the legacy `generate-data-key` response because that response contains plaintext data-key material.
+`kms key status --impact` reports configuration references and scan coverage. An unscanned scope cannot establish that a key is unused. To check actual encryption and decryption, use `kms roundtrip`. It reads the default key from `GET /kms` when `--key-id` is omitted and uses S3 for the object operations. It never calls a data-key generation route.
 
-When KMS is running, `rc admin kms status` also queries `GET /kms/status` and surfaces the optional backend `capabilities` matrix (`encrypt`, `decrypt`, `generate_data_key`, `rotate`, `enable_disable`, `schedule_deletion`, `versioning`, `physical_delete`, `update_key_metadata`, `rewrap`, `production_supported`); older servers that omit `capabilities` or `GET /kms/status` remain compatible. Status and configuration summaries recognize `local`, `vault-kv2`, `vault-transit`, `static`, and `aws` backends. `kms key list` surfaces any `unreadable_key_ids` reported by the server instead of silently dropping damaged records, and `kms key status --impact` reports `completeness`, `coverage` (`scanned` vs `not_scanned`), and `references` without claiming an unscanned key is unused.
+`kms restore` defaults to validation. Pass a bundle name under the server backup root for local recovery. A `create-kms-backup-<UUID>` operation ID selects a completed backup whose artifact the CLI downloads and stages for restore. A `kms-restore-<UUID>` upload ID selects an existing upload. Use `--local` when a local bundle name resembles an operation or upload ID. If validation fails or access is denied, the CLI stops without trying another source.
 
-`kms backup`, `kms restore`, and `kms rekey` report identifiers, counters, and sanitized backend coordinates only (stripping any URL credentials, queries, or fragments). `kms restore` defaults to `POST /kms/restore/dry-run` and intentionally offers no `--yes` flag: destructive execution requires both `--confirm-backup-id` and `--confirm-conflict-policy restore-into-empty-target`, and `kms restore abort` requires `--confirm-target-key-dir`. Backend capability refusals (`501`) return `unsupported_feature`, precondition or active-service conflicts (`409`/`412`) return `conflict`, and querying `rekey status` or `rekey cancel` when no sweep has run returns `not_found`.
+To apply a restore, stop the Local KMS service, prepare an empty target and supply both `--confirm-backup-id` and `--confirm-conflict-policy restore-into-empty-target`. A generic `--yes` cannot authorize restore. For a new restore, the CLI validates again and sends the returned `planId` in the same invocation to `POST /kmsLocalRestores` or `POST /kmsRestores`, preserving the observed generation. To abort an interrupted restore, keep the service stopped and confirm the exact target key directory. For a `PARTIAL` archive restore, keep the operation name from the error for `--operation`. A successful archive abort returns the same restore resource in state `CANCELED` with a new `etag`.
+
+For local backup creation, confirmed restore and local abort, you can supply a lowercase UUIDv4 with `--request-id`. Otherwise the CLI generates one. If the outcome is unknown, inspect the target first. To replay, use the reported request ID with the same caller, deployment and arguments, including the original bundle, observed generation and confirmations where applicable. A new ID can create a second backup. The CLI never retries automatically.
+
+For a local restore replay, also pass the reported `--plan-id` with `--request-id`. This sends the original confirmed request directly so the server can return its receipt even if the restored target is now populated. Without a receipt, the server still checks the plan and empty target before writing. Validation and archive operations reject these local replay flags.
 
 ## OIDC Administration
 
@@ -648,26 +621,22 @@ configuration or browser login endpoints:
 | Command | Behavior |
 |---|---|
 | `rc admin idp openid list <ALIAS>` | List all effective persisted and environment-managed providers. |
-| `rc admin idp openid get <ALIAS> <PROVIDER_ID>` | Select one exact provider from the server's typed configuration list. |
+| `rc admin idp openid get <ALIAS> <PROVIDER_ID>` | Read one exact `identityProviders/oidc:<PROVIDER_ID>` resource. |
 | `rc admin idp openid validate <ALIAS> <PROVIDER_ID> --config-url URL --client-id ID` | Run live discovery validation without saving or changing server configuration. |
-| `rc admin idp openid set <ALIAS> <PROVIDER_ID> [OPTIONS]` | Create a provider or update an existing provider after GET-and-merge and discovery preflight. |
+| `rc admin idp openid set <ALIAS> <PROVIDER_ID> [OPTIONS]` | Read the current provider, then create it or update selected fields. |
 | `rc admin idp openid update <ALIAS> <PROVIDER_ID> [OPTIONS]` | Update an existing provider and fail if it does not exist. |
 | `rc admin idp openid enable <ALIAS> <PROVIDER_ID> [--dry-run]` | Enable a persisted provider while preserving every other field. |
 | `rc admin idp openid disable <ALIAS> <PROVIDER_ID> [--dry-run]` | Disable a persisted provider while preserving every other field. |
-| `rc admin idp openid delete <ALIAS> <PROVIDER_ID> [--yes]` | Display a secret-free provider summary, confirm, and delete one persisted provider. Use `--yes` for automation. |
+| `rc admin idp openid delete <ALIAS> <PROVIDER_ID> [--yes]` | Confirm the provider ID and delete one persisted provider at its current revision. Use `--yes` for automation. |
 
-Provider output includes only the server's `client_secret_configured` boolean. Client-secret
+Provider output includes only the server's `credentialsConfigured` boolean. Client-secret
 values are never accepted as command-line literals, sent in validation requests, or included in
 human/JSON output. A replacement must use `--client-secret-stdin` or
 `--client-secret-file <PATH>` together with `--replace-client-secret`. Secret files must be regular
 files, must not be symbolic links, and on Unix must grant no group or other permissions. Omitting a
 secret preserves the server-side value.
 
-Every mutation first reads the current effective provider, rejects environment-managed or
-otherwise non-editable providers, merges only explicitly supplied options, and runs the native
-validation endpoint. `--dry-run` performs GET and validation and emits the same deterministic,
-redacted change list without issuing PUT. Successful changes explicitly report
-`restart_required`; multiple providers are addressed independently by exact provider ID.
+Set, update, enable, and disable read the current provider and reject environment-managed entries. A dry run lists the proposed fields without saving or running discovery validation. Use `validate` separately for live discovery checks. Creation uses `POST`. Updates send a `PATCH` with an update mask and the current `etag`.
 
 Remote text is terminal-sanitized, response bodies are bounded, and unknown or incomplete provider
 or mutation shapes fail closed. Missing/unsupported routes use the
@@ -675,8 +644,7 @@ or mutation shapes fail closed. Missing/unsupported routes use the
 exact provider uses `not_found`, conflicts use the conflict exit code, and locally invalid URLs use
 the usage exit code.
 
-JSON output uses schema v3 family `oidc` with operations `list`, `get`, `validate`, `set`, `update`,
-`enable`, `disable`, and `delete`. A delete reads the exact provider before mutation, refuses
+JSON output returns the v5 provider, `identityProviders` list, validation result, dry-run preview, or deletion receipt directly. A delete reads the exact provider before mutation, refuses
 environment-managed or otherwise non-editable providers, and requires an interactive confirmation
 or `--yes` in non-interactive/JSON mode. A repeated delete returns deterministic `not_found`
 without issuing DELETE. Validation supports repeated `--scope` and `--other-audience` options,
@@ -686,7 +654,7 @@ use the same options, while `--clear-issuer`, `--clear-redirect-uri`,
 include `openid`; URLs must be absolute HTTP(S) URLs. RustFS still applies its server-side outbound
 URL safety policy before performing discovery.
 
-`rc admin heal status <ALIAS>` reports aggregate background heal status. Manual heals started with `rc admin heal start` are token-scoped tasks; the start output includes a client token. Root recursive tasks are inspected or stopped with `--client-token`, while bucket or prefix tasks additionally pass `--bucket` and optional `--prefix`.
+`rc admin heal status <ALIAS>` reports aggregate background heal status. Save the `client_token` returned by `rc admin heal start` to inspect or cancel that job.
 
 ## Diagnostics Workflow
 
@@ -707,7 +675,7 @@ rc admin diagnostics client-devnull <ALIAS> \
 | `--concurrency <N>` | `1` | Number of simultaneous requests, from `1` through `4`. |
 | `--yes` | none | Required confirmation because the command deliberately generates network load. |
 
-The client checks RustFS diagnostic capabilities before starting the upload and fails closed unless discovery explicitly reports the non-stub `admin.diagnostics.client-devnull` capability. Unknown server versions, missing capability data, and advertised placeholder implementations are rejected without sending an active probe.
+After local validation and `--yes` confirmation, the CLI sends the signed upload directly to `POST /rustfs/admin/media/v5/speedTest`. It checks the server measurement before reporting throughput.
 
 Every successful request must return a measured response with the exact kind `client-devnull`, `measured: true`, an `rx_bytes` value equal to the bytes sent by that request, and present, finite, positive duration and aggregate-write-throughput measurements. Each active-probe response body is limited to 64 KiB. Placeholder responses, oversized or incomplete measurements, non-finite or non-positive measurements, and byte-count mismatches are reported as unsupported rather than as successful results.
 
@@ -725,8 +693,7 @@ The active upload is attempted once per concurrent lane and is never retried. Re
 | `rc admin heal status <ALIAS> --client-token <TOKEN>` | Show a token-scoped root recursive manual heal task. |
 | `rc admin heal status <ALIAS> --bucket <BUCKET> [--prefix <PREFIX>] --client-token <TOKEN>` | Show a token-scoped manual heal task. |
 | `rc admin heal start <ALIAS> [OPTIONS]` | Start a manual heal operation. |
-| `rc admin heal stop <ALIAS>` | Stop the global background heal operation. |
-| `rc admin heal stop <ALIAS> --client-token <TOKEN>` | Stop a token-scoped root recursive manual heal task. |
+| `rc admin heal stop <ALIAS> --client-token <TOKEN>` | Request cancellation of the named manual heal task. |
 | `rc admin heal stop <ALIAS> --bucket <BUCKET> [--prefix <PREFIX>] --client-token <TOKEN>` | Stop a token-scoped manual heal task. |
 
 `heal start` accepts these operation options:
@@ -740,7 +707,7 @@ The active upload is attempted once per concurrent lane and is never retried. Re
 | `--recreate` | Recreate missing data. |
 | `--dry-run` | Report what would be healed without applying changes. |
 
-All manual heals are token-scoped. Save the `clientToken` returned by `heal start`; the token is required to inspect or stop the task. Root recursive tasks use the token alone, while bucket and prefix tasks also require their original target options.
+Use `--client-token` with the returned job ID or full `healJobs/<ID>` name. If supplied, `--bucket` and `--prefix` must match the original target. Stop sends the job's current `etag` and returns a cancellation receipt. It cannot stop aggregate background healing.
 
 ### MRF responsibility and integrity workflow
 
@@ -775,16 +742,16 @@ Use `rc admin pool list <ALIAS>` or `rc admin pool status <ALIAS>` to find pool 
 
 ## Service Control Workflow
 
-`rc admin service` controls the server process behind an alias.
+`rc admin service` acts on one node. An alias alone selects the sole node of a single-node deployment. On a multi-node deployment, connect to the target process and supply `--node nodes/<ID>`, its quoted `--etag` from `GetCluster`, and `--reason <TEXT>` together. An optional `--request-id <UUID>` identifies the same request on that node.
 
 | Command | Description |
 | --- | --- |
 | `rc admin service restart <ALIAS>` | Request a graceful shutdown for restart. The supervising process manager (systemd, Kubernetes) is responsible for relaunching the binary. |
 | `rc admin service stop <ALIAS>` | Request a graceful shutdown. |
-| `rc admin service freeze <ALIAS>` | Set the service freeze flag. Currently advisory: the server records the flag but does not yet gate request admission on it. |
+| `rc admin service freeze <ALIAS>` | Stop admitting new S3 mutations on the selected process. Reads, in-flight requests, and management remain available. |
 | `rc admin service unfreeze <ALIAS>` | Clear the service freeze flag. |
 
-The server response reports whether the action was `accepted` and whether it is `effective` on the current build. RustFS has no in-process supervisor, so `restart` and `stop` both perform a graceful stop; `restart` relies on the process manager to bring the server back up.
+The v5 receipt reports `accepted` and `state`. `REQUESTED` acknowledges admission of a stop or restart request. Restart relies on the process manager to relaunch the server. A freeze lasts until unfreeze or restart.
 
 ## Server Configuration Workflow
 
@@ -795,17 +762,19 @@ The server response reports whether the action was `accepted` and whether it is 
 | `rc admin config get <ALIAS> <SUBSYSTEM[:TARGET]>` | Read a subsystem or named target. Secret-bearing fields are redacted again by the client before output. |
 | `rc admin config set <ALIAS> <SUBSYSTEM[:TARGET]> <KEY=VALUE\|KEY=@PATH>... [--dry-run]` | Consult server help once per subsystem, read the current state, calculate a redacted diff, and apply the directive unless `--dry-run` is set. `KEY=@PATH` keeps a value out of process arguments. |
 | `rc admin config delete <ALIAS> <SUBSYSTEM[:TARGET]> [KEY...] [--dry-run]` | Delete selected keys or the complete target after a redacted preflight diff. |
-| `rc admin config help <ALIAS> [SUBSYSTEM] [KEY] [--env]` | Show server-provided subsystem, key, or environment-variable help. |
-| `rc admin config history <ALIAS> [--count <N>]` | List recent history. History data is classified and redacted locally because server records can contain submitted values. |
-| `rc admin config restore <ALIAS> <RESTORE_ID> [--dry-run] --yes` | Preview or apply a history entry as a complete configuration replacement. |
+| `rc admin config help <ALIAS> <SUBSYSTEM> [KEY]` | Read the field schema for one subsystem. Admin API v5 does not support `--env` here. |
+| `rc admin config history <ALIAS> [--count <N>]` | List recent revision names, creation times, and affected sections without submitted configuration values. |
+| `rc admin config restore <ALIAS> <RESTORE_ID> [--dry-run\|--yes]` | Validate a saved configuration revision or apply it with explicit confirmation. |
 | `rc admin config export <ALIAS> --file <PATH>` | Create a new, owner-private, redacted configuration file. Existing files are never overwritten. |
-| `rc admin config import <ALIAS> --file <PATH> [--dry-run] --yes` | Validate and preview a complete configuration replacement from a file. Redacted secret placeholders are rejected. |
+| `rc admin config import <ALIAS> --file <PATH> [--dry-run\|--yes]` | Validate and preview a complete configuration replacement from a file. Redacted secret placeholders are rejected. |
 | `rc admin config module-switch get <ALIAS>` | Show effective and persisted notification/audit module switches and their sources. |
 | `rc admin config module-switch set <ALIAS> [--notify on\|off] [--audit on\|off] [--dry-run]` | Update one or both persisted switches. Omitted switches retain their persisted value even when an environment override changes the effective value. |
 
-All set, delete, import, restore, and module-switch dry runs are client-side and do not send a mutation request. RustFS beta.10 does not expose a revision, ETag, or other optimistic concurrency token for these routes, so `rc` does not claim atomic compare-and-set protection.
+Get, set and delete use v5 configuration directives by default. Pass `--api-version v5` to address individual sections instead. A section reset with `delete` requires explicit keys. Omit the flag to delete an entire target.
 
-Full imports and restores require `--yes`. RustFS beta.10 history entries contain the submitted directive rather than a complete pre-change snapshot. The server currently rebuilds its configuration from that directive during restore, which can remove unrelated settings. `rc` shows this as a complete replacement and warns about the unsafe server behavior tracked in [rustfs/backlog#1398](https://github.com/rustfs/backlog/issues/1398); a history restore must not be treated as preservation-safe rollback.
+Set, delete, import, and module-switch dry runs calculate a preview without writing. Restore sends `POST /rustfs/admin/v5/configRevisions/{revision}:restore` with `validateOnly: true` for a server-side preview. Review it before applying. A real restore or full import requires `--yes`.
+
+Configuration writes include the `etag` of the configuration, section, or module switches read for the change. If the revision has changed, read the current settings and review the proposed changes again. Restore and module-switch commands return the v5 operation, resource, or preview directly.
 
 Exports are always redacted because secret values are not a portable client output contract. Replace any required secret values through an approved secret-management workflow before importing; `rc` rejects the `*redacted*` placeholder for secret-bearing fields.
 
@@ -813,7 +782,7 @@ Value files are limited to 1 MiB of single-line UTF-8 text. On Unix they must be
 
 ## Bucket Metadata Archive Workflow
 
-`rc admin bucket-metadata` exports and imports the per-bucket configuration families supported by the RustFS v3 archive routes: policy, notification, lifecycle, encryption, tagging, quota, object lock, versioning, replication, and replication targets.
+`rc admin bucket-metadata` exports and imports the per-bucket configuration families supported by the RustFS Admin API v5 archive operations: policy, notification, lifecycle, encryption, tagging, quota, object lock, versioning, replication, and replication targets.
 
 | Command | Description |
 | --- | --- |
@@ -826,7 +795,7 @@ Server exports redact replication-target credentials. The client never prints ar
 
 `--conflict fail` stops before mutation if any imported config differs from current state. `overwrite` sends differing configs, while `skip` removes only conflicting entries from the outgoing archive. Identical entries are never resent. Missing destination buckets remain eligible for the server's create-on-import behavior, while a selected bucket absent from the source archive is a distinct not-found error.
 
-An import is one bounded PUT and is never automatically retried. A transport failure or server error can mean that only part of the archive was applied; inspect every selected bucket before deciding whether to retry. Successful JSON output uses output schema v3 with one `admin_operations` result per selected bucket.
+Exports use `bucketMetadataExports` and download the completed artifact. A real import uploads the selected archive, calls `bucketMetadataImports` with `validateOnly: true`, and applies the returned plan. Do not retry an interrupted import blindly. Inspect each selected bucket for partial changes first. Successful JSON output uses output schema v3 with one `admin_operations` result per selected bucket.
 
 ## On-Demand Migration Workflow
 
@@ -879,23 +848,25 @@ A 404 that does not carry one of the route family's own error codes means the wh
 | --- | --- |
 | `rc admin replicate add <ALIAS> <ALIAS> [<ALIAS>...]` | Link two or more sites into a site replication cluster. The first alias receives the request. |
 | `rc admin replicate info <ALIAS>` | Show the current site replication configuration. |
-| `rc admin replicate edit <ALIAS> --site <DEPLOYMENT_ID\|NAME> [EDIT OPTIONS] --yes` | Read the complete peer document, select one exact peer, apply a bounded edit, and write the peer document back. |
-| `rc admin replicate resync start <ALIAS> --site <DEPLOYMENT_ID\|NAME> --yes` | Request a site resync and return the mutation response snapshot. |
-| `rc admin replicate resync status <ALIAS> --site <DEPLOYMENT_ID\|NAME>` | Return the last persisted start or cancel snapshot. This is not live worker status. |
-| `rc admin replicate resync cancel <ALIAS> --site <DEPLOYMENT_ID\|NAME> --yes` | Request cancellation and return the mutation response snapshot. |
-| `rc admin replicate status <ALIAS> [OPTIONS]` | Show replication status. Without flags the buckets, users, groups, and policies summaries are requested. |
+| `rc admin replicate edit <ALIAS> --site <DEPLOYMENT_ID\|NAME> [EDIT OPTIONS] --yes` | Update one exact peer using its current revision. |
+| `rc admin replicate resync start <ALIAS> --site <DEPLOYMENT_ID\|NAME> --yes` | Start a resync for a remote site. Save the returned `name` for status and cancellation. |
+| `rc admin replicate resync status <ALIAS> --site <RESYNC_NAME>` | Read the named run's progress, counters, and paginated bucket results. |
+| `rc admin replicate resync cancel <ALIAS> --site <RESYNC_NAME> --yes` | Cancel the named active run using its current `etag`. |
+| `rc admin replicate status <ALIAS> [OPTIONS]` | Show replication health, peer states, and any reported drift. |
 | `rc admin replicate remove <ALIAS> --all` | Dissolve the entire site replication cluster. |
 | `rc admin replicate remove <ALIAS> --site <NAME>` | Remove one or more named sites. Repeat `--site` per name. |
 
-`status` accepts these section flags:
+Use `rc admin replicate status` with `--site`, `--bucket`, `--policy`, `--user`, or `--group` to filter the report. Each filter accepts an ID or the matching V5 resource name and applies to every page.
 
-| Option | Description |
+The text report includes site health and drift. Use `--buckets`, `--users`, `--groups`, and `--policies` to select drift categories. Display options leave the V5 request and JSON output unchanged.
+
+| Display option | Text output |
 | --- | --- |
-| `--buckets` | Include the bucket replication summary. |
-| `--users` | Include the IAM user replication summary. |
-| `--groups` | Include the IAM group replication summary. |
-| `--policies` | Include the IAM policy replication summary. |
-| `--metrics` | Include replication metrics. |
+| `--buckets` | Show bucket drift. |
+| `--users` | Show IAM user drift. |
+| `--groups` | Show IAM group drift. |
+| `--policies` | Show IAM policy drift. |
+| `--metrics` | Show pending and failed queue counts when available. |
 
 `edit` accepts these options:
 
@@ -904,27 +875,17 @@ A 404 that does not carry one of the route family's own error codes means the wh
 | `--site <DEPLOYMENT_ID\|NAME>` | Select an exact deployment ID first, otherwise a unique exact site name. Partial matching is never used. |
 | `--endpoint <URL>` | Replace the peer endpoint. The value must be an HTTP or HTTPS origin without user information, path, query, or fragment. |
 | `--name <NAME>` | Rename the selected peer, including the local deployment when it is selected by deployment ID. |
-| `--skip-tls-verify` | Set `skipTlsVerify=true` and clear the custom CA. Conflicts with `--verify-tls` and `--ca-cert`. |
-| `--verify-tls` | Set `skipTlsVerify=false`. |
-| `--ca-cert <FILE>` | Set a certificate-only PEM CA bundle and enable TLS verification. The file is read with a 256 KiB bound. |
-| `--clear-ca-cert` | Set the custom CA to an empty value. Conflicts with `--ca-cert`. |
+| `--peer-alias <ALIAS>` | Register a verified peer management endpoint. Required for certificate changes. |
+| `--verify-tls` | Require peer certificate verification. Admin API v5 rejects `--skip-tls-verify` for registration. |
+| `--ca-cert <FILE>` | Register a certificate-only PEM CA bundle with the peer endpoint. The file is read with a 256 KiB bound. |
+| `--clear-ca-cert` | Clear the peer's custom CA. Conflicts with `--ca-cert`. |
 | `--yes` | Confirm the mutating read-modify-write operation. This is required before alias lookup or network access. |
 
-At least one edit option must produce an effective semantic change. Endpoint origins are canonicalized for comparison, while an omitted `skipTlsVerify` is treated as `false` and an omitted `caCertPem` is treated as empty. The command rejects a final HTTP peer state when `skipTlsVerify=true` or a non-empty custom CA remains. This permits an atomic HTTPS-to-HTTP conversion only when the same command clears the active TLS values.
+`info` returns the v5 `siteReplication` resource, including the `sites` array. For peer edits, the CLI registers any verified management endpoint separately and patches the selected site's `displayName` and `s3Endpoint` with its current `etag`. Successful `edit` results retain the schema-v3 `admin_operations` envelope. If a write has an unknown outcome, inspect `info` before retrying.
 
-The complete selected peer object is retained privately and sent back with opaque future fields unchanged during the read-modify-write operation, but those fields are never printed. `info` and `edit` output use explicit safe projections: service-account access keys, CA contents, opaque future fields, and arbitrary server status strings are never printed. Successful JSON output uses output schema v3 with the `admin_operations` family. Mutating network failures are reported as non-retryable in JSON because the server outcome may be unknown; inspect `info` before deciding whether to retry.
+`resync start` and `resync cancel` require `--yes`. Start selects a unique remote site by deployment ID or name. Only one resync can be active per remote deployment. For status and cancel, pass the returned `siteResyncs/<ID>` name or run ID to `--site`. These commands return the v5 run directly. Read `progress.state` and `failedBuckets`. A failed or conflicting run or a positive failed-bucket count produces exit code 1. If the run's revision changes, check its status again before cancelling.
 
-`resync start` and `resync cancel` require `--yes` before alias lookup or network access. All three resync commands select a deployment ID first, otherwise a unique exact site name. Their output retains the operation ID, ordered bucket snapshots, and error details. A failed bucket or non-empty error detail produces General exit `1` while still emitting the complete result. A missing persisted snapshot produces Conflict exit `6`.
-
-The current RustFS `resync status` endpoint returns the persisted result of the last successful start or cancel handler invocation; it does not inspect live workers. Every output therefore reports an unknown lifecycle state. Start operations can overlap, cancel is not idempotent, and bucket side effects are not atomic with snapshot persistence. A mutation timeout, malformed success response, or oversized success response has an unknown outcome and must not be retried blindly. See [Site Replication Resync Snapshots](../../site-replication-resync.md) for response bounds and the complete server limitations.
-
-### BREAKING resync contract migration
-
-The resync subcommands are additive and do not change existing command invocations. They use the existing output-v3 `admin_operations` envelope, so no JSON schema-version migration is required. The protected behavior contract is updated to make snapshot-only semantics explicit: automation must treat `result.lifecycle_state` as `unknown`, use `result.server_operation` only as the persisted operation type, and must not interpret `status` output as live progress. This PR must be marked `BREAKING` because it changes the protected CLI behavior contract.
-
-### BREAKING output migration
-
-`rc admin replicate info --json` previously emitted the RustFS server response directly. It now emits an output-v3 `admin_operations` envelope with `changed=false`; the safe site configuration is under `data.operations[0].result`. Scripts must update field access accordingly. `serviceAccountAccessKey` and `caCertPem` are intentionally absent, with CA presence represented by `hasCustomCA`. This PR must be marked `BREAKING` because the protected CLI behavior contract changes.
+For scripts migrating to V5, read `sites` at the top level of `replicate info --json`. Read `progress.state` from a resync response. The `data.operations[0].result` wrapper applies to `edit` only.
 
 Site replication requires bucket versioning support on every site and replicates buckets, objects, IAM users, groups, policies, and service accounts across all linked sites. The server rejects loopback peer endpoints unless the deployment explicitly allows them (`RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET=true`), which is intended for local testing only.
 

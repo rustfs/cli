@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, HashSet};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MrfObservation {
+    /// Identity confirmed by the serving management endpoint, never by the JSON payload.
+    #[serde(skip)]
+    pub deployment_id: Option<String>,
     pub contract_version: u32,
     pub topology_fingerprint: String,
     pub observation_started_at_ms: u64,
@@ -320,6 +323,9 @@ pub struct IntegrityJobRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IntegrityJob {
+    /// Identity confirmed by the serving management endpoint, never by the JSON payload.
+    #[serde(skip)]
+    pub deployment_id: Option<String>,
     pub format_version: u32,
     pub id: String,
     pub bucket: String,
@@ -388,6 +394,16 @@ pub trait RecoveryApi: Send + Sync {
         request_id: &str,
     ) -> Result<MrfObservation>;
     async fn mrf_versioned_action(&self, action: &MrfVersionedAction) -> Result<MrfObservation>;
+    /// Submit only to a deployment observed on the same management endpoint.
+    async fn mrf_versioned_action_on(
+        &self,
+        _action: &MrfVersionedAction,
+        _deployment: &str,
+    ) -> Result<MrfObservation> {
+        Err(Error::UnsupportedFeature(
+            "MRF deployment preconditions are unavailable".into(),
+        ))
+    }
     async fn integrity_readiness(&self) -> Result<Value>;
     async fn integrity_inventory(
         &self,
@@ -406,6 +422,17 @@ pub trait RecoveryApi: Send + Sync {
         id: &str,
         operation: &str,
     ) -> Result<IntegrityJob>;
+    /// Resume only the deployment whose retained job was just confirmed.
+    async fn integrity_resume_on(
+        &self,
+        _bucket: &str,
+        _id: &str,
+        _deployment: &str,
+    ) -> Result<IntegrityJob> {
+        Err(Error::UnsupportedFeature(
+            "integrity deployment preconditions are unavailable".into(),
+        ))
+    }
 }
 
 /// Validates an opaque MRF owner ID before a request is sent.

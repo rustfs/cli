@@ -1,7 +1,7 @@
 //! Scanner health diagnostics and cycle recovery.
 
 use clap::{Args, Subcommand};
-use rc_core::admin::{ObservabilityApi, ScannerRecoveryApi, ScannerStatus};
+use rc_core::admin::{ObservabilityApi, ScannerStatus};
 use serde::Serialize;
 
 use super::{emit_observability_error, get_admin_client};
@@ -102,27 +102,23 @@ async fn execute_cycle_reset(args: ScannerCycleResetArgs, formatter: &Formatter)
         Ok(client) => client,
         Err(code) => return code,
     };
-    match client.reset_scanner_cycle().await {
-        Ok(result) => {
-            if formatter.is_json() {
-                formatter.json(&ScannerSuccessOutput {
-                    schema_version: 3,
-                    output_type: "scanner_cycle_reset",
-                    status: "success",
-                    data: result,
-                });
-            } else {
-                formatter.println("Scanner cycle state reset (full-rescan).");
-            }
-            ExitCode::Success
+    match client.v5_scanner(true).await {
+        Ok(receipt) => super::emit_v5(Ok(receipt), formatter),
+        Err(e) => {
+            let error = match e {
+                rc_core::Error::NotFound(_) => {
+                    rc_core::Error::UnsupportedFeature("Scanner reset is unavailable".into())
+                }
+                other => other,
+            };
+            emit_observability_error(
+                "scanner_cycle_reset",
+                "admin.scanner-cycle-reset",
+                "Failed to reset scanner cycle",
+                &error,
+                formatter,
+            )
         }
-        Err(error) => emit_observability_error(
-            "scanner_cycle_reset",
-            "admin.scanner-cycle-reset",
-            "Failed to reset scanner cycle state",
-            &error,
-            formatter,
-        ),
     }
 }
 

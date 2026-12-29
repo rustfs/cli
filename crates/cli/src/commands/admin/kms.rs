@@ -1,19 +1,24 @@
 //! RustFS KMS inspection, key lifecycle, backup/restore, metadata, and rekey commands.
 
+#[cfg(test)]
 mod render;
 #[cfg(test)]
 mod tests;
 
 use clap::{Args, Subcommand};
+#[cfg(test)]
 use rc_core::admin::{
-    KmsApi, KmsBackupCreateRequest, KmsBackupCreateResult, KmsBackupStatus,
-    KmsCancelKeyDeletionResult, KmsClearCacheResult, KmsConfigureRequest, KmsCreateKeyRequest,
-    KmsCreateKeyResult, KmsDeleteKeyRequest, KmsDeleteKeyResult, KmsDescribeKeyResult,
-    KmsDiagnosticStore, KmsKey, KmsKeyImpact, KmsKeyMutationResult, KmsRekeyStartRequest,
-    KmsRekeyStatus, KmsRestoreAbortRequest, KmsRestoreAbortResult, KmsRestoreConflictPolicy,
-    KmsRestoreDryRunRequest, KmsRestoreDryRunResult, KmsRestoreRequest, KmsRestoreResult,
-    KmsRoundTripReport, KmsServiceState, KmsStatus, KmsTagKeyRequest, KmsUntagKeyRequest,
-    KmsUpdateKeyDescriptionRequest, run_kms_round_trip, validate_kms_bundle_name,
+    KmsApi, KmsBackupCreateResult, KmsBackupStatus, KmsCancelKeyDeletionResult,
+    KmsClearCacheResult, KmsCreateKeyResult, KmsDeleteKeyResult, KmsDescribeKeyResult, KmsKey,
+    KmsKeyImpact, KmsKeyMutationResult, KmsRekeyStatus, KmsRestoreAbortResult,
+    KmsRestoreDryRunResult, KmsRestoreResult, KmsStatus,
+};
+use rc_core::admin::{
+    KmsBackupCreateRequest, KmsConfigureRequest, KmsCreateKeyRequest, KmsDeleteKeyRequest,
+    KmsDiagnosticStore, KmsRekeyStartRequest, KmsRestoreAbortRequest, KmsRestoreConflictPolicy,
+    KmsRestoreDryRunRequest, KmsRestoreRequest, KmsRoundTripReport, KmsServiceState,
+    KmsTagKeyRequest, KmsUntagKeyRequest, KmsUpdateKeyDescriptionRequest, run_kms_round_trip,
+    validate_kms_bundle_name,
 };
 use rc_core::{Error, Result};
 use rc_s3::{AdminClient, S3Client};
@@ -27,10 +32,21 @@ use zeroize::Zeroizing;
 use super::{emit_observability_error, get_admin_alias, get_admin_client};
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
+fn service_state_label(state: &KmsServiceState) -> &'static str {
+    match state {
+        KmsServiceState::NotConfigured => "not-configured",
+        KmsServiceState::Configured => "configured",
+        KmsServiceState::Running => "running",
+        KmsServiceState::Error => "error",
+        KmsServiceState::Unknown => "unknown",
+    }
+}
+
+#[cfg(test)]
 use render::{
     print_backup_created, print_backup_status, print_key_describe, print_key_impact,
     print_key_page, print_rekey_status, print_restore_abort_result, print_restore_dry_run,
-    print_restore_result, print_status, service_state_label,
+    print_restore_result, print_status,
 };
 
 #[derive(Subcommand, Debug)]
@@ -341,14 +357,32 @@ pub struct KmsKeyUntagArgs {
 #[derive(Subcommand, Debug)]
 pub enum KmsBackupCommands {
     /// Display non-secret KMS backup readiness and status
-    Status(KmsAliasArgs),
+    Status(KmsBackupStatusArgs),
 
     /// Export a KMS backup bundle on the server
     Create(KmsBackupCreateArgs),
 }
 
 #[derive(Args, Debug)]
+pub struct KmsBackupStatusArgs {
+    /// Alias name of the server
+    pub alias: String,
+
+    /// Show downloadable archive readiness instead of local backup readiness
+    #[arg(long)]
+    pub artifact: bool,
+}
+
+#[derive(Args, Debug)]
 pub struct KmsBackupCreateArgs {
+    /// Lowercase UUIDv4 to identify this local backup across manual retries
+    #[arg(long, conflicts_with = "artifact")]
+    pub request_id: Option<String>,
+
+    /// Create a downloadable archive instead of a bundle in the server backup root
+    #[arg(long)]
+    pub artifact: bool,
+
     /// Alias name of the server
     pub alias: String,
 
@@ -367,9 +401,21 @@ pub struct KmsRestoreArgs {
     #[arg(required = true)]
     pub alias: Option<String>,
 
-    /// Backup bundle name under the server backup root
+    /// Server-side bundle name, backup operation ID, or kms-restore upload ID
     #[arg(required = true)]
     pub bundle: Option<String>,
+
+    /// Treat the identifier as a local bundle even if it resembles an operation or upload ID
+    #[arg(long)]
+    pub local: bool,
+
+    /// Lowercase UUIDv4 to identify this local restore across manual retries
+    #[arg(long, conflicts_with = "dry_run")]
+    pub request_id: Option<String>,
+
+    /// Original local plan for replaying the same confirmed restore after a lost response
+    #[arg(long, requires = "request_id")]
+    pub plan_id: Option<String>,
 
     /// Highest snapshot generation already observed by the target
     #[arg(long)]
@@ -403,11 +449,19 @@ pub enum KmsRestoreCommands {
 
 #[derive(Args, Debug)]
 pub struct KmsRestoreAbortArgs {
+    /// Lowercase UUIDv4 to identify this local abort across manual retries
+    #[arg(long, conflicts_with = "operation")]
+    pub request_id: Option<String>,
+
+    /// Operation name for an interrupted archive restore. Omit for a local restore.
+    #[arg(long)]
+    pub operation: Option<String>,
+
     /// Alias name of the server
     pub alias: String,
 
     /// Confirm the exact configured Local KMS key directory whose interrupted restore should be aborted
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, required = true, value_name = "PATH")]
     pub confirm_target_key_dir: Option<String>,
 }
 
@@ -446,6 +500,7 @@ struct KmsSuccessOutput<T> {
     data: T,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct KmsStatusData<'a> {
     operation: &'static str,
@@ -453,6 +508,7 @@ struct KmsStatusData<'a> {
     service: &'a KmsStatus,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct KmsKeyListData<'a> {
     operation: &'static str,
@@ -462,12 +518,14 @@ struct KmsKeyListData<'a> {
     unreadable_key_ids: &'a [String],
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct KmsPagination<'a> {
     truncated: bool,
     continuation_token: Option<&'a str>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct KmsKeyStatusData<'a> {
     operation: &'static str,
@@ -476,13 +534,7 @@ struct KmsKeyStatusData<'a> {
     impact: Option<&'a KmsKeyImpact>,
 }
 
-#[derive(Debug, Serialize)]
-struct KmsKeyCreateData<'a> {
-    operation: &'static str,
-    key_id: &'a str,
-    key: Option<&'a KmsKey>,
-}
-
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct KmsKeyDeleteData<'a> {
     operation: &'static str,
@@ -493,6 +545,7 @@ struct KmsKeyDeleteData<'a> {
     impact: Option<&'a KmsKeyImpact>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct KmsKeyMutationData<'a> {
     operation: &'static str,
@@ -506,12 +559,14 @@ struct KmsLifecycleData<'a> {
     state: &'a KmsServiceState,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct KmsClearCacheData<'a> {
     operation: &'static str,
     status: &'a str,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct KmsBackupStatusData<'a> {
     operation: &'static str,
@@ -519,6 +574,7 @@ struct KmsBackupStatusData<'a> {
     status: &'a KmsBackupStatus,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct KmsBackupCreateData<'a> {
     operation: &'static str,
@@ -526,6 +582,7 @@ struct KmsBackupCreateData<'a> {
     backup: &'a KmsBackupCreateResult,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct KmsRestoreDryRunData<'a> {
     operation: &'static str,
@@ -535,6 +592,7 @@ struct KmsRestoreDryRunData<'a> {
     result: &'a KmsRestoreDryRunResult,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct KmsRestoreData<'a> {
     operation: &'static str,
@@ -543,6 +601,7 @@ struct KmsRestoreData<'a> {
     result: &'a KmsRestoreResult,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct KmsRestoreAbortData<'a> {
     operation: &'static str,
@@ -550,6 +609,7 @@ struct KmsRestoreAbortData<'a> {
     result: &'a KmsRestoreAbortResult,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct KmsRekeyData<'a> {
     operation: &'static str,
@@ -605,7 +665,6 @@ pub async fn execute(command: KmsCommands, formatter: &Formatter) -> ExitCode {
                 execute_key_lifecycle_mutation(
                     args,
                     "key_rotate",
-                    "Rotated KMS key",
                     "Failed to rotate KMS key",
                     formatter,
                 )
@@ -615,7 +674,6 @@ pub async fn execute(command: KmsCommands, formatter: &Formatter) -> ExitCode {
                 execute_key_lifecycle_mutation(
                     args,
                     "key_enable",
-                    "Enabled KMS key",
                     "Failed to enable KMS key",
                     formatter,
                 )
@@ -625,7 +683,6 @@ pub async fn execute(command: KmsCommands, formatter: &Formatter) -> ExitCode {
                 execute_key_lifecycle_mutation(
                     args,
                     "key_disable",
-                    "Disabled KMS key",
                     "Failed to disable KMS key",
                     formatter,
                 )
@@ -670,19 +727,8 @@ async fn execute_roundtrip(args: KmsRoundtripArgs, formatter: &Formatter) -> Exi
                     );
                 }
             };
-            let status = match admin.kms_service_status().await {
-                Ok(status) => status,
-                Err(error) => {
-                    return emit_kms_error(
-                        "Failed to resolve the default KMS key",
-                        &error,
-                        false,
-                        formatter,
-                    );
-                }
-            };
-            match resolve_roundtrip_key_id(None, &status) {
-                Ok(key_id) => key_id,
+            match admin.v5_kms_default_key().await {
+                Ok(key) => key,
                 Err(error) => {
                     return emit_kms_error(
                         "Failed to resolve the default KMS key",
@@ -765,6 +811,7 @@ fn validate_roundtrip_args(args: &KmsRoundtripArgs) -> Result<(String, Option<St
     Ok((bucket.to_string(), key_id))
 }
 
+#[cfg(test)]
 fn resolve_roundtrip_key_id(explicit_key_id: Option<String>, status: &KmsStatus) -> Result<String> {
     let key_id = explicit_key_id
         .or_else(|| {
@@ -786,9 +833,10 @@ async fn execute_status(args: KmsStatusArgs, formatter: &Formatter) -> ExitCode 
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_status_with_api(&client, formatter).await
+    super::emit_v5(client.v5_kms_control("status").await, formatter)
 }
 
+#[cfg(test)]
 async fn execute_status_with_api(api: &dyn KmsApi, formatter: &Formatter) -> ExitCode {
     match api.kms_status().await {
         Ok(status) => {
@@ -871,9 +919,23 @@ async fn execute_reload(args: KmsAliasArgs, formatter: &Formatter) -> ExitCode {
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_reload_with_api(&client, formatter).await
+    let result = client.v5_kms_control("reload").await;
+    if let Ok(receipt) = &result
+        && receipt["done"] == true
+        && receipt["metadata"]["state"] == "PARTIAL"
+    {
+        formatter.warning("KMS reloaded locally. Some nodes have not confirmed the reload.");
+        if formatter.is_json() {
+            formatter.json(receipt);
+        } else {
+            formatter.println(&format!("{receipt:#}"));
+        }
+        return ExitCode::Success;
+    }
+    super::emit_v5(result, formatter)
 }
 
+#[cfg(test)]
 async fn execute_reload_with_api(api: &dyn KmsApi, formatter: &Formatter) -> ExitCode {
     match api.kms_reload().await {
         Ok(state) => {
@@ -889,9 +951,10 @@ async fn execute_clear_cache(args: KmsAliasArgs, formatter: &Formatter) -> ExitC
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_clear_cache_with_api(&client, formatter).await
+    super::emit_v5(client.v5_kms_control("clearCache").await, formatter)
 }
 
+#[cfg(test)]
 async fn execute_clear_cache_with_api(api: &dyn KmsApi, formatter: &Formatter) -> ExitCode {
     match api.kms_clear_cache().await {
         Ok(KmsClearCacheResult { status }) => {
@@ -919,7 +982,7 @@ async fn execute_start(args: KmsStartArgs, formatter: &Formatter) -> ExitCode {
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_control_with_api("start", false, &client, formatter).await
+    super::emit_v5(client.v5_kms_control("start").await, formatter)
 }
 
 async fn execute_disruptive_control(
@@ -940,32 +1003,7 @@ async fn execute_disruptive_control(
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_control_with_api(operation, restart, &client, formatter).await
-}
-
-async fn execute_control_with_api(
-    operation: &str,
-    restart: bool,
-    api: &dyn KmsApi,
-    formatter: &Formatter,
-) -> ExitCode {
-    let result = if operation == "stop" {
-        api.kms_stop().await
-    } else {
-        api.kms_start(restart).await
-    };
-    match result {
-        Ok(state) => {
-            emit_lifecycle_result(operation, &state, formatter);
-            ExitCode::Success
-        }
-        Err(error) => emit_kms_error(
-            &format!("Failed to {operation} KMS"),
-            &error,
-            false,
-            formatter,
-        ),
-    }
+    super::emit_v5(client.v5_kms_control(operation).await, formatter)
 }
 
 fn load_configuration(args: &KmsConfigureArgs, reconfigure: bool) -> Result<KmsConfigureRequest> {
@@ -1064,9 +1102,13 @@ async fn execute_key_list(args: KmsKeyListArgs, formatter: &Formatter) -> ExitCo
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_key_list_with_api(args.limit, args.marker.as_deref(), &client, formatter).await
+    super::emit_v5(
+        client.v5_kms_keys(args.limit, args.marker.as_deref()).await,
+        formatter,
+    )
 }
 
+#[cfg(test)]
 async fn execute_key_list_with_api(
     limit: u32,
     marker: Option<&str>,
@@ -1104,9 +1146,13 @@ async fn execute_key_status(args: KmsKeyStatusArgs, formatter: &Formatter) -> Ex
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_key_status_with_api(args.key_id.as_deref(), args.impact, &client, formatter).await
+    super::emit_v5(
+        client.v5_kms_key(args.key_id.as_deref(), args.impact).await,
+        formatter,
+    )
 }
 
+#[cfg(test)]
 async fn execute_key_status_with_api(
     key_id: Option<&str>,
     include_impact: bool,
@@ -1146,21 +1192,7 @@ async fn execute_key_create(args: KmsKeyCreateArgs, formatter: &Formatter) -> Ex
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_key_create_with_api(&request, &client, formatter).await
-}
-
-async fn execute_key_create_with_api(
-    request: &KmsCreateKeyRequest,
-    api: &dyn KmsApi,
-    formatter: &Formatter,
-) -> ExitCode {
-    match api.kms_create_key(request).await {
-        Ok(result) => {
-            emit_key_create_result(&result, formatter);
-            ExitCode::Success
-        }
-        Err(error) => emit_kms_error("Failed to create KMS key", &error, false, formatter),
-    }
+    super::emit_v5(client.v5_kms_create(&request).await, formatter)
 }
 
 async fn execute_key_delete(args: KmsKeyDeleteArgs, formatter: &Formatter) -> ExitCode {
@@ -1174,9 +1206,10 @@ async fn execute_key_delete(args: KmsKeyDeleteArgs, formatter: &Formatter) -> Ex
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_key_delete_with_api(&request, &client, formatter).await
+    super::emit_v5(client.v5_kms_delete(&request).await, formatter)
 }
 
+#[cfg(test)]
 async fn execute_key_delete_with_api(
     request: &KmsDeleteKeyRequest,
     api: &dyn KmsApi,
@@ -1210,32 +1243,18 @@ async fn execute_key_cancel_deletion(
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_key_cancel_deletion_with_api(key_id, &client, formatter).await
-}
-
-async fn execute_key_cancel_deletion_with_api(
-    key_id: &str,
-    api: &dyn KmsApi,
-    formatter: &Formatter,
-) -> ExitCode {
-    match api.kms_cancel_key_deletion(key_id).await {
-        Ok(result) => {
-            emit_key_cancel_deletion_result(&result, formatter);
-            ExitCode::Success
-        }
-        Err(error) => emit_kms_error(
-            "Failed to cancel KMS key deletion",
-            &error,
-            false,
-            formatter,
-        ),
-    }
+    super::emit_v5(
+        client
+            .v5_kms_key_action(key_id, "cancelDeletion", serde_json::json!({}))
+            .await,
+        formatter,
+    )
 }
 
 async fn execute_key_lifecycle_mutation(
     args: KmsKeyTargetArgs,
     operation: &'static str,
-    human_prefix: &str,
+
     error_context: &str,
     formatter: &Formatter,
 ) -> ExitCode {
@@ -1247,17 +1266,15 @@ async fn execute_key_lifecycle_mutation(
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_key_lifecycle_mutation_with_api(
-        key_id,
-        operation,
-        human_prefix,
-        error_context,
-        &client,
+    super::emit_v5(
+        client
+            .v5_kms_key_action(key_id, operation, serde_json::json!({}))
+            .await,
         formatter,
     )
-    .await
 }
 
+#[cfg(test)]
 async fn execute_key_lifecycle_mutation_with_api(
     key_id: &str,
     operation: &'static str,
@@ -1300,9 +1317,19 @@ async fn execute_key_set_description(
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_key_set_description_with_api(&request, &client, formatter).await
+    super::emit_v5(
+        client
+            .v5_kms_key_action(
+                &request.key_id,
+                "description",
+                serde_json::json!({"description":request.description}),
+            )
+            .await,
+        formatter,
+    )
 }
 
+#[cfg(test)]
 async fn execute_key_set_description_with_api(
     request: &KmsUpdateKeyDescriptionRequest,
     api: &dyn KmsApi,
@@ -1338,9 +1365,10 @@ async fn execute_key_tag(args: KmsKeyTagArgs, formatter: &Formatter) -> ExitCode
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_key_tag_with_api(&request, &client, formatter).await
+    super::emit_v5(client.v5_kms_tag(&request).await, formatter)
 }
 
+#[cfg(test)]
 async fn execute_key_tag_with_api(
     request: &KmsTagKeyRequest,
     api: &dyn KmsApi,
@@ -1366,9 +1394,19 @@ async fn execute_key_untag(args: KmsKeyUntagArgs, formatter: &Formatter) -> Exit
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_key_untag_with_api(&request, &client, formatter).await
+    super::emit_v5(
+        client
+            .v5_kms_key_action(
+                &request.key_id,
+                "removeTags",
+                serde_json::json!({"tagKeys":request.tag_keys}),
+            )
+            .await,
+        formatter,
+    )
 }
 
+#[cfg(test)]
 async fn execute_key_untag_with_api(
     request: &KmsUntagKeyRequest,
     api: &dyn KmsApi,
@@ -1388,14 +1426,20 @@ async fn execute_key_untag_with_api(
     }
 }
 
-async fn execute_backup_status(args: KmsAliasArgs, formatter: &Formatter) -> ExitCode {
+async fn execute_backup_status(args: KmsBackupStatusArgs, formatter: &Formatter) -> ExitCode {
     let client = match get_admin_client(&args.alias, formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_backup_status_with_api(&client, formatter).await
+    let result = if args.artifact {
+        client.v5_kms_control("backupStatus").await
+    } else {
+        client.v5_kms_local_backup_status().await
+    };
+    super::emit_v5(result, formatter)
 }
 
+#[cfg(test)]
 async fn execute_backup_status_with_api(api: &dyn KmsApi, formatter: &Formatter) -> ExitCode {
     match api.kms_backup_status().await {
         Ok(status) => {
@@ -1429,9 +1473,17 @@ async fn execute_backup_create(args: KmsBackupCreateArgs, formatter: &Formatter)
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_backup_create_with_api(&request, &client, formatter).await
+    let result = if args.artifact {
+        client.v5_kms_backup(&request).await
+    } else {
+        client
+            .v5_kms_local_backup(&request, args.request_id.as_deref())
+            .await
+    };
+    super::emit_v5(result, formatter)
 }
 
+#[cfg(test)]
 async fn execute_backup_create_with_api(
     request: &KmsBackupCreateRequest,
     api: &dyn KmsApi,
@@ -1483,9 +1535,25 @@ async fn execute_restore(args: KmsRestoreArgs, formatter: &Formatter) -> ExitCod
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_restore_plan_with_api(&plan, &client, formatter).await
+
+    let (bundle, generation, apply) = match &plan {
+        KmsRestorePlan::DryRun(r) => (r.bundle.as_str(), r.observed_generation, None),
+        KmsRestorePlan::Execute(r) => (r.bundle.as_str(), r.observed_generation, Some(r)),
+    };
+    let result = client
+        .v5_kms_restore_with_ids(
+            bundle,
+            generation,
+            apply,
+            args.local,
+            args.request_id.as_deref(),
+            args.plan_id.as_deref(),
+        )
+        .await;
+    super::emit_v5(result, formatter)
 }
 
+#[cfg(test)]
 async fn execute_restore_plan_with_api(
     plan: &KmsRestorePlan,
     api: &dyn KmsApi,
@@ -1552,9 +1620,18 @@ async fn execute_restore_abort(args: KmsRestoreAbortArgs, formatter: &Formatter)
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_restore_abort_with_api(&request, &client, formatter).await
+    let result = match args.operation.as_deref() {
+        Some(operation) => client.v5_kms_abort(operation, &request).await,
+        None => {
+            client
+                .v5_kms_local_abort(&request, args.request_id.as_deref())
+                .await
+        }
+    };
+    super::emit_v5(result, formatter)
 }
 
+#[cfg(test)]
 async fn execute_restore_abort_with_api(
     request: &KmsRestoreAbortRequest,
     api: &dyn KmsApi,
@@ -1592,9 +1669,10 @@ async fn execute_rekey_start(args: KmsRekeyStartArgs, formatter: &Formatter) -> 
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_rekey_start_with_api(&request, &client, formatter).await
+    super::emit_v5(client.v5_kms_rekey(&request).await, formatter)
 }
 
+#[cfg(test)]
 async fn execute_rekey_start_with_api(
     request: &KmsRekeyStartRequest,
     api: &dyn KmsApi,
@@ -1614,9 +1692,10 @@ async fn execute_rekey_status(args: KmsAliasArgs, formatter: &Formatter) -> Exit
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_rekey_status_with_api(&client, formatter).await
+    super::emit_v5(client.v5_kms_control("rekeyStatus").await, formatter)
 }
 
+#[cfg(test)]
 async fn execute_rekey_status_with_api(api: &dyn KmsApi, formatter: &Formatter) -> ExitCode {
     match api.kms_rekey_status().await {
         Ok(job) => {
@@ -1632,9 +1711,10 @@ async fn execute_rekey_cancel(args: KmsAliasArgs, formatter: &Formatter) -> Exit
         Ok(client) => client,
         Err(code) => return code,
     };
-    execute_rekey_cancel_with_api(&client, formatter).await
+    super::emit_v5(client.v5_kms_control("rekeyCancel").await, formatter)
 }
 
+#[cfg(test)]
 async fn execute_rekey_cancel_with_api(api: &dyn KmsApi, formatter: &Formatter) -> ExitCode {
     match api.kms_rekey_cancel().await {
         Ok(job) => {
@@ -1846,7 +1926,7 @@ fn build_restore_plan(args: &KmsRestoreArgs) -> Result<KmsRestorePlan> {
                     .to_string(),
             )
         })
-        .and_then(|value| validated_nonempty("Confirmed backup id", value))?
+        .and_then(|value| validated_text("Confirmed backup id", value))?
         .to_string();
     let policy_raw = args.confirm_conflict_policy.as_deref().ok_or_else(|| {
         Error::InvalidPath(
@@ -1886,7 +1966,7 @@ fn build_restore_abort_request(args: &KmsRestoreAbortArgs) -> Result<KmsRestoreA
         .ok_or_else(|| {
             Error::InvalidPath("KMS restore abort requires --confirm-target-key-dir".to_string())
         })
-        .and_then(|value| validated_nonempty("Confirmed target key directory", value))?
+        .and_then(|value| validated_text("Confirmed target key directory", value))?
         .to_string();
     let request = KmsRestoreAbortRequest {
         confirm_target_key_dir,
@@ -1935,26 +2015,7 @@ fn validated_text<'a>(label: &str, value: &'a str) -> Result<&'a str> {
     Ok(value)
 }
 
-fn emit_key_create_result(result: &KmsCreateKeyResult, formatter: &Formatter) {
-    if formatter.is_json() {
-        formatter.json(&KmsSuccessOutput {
-            schema_version: 3,
-            output_type: "kms",
-            status: "success",
-            data: KmsKeyCreateData {
-                operation: "key_create",
-                key_id: &result.key_id,
-                key: result.key.as_ref(),
-            },
-        });
-    } else {
-        formatter.println(&format!(
-            "Created KMS key {}",
-            formatter.sanitize_text(&result.key_id)
-        ));
-    }
-}
-
+#[cfg(test)]
 fn emit_key_delete_result(result: &KmsDeleteKeyResult, formatter: &Formatter) {
     if formatter.is_json() {
         formatter.json(&KmsSuccessOutput {
@@ -1991,26 +2052,7 @@ fn emit_key_delete_result(result: &KmsDeleteKeyResult, formatter: &Formatter) {
     }
 }
 
-fn emit_key_cancel_deletion_result(result: &KmsCancelKeyDeletionResult, formatter: &Formatter) {
-    if formatter.is_json() {
-        formatter.json(&KmsSuccessOutput {
-            schema_version: 3,
-            output_type: "kms",
-            status: "success",
-            data: KmsKeyMutationData {
-                operation: "key_cancel_deletion",
-                key_id: &result.key_id,
-                key: result.key.as_ref(),
-            },
-        });
-    } else {
-        formatter.println(&format!(
-            "Cancelled deletion for KMS key {}",
-            formatter.sanitize_text(&result.key_id)
-        ));
-    }
-}
-
+#[cfg(test)]
 fn emit_key_mutation_result(
     operation: &'static str,
     human_prefix: &str,
@@ -2036,6 +2078,7 @@ fn emit_key_mutation_result(
     }
 }
 
+#[cfg(test)]
 fn emit_rekey_result(
     operation: &'static str,
     human_operation: &str,
@@ -2054,6 +2097,7 @@ fn emit_rekey_result(
     }
 }
 
+#[cfg(test)]
 async fn resolve_and_describe_key(
     key_id: Option<&str>,
     include_impact: bool,

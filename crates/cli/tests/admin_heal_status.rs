@@ -8,9 +8,13 @@ use std::time::Duration;
 use admin_support::{rc_binary, rc_host_alias, start_admin_test_server};
 use serde_json::Value;
 
-fn run_status(response: &'static str, json: bool, token: bool) -> Output {
+fn run_status(response: &str, json: bool, token: bool) -> Output {
     let config_dir = tempfile::tempdir().expect("create isolated config");
-    let (endpoint, receiver, handle) = start_admin_test_server(response);
+    let (endpoint, receiver, handle) = admin_support::start_admin_response_test_server(
+        "200 OK",
+        "application/json",
+        response.to_owned(),
+    );
     let mut command = Command::new(rc_binary());
     command.arg("--no-color");
     if json {
@@ -23,6 +27,7 @@ fn run_status(response: &'static str, json: bool, token: bool) -> Output {
     let output = command
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
         .output()
@@ -36,20 +41,20 @@ fn run_status(response: &'static str, json: bool, token: bool) -> Output {
     let request = receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("capture status request");
-    assert_eq!(request.method, "POST");
+    assert_eq!(request.method, "GET");
     assert_eq!(
         request.target,
         if token {
-            "/rustfs/admin/v3/heal/?clientToken=25080000-0000-4000-8000-000000000001"
+            "/rustfs/admin/v5/healJobs/25080000-0000-4000-8000-000000000001"
         } else {
-            "/rustfs/admin/v3/background-heal/status"
+            "/rustfs/admin/v5/healSummary?view=DETAIL"
         }
     );
     handle.join().expect("status server finished");
     output
 }
 
-fn status_outputs(response: &'static str, token: bool) -> (Value, String, String) {
+fn status_outputs(response: &str, token: bool) -> (Value, String, String) {
     let json_output = run_status(response, true, token);
     assert!(json_output.stderr.is_empty());
     let json: Value = serde_json::from_slice(&json_output.stdout).expect("decode status output");
@@ -74,7 +79,7 @@ fn heal_start_recurses_only_when_requested_for_a_prefix() {
     for recursive in [false, true] {
         let config_dir = tempfile::tempdir().expect("create isolated config");
         let (endpoint, receiver, handle) = start_admin_test_server(
-            r#"{"clientToken":"heal-token","clientAddress":"127.0.0.1:9000","startTime":"2026-06-25T10:00:00Z"}"#,
+            r#"{"name":"healJobs/heal-token","progress":{"state":"RUNNING"},"etag":"\"rev\""}"#,
         );
         let mut command = Command::new(rc_binary());
         command.args([
@@ -94,6 +99,7 @@ fn heal_start_recurses_only_when_requested_for_a_prefix() {
         let output = command
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("no_proxy", "127.0.0.1,localhost")
             .output()
@@ -108,9 +114,11 @@ fn heal_start_recurses_only_when_requested_for_a_prefix() {
             .recv_timeout(Duration::from_secs(5))
             .expect("capture heal start request");
         assert_eq!(request.method, "POST");
-        assert_eq!(request.target, "/rustfs/admin/v3/heal/logs/2026%2Fapril%2F");
+        assert_eq!(request.target, "/rustfs/admin/v5/healJobs");
         let options: Value = serde_json::from_slice(&request.body).expect("decode heal start body");
-        assert_eq!(options["recursive"], recursive);
+        assert_eq!(options["bucket"], "logs");
+        assert_eq!(options["prefix"], "2026/april/");
+        assert_eq!(options["options"]["recursive"], recursive);
         handle.join().expect("heal start server finished");
     }
 }
@@ -311,37 +319,24 @@ fn explicit_incompleteness_cannot_fall_back_to_legacy_idle() {
 }
 
 #[test]
-fn token_status_preserves_legacy_summaries_and_terminal_error_detail() {
-    for (response, summary, label, healing) in [
-        (r#"{"summary":"running"}"#, "running", "In Progress", true),
-        (r#"{"summary":"finished"}"#, "finished", "Finished", false),
-        (r#"{"summary":"stopped"}"#, "stopped", "Stopped", false),
-        (r#"{"summary":"notFound"}"#, "notFound", "Not Found", false),
-        (
-            r#"{"summary":"stopped","detail":"heal traversal completed with errors: 1 failed objects","progress":{"objectsScanned":1,"objectsFailed":1},"outcome":{"execution":{"state":"completed_with_errors"}}}"#,
-            "stopped",
-            "Stopped",
-            false,
-        ),
-    ] {
-        let (json, text, warning) = status_outputs(response, true);
-        assert_eq!(json["summary"], summary);
-        assert_eq!(json["healing"], healing);
-        assert!(json.get("state").is_none());
-        assert!(json.get("clusterStatusComplete").is_none());
+fn token_status_preserves_job_progress_and_terminal_error_detail() {
+    for state in ["RUNNING", "SUCCEEDED", "CANCELLED", "FAILED", "UNKNOWN"] {
+        let mut job = serde_json::json!({"name":"healJobs/25080000-0000-4000-8000-000000000001","progress":{"state":state,"completed":"1","total":"2"},"etag":"\"rev\""});
+        if state == "FAILED" {
+            job["progress"]["lastError"] = serde_json::json!({"field":"object","reason":"UNAVAILABLE","message":"heal traversal completed with errors"});
+        }
+        let body = &job.to_string();
+        let json: Value = serde_json::from_slice(&run_status(body, true, true).stdout).unwrap();
+        assert_eq!(json, job);
         assert!(json.get("coverage").is_none());
-        assert!(text.contains(&format!("Heal Status: {label}")));
+        assert!(json.get("clusterStatusComplete").is_none());
+        let output = run_status(body, false, true);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains(state));
         assert!(!text.contains("Cluster status:"));
-        assert!(warning.is_empty());
-        if response.contains("completed_with_errors") {
-            assert_eq!(json["itemsFailed"], 1);
-            assert!(
-                json["detail"]
-                    .as_str()
-                    .unwrap()
-                    .contains("completed with errors")
-            );
-            assert!(text.contains("completed with errors"));
+        assert!(output.stderr.is_empty());
+        if state == "FAILED" {
+            assert!(text.contains("completed with errors"))
         }
     }
 }

@@ -1,8 +1,6 @@
 //! Process-level contracts for changing an existing replication target.
 //!
-//! The server applies only the field groups named in the query of an
-//! `update=true` request and answers 200 when none is named, so each case
-//! checks the request itself instead of the exit code alone.
+//! Admin V5 uses an update mask and only the named options.
 
 #![cfg(not(windows))]
 
@@ -29,7 +27,9 @@ impl Run {
     fn writes(&self) -> Vec<&CapturedAdminRequest> {
         self.requests
             .iter()
-            .filter(|request| request.method == "PUT")
+            .filter(|request| {
+                matches!(request.method.as_str(), "PUT" | "PATCH" | "POST" | "DELETE")
+            })
             .collect()
     }
 
@@ -38,17 +38,14 @@ impl Run {
         let updates = self
             .requests
             .iter()
-            .filter(|request| request.target.contains("/set-remote-target?"))
+            .filter(|request| request.method == "PATCH")
             .collect::<Vec<_>>();
         assert_eq!(updates.len(), 1, "stderr: {}", self.stderr());
-        let (_, query) = updates[0].target.split_once('?').expect("update query");
-        let mut keys = query
-            .split('&')
-            .filter_map(|pair| pair.strip_suffix("=true"))
-            .map(str::to_string)
-            .collect::<BTreeSet<_>>();
-        assert!(keys.remove("update"), "query: {query}");
-        let body = serde_json::from_slice(&updates[0].body).expect("target update body");
+        let body: Value = serde_json::from_slice(&updates[0].body).unwrap();
+        let keys = field_groups(updates[0], &body)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         (keys, body)
     }
 
@@ -71,46 +68,30 @@ impl Run {
     }
 }
 
-/// The admin listing of a stored target: madmin field names, durations in
-/// nanoseconds and the secret key removed.
+const COLLECTION: &str = "/rustfs/admin/v5/buckets/source-bucket/replicationTargets";
+const RESOURCE: &str = "buckets/source-bucket/replicationTargets/target-id";
 fn stored_target() -> Value {
-    json!({
-        "sourcebucket": "source-bucket",
-        "endpoint": TARGET_ENDPOINT,
-        "credentials": {"accessKey": "target-access", "secretKey": "", "sessionToken": "", "expiration": null},
-        "targetbucket": "target-bucket",
-        "secure": true,
-        "path": "auto",
-        "api": "s3v4",
-        "arn": TARGET_ARN,
-        "type": "replication",
-        "region": "us-east-1",
-        "bandwidthlimit": 209_715_200,
-        "replicationSync": false,
-        "storageclass": "STANDARD",
-        "skipTlsVerify": false,
-        "caCertPem": CA_PEM,
-        "healthCheckDuration": 60_000_000_000_u64,
-        "disableProxy": false,
-        "isOnline": true
-    })
+    json!({"name":RESOURCE,"etag":"\"r1\"","arn":TARGET_ARN,
+        "source":{"provider":"S3","endpoint":format!("https://{TARGET_ENDPOINT}"),"bucket":"target-bucket","region":"us-east-1"},
+        "options":{"path":"auto","bandwidthLimit":209_715_200,"replicationSync":false,"storageClass":"STANDARD","skipTlsVerify":false,"hasCaCert":true,"hasCredentials":true,"healthCheckDuration":"60000000000","disableProxy":false}})
 }
 
 fn respond(request: &CapturedAdminRequest) -> (&'static str, String) {
     let target = request.target.as_str();
     match request.method.as_str() {
         "HEAD" => ("200 OK", String::new()),
-        "GET" if target.contains("/list-remote-targets?") => {
-            ("200 OK", json!([stored_target()]).to_string())
-        }
+        "GET" if target == COLLECTION => (
+            "200 OK",
+            json!({"replicationTargets":[stored_target()]}).to_string(),
+        ),
         "GET" if target.contains("replication") => (
             "200 OK",
             format!(
                 "<ReplicationConfiguration><Role>{TARGET_ARN}</Role><Rule><ID>rule-1</ID><Priority>1</Priority><Status>Enabled</Status><Destination><Bucket>{TARGET_ARN}</Bucket></Destination></Rule></ReplicationConfiguration>"
             ),
         ),
-        "PUT" if target.contains("/set-remote-target?") => {
-            ("200 OK", json!(TARGET_ARN).to_string())
+        "PATCH" if target.starts_with(&format!("{COLLECTION}/target-id?updateMask=")) => {
+            ("200 OK", stored_target().to_string())
         }
         "PUT" if target.contains("replication") => ("200 OK", String::new()),
         _ => ("404 Not Found", String::new()),
@@ -126,7 +107,8 @@ fn run_replication(args: &[&str], aliases: &[(&str, &str)]) -> Run {
         .args(["bucket", "replication"])
         .args(args)
         .env("RC_CONFIG_DIR", config_dir.path())
-        .env("RC_HOST_source", rc_host_alias(&endpoint));
+        .env("RC_HOST_source", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_source", &endpoint);
     for (name, value) in aliases {
         command.env(format!("RC_HOST_{name}"), value);
     }
@@ -198,7 +180,7 @@ fn update_names_the_field_group_of_each_flag() {
         (
             ["--bandwidth", "104857600"],
             "bandwidth",
-            "bandwidth_limit",
+            "bandwidthLimit",
             json!(104_857_600),
         ),
         (["--sync", "true"], "sync", "replicationSync", json!(true)),
@@ -206,7 +188,7 @@ fn update_names_the_field_group_of_each_flag() {
             ["--healthcheck-seconds", "120"],
             "healthcheck",
             "healthCheckDuration",
-            json!(120),
+            json!("120000000000"),
         ),
         (
             ["--disable-proxy", "true"],
@@ -219,8 +201,8 @@ fn update_names_the_field_group_of_each_flag() {
         run.assert_success();
         let (named, body) = run.target_update();
         assert_eq!(named, groups(&[group]), "{flags:?}");
-        assert_eq!(body[field], value, "{flags:?}");
-        assert_eq!(body["arn"], TARGET_ARN);
+        assert_eq!(body["options"][field], value, "{flags:?}");
+        assert_eq!(body["name"], RESOURCE);
     }
 }
 
@@ -237,11 +219,11 @@ fn update_of_rule_fields_leaves_the_target_alone() {
     run.assert_success();
     let writes = run.writes();
     assert_eq!(writes.len(), 1);
-    assert!(!writes[0].target.contains("set-remote-target"));
+    assert!(writes[0].target.starts_with("/source-bucket"));
 }
 
 #[test]
-fn tls_update_sends_the_credentials_of_the_matching_alias() {
+fn tls_update_refuses_to_guess_the_redacted_access_key() {
     let ca_file = tempfile::NamedTempFile::new().expect("create CA file");
     std::fs::write(ca_file.path(), CA_PEM).expect("write CA file");
     let ca_path = ca_file.path().to_str().expect("UTF-8 CA path");
@@ -249,20 +231,10 @@ fn tls_update_sends_the_credentials_of_the_matching_alias() {
     let matching = target_alias("target-access");
     let aliases = [("aother", other.as_str()), ("target", matching.as_str())];
 
-    for (flags, skip_verify, ca_cert) in [
-        (vec!["--insecure"], json!(true), Value::Null),
-        (vec!["--ca-cert", ca_path], json!(false), json!(CA_PEM)),
-    ] {
+    for flags in [vec!["--insecure"], vec!["--ca-cert", ca_path]] {
         let run = run_update(&flags, &aliases);
-        run.assert_success();
-        let (named, body) = run.target_update();
-        assert_eq!(named, groups(&["creds"]));
-        assert_eq!(body["credentials"]["accessKey"], "target-access");
-        assert_eq!(body["credentials"]["secretKey"], "target-secret");
-        assert_eq!(body["endpoint"], TARGET_ENDPOINT);
-        assert_eq!(body["targetbucket"], "target-bucket");
-        assert_eq!(body["skipTlsVerify"], skip_verify);
-        assert_eq!(body["caCertPem"], ca_cert);
+        run.assert_rejected_before_any_write(5);
+        assert!(!run.stderr().contains("target-secret"));
     }
 }
 
@@ -295,36 +267,44 @@ fn update_accepts_the_storage_class_the_target_already_has() {
     run.assert_success();
     let writes = run.writes();
     assert_eq!(writes.len(), 1);
-    assert!(!writes[0].target.contains("set-remote-target"));
+    assert!(writes[0].target.starts_with("/source-bucket"));
 }
 
 #[test]
 fn import_updates_the_values_of_an_existing_target() {
-    let run = run_import(exported_target(), &[]);
+    let mut target = exported_target();
+    let values = target.as_object_mut().unwrap();
+    values.remove("credentials");
+    values.remove("caCertPem");
+    let run = run_import(target, &[]);
     run.assert_success();
     let (named, body) = run.target_update();
     assert_eq!(named, groups(&VALUE_GROUPS));
-    assert_eq!(body["bandwidth_limit"], 104_857_600);
-    assert_eq!(body["replicationSync"], true);
+    assert_eq!(body["options"]["bandwidthLimit"], 104_857_600);
+    assert_eq!(body["options"]["replicationSync"], true);
 }
 
 #[test]
 fn import_with_a_secret_key_replaces_the_connection_settings() {
     let mut target = exported_target();
     target["credentials"] = json!({"accessKey": "new-access", "secretKey": "new-secret"});
-    // Settings the file leaves out keep their stored values.
+    // A redacted CA cannot be safely reconstructed.
     let fields = target.as_object_mut().expect("target object");
     fields.remove("skipTlsVerify");
     fields.remove("caCertPem");
 
+    let refused = run_import(target.clone(), &[]);
+    refused.assert_rejected_before_any_write(1);
+    assert!(refused.stderr().contains("CA certificate"));
+    target["caCertPem"] = json!(CA_PEM);
     let run = run_import(target, &[]);
     run.assert_success();
     let (named, body) = run.target_update();
     assert!(named.contains("creds"));
     assert_eq!(body["credentials"]["accessKey"], "new-access");
     assert_eq!(body["credentials"]["secretKey"], "new-secret");
-    assert_eq!(body["skipTlsVerify"], false);
-    assert_eq!(body["caCertPem"], CA_PEM);
+    assert_eq!(body["options"]["skipTlsVerify"], false);
+    assert_eq!(body["options"]["caCertPem"], CA_PEM);
 }
 
 #[test]
@@ -341,7 +321,7 @@ fn import_that_changes_tls_settings_needs_the_target_credentials() {
     let (named, body) = run.target_update();
     assert!(named.contains("creds"));
     assert_eq!(body["credentials"]["secretKey"], "target-secret");
-    assert_eq!(body["skipTlsVerify"], true);
+    assert_eq!(body["options"]["skipTlsVerify"], true);
 }
 
 #[test]
@@ -349,4 +329,41 @@ fn import_rejects_a_storage_class_the_target_does_not_have() {
     let mut target = exported_target();
     target["storage_class"] = json!("STANDARD_IA");
     run_import(target, &[]).assert_rejected_before_any_write(7);
+}
+
+fn field_groups(request: &CapturedAdminRequest, body: &Value) -> BTreeSet<&'static str> {
+    assert!(request.headers.contains("AWS4-HMAC-SHA256"));
+    assert_eq!(body["name"], RESOURCE);
+    assert_eq!(body["etag"], "\"r1\"");
+    let mask = body
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "name" | "etag"))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("%2C");
+    assert_eq!(
+        request.target,
+        format!("{COLLECTION}/target-id?updateMask={mask}")
+    );
+    let mut groups = BTreeSet::new();
+    if body.get("credentials").is_some() {
+        assert!(body.get("source").is_some());
+        groups.insert("creds");
+    }
+    if let Some(options) = body["options"].as_object() {
+        for option in options.keys() {
+            groups.insert(match option.as_str() {
+                "replicationSync" => "sync",
+                "path" => "path",
+                "healthCheckDuration" => "healthcheck",
+                "bandwidthLimit" => "bandwidth",
+                "disableProxy" => "proxy",
+                "skipTlsVerify" | "caCertPem" => "creds",
+                _ => panic!("unexpected field {option}"),
+            });
+        }
+    }
+    groups
 }

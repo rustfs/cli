@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::exit_code::ExitCode;
 use crate::output::{Formatter, OutputConfig};
 use crate::secret_input::{SecretSource, can_prompt, read_code_interactive};
+use rc_core::alias::parse_admin_endpoint;
 use rc_core::{Alias, AliasManager, Error, ObjectStore as _, validate_alias_endpoint};
 use rc_s3::S3Client;
 
@@ -21,6 +22,9 @@ use rc_s3::S3Client;
 pub enum AliasCommands {
     /// Add or update an alias
     Set(Box<SetArgs>),
+
+    /// Configure a management endpoint for an existing alias
+    Migrate(MigrateArgs),
 
     /// List all configured aliases
     List(ListArgs),
@@ -43,6 +47,10 @@ pub struct SetArgs {
 
     /// S3 endpoint URL (e.g., `http://localhost:9000`, `https://s3.amazonaws.com`)
     pub endpoint: String,
+
+    /// RustFS management endpoint URL (e.g., `http://localhost:9001`)
+    #[arg(long)]
+    pub admin_endpoint: Option<String>,
 
     /// Access key ID (prompted on a terminal when omitted; omit with --anonymous)
     pub access_key: Option<String>,
@@ -81,6 +89,25 @@ pub struct SetArgs {
     /// Path to a PEM CA bundle used to verify the endpoint certificate
     #[arg(long)]
     pub ca_bundle: Option<String>,
+}
+
+/// Arguments for the `alias migrate` command
+#[derive(clap::Args, Debug)]
+pub struct MigrateArgs {
+    /// Name of the alias stored in the configuration
+    pub name: String,
+
+    /// Management URL, including any deployment proxy prefix
+    #[arg(
+        long,
+        required_unless_present = "legacy_shared",
+        conflicts_with = "legacy_shared"
+    )]
+    pub admin_endpoint: Option<String>,
+
+    /// Confirm that an older service serves management on its S3 address
+    #[arg(long)]
+    pub legacy_shared: bool,
 }
 
 /// Arguments for the `alias list` command
@@ -146,6 +173,12 @@ struct AliasExportDocument {
 struct PortableAlias {
     name: String,
     endpoint: String,
+    #[serde(
+        rename = "adminEndpoint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    admin_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credentials: Option<PortableCredentials>,
     #[serde(default)]
@@ -185,6 +218,8 @@ struct AliasListOutput {
 struct AliasInfo {
     name: String,
     endpoint: String,
+    #[serde(rename = "adminEndpoint", skip_serializing_if = "Option::is_none")]
+    admin_endpoint: Option<String>,
     region: String,
     bucket_lookup: String,
     auth_mode: String,
@@ -196,6 +231,11 @@ impl From<&Alias> for AliasInfo {
         Self {
             name: alias.name.clone(),
             endpoint: alias.endpoint.clone(),
+            admin_endpoint: alias
+                .resolve_admin_endpoint(None)
+                .ok()
+                .flatten()
+                .map(|url| url.to_string()),
             region: alias.region.clone(),
             bucket_lookup: alias.bucket_lookup.clone(),
             auth_mode: if alias.anonymous {
@@ -230,11 +270,42 @@ pub async fn execute(cmd: AliasCommands, output_config: OutputConfig) -> ExitCod
 
     match cmd {
         AliasCommands::Set(args) => execute_set(*args, &alias_manager, &formatter).await,
+        AliasCommands::Migrate(args) => execute_migrate(args, &alias_manager, &formatter),
         AliasCommands::List(args) => execute_list(args, &alias_manager, &formatter).await,
         AliasCommands::Remove(args) => execute_remove(args, &alias_manager, &formatter).await,
         AliasCommands::Export(args) => execute_export(args, &alias_manager, &formatter),
         AliasCommands::Import(args) => execute_import(args, &alias_manager, &formatter),
     }
+}
+
+fn execute_migrate(args: MigrateArgs, manager: &AliasManager, formatter: &Formatter) -> ExitCode {
+    if args.admin_endpoint.is_none() && !args.legacy_shared {
+        return formatter.fail(
+            ExitCode::UsageError,
+            "Set --admin-endpoint or confirm --legacy-shared",
+        );
+    }
+    let (previous, target) =
+        match manager.set_management_endpoint(&args.name, args.admin_endpoint.as_deref()) {
+            Ok(change) => change,
+            Err(error) => return formatter.fail(exit_code_from_error(&error), &error.to_string()),
+        };
+    let previous = previous.as_ref().map(|url| url.as_str());
+    if formatter.is_json() {
+        formatter.json(&serde_json::json!({
+            "name": args.name,
+            "previousAdminEndpoint": previous,
+            "adminEndpoint": target.as_str(),
+        }));
+    } else {
+        formatter.success(&format!(
+            "Management endpoint for '{}': {} → {}",
+            formatter.sanitize_text(&args.name),
+            previous.unwrap_or("unset"),
+            target,
+        ));
+    }
+    ExitCode::Success
 }
 
 async fn execute_set(mut args: SetArgs, manager: &AliasManager, formatter: &Formatter) -> ExitCode {
@@ -249,6 +320,11 @@ async fn execute_set(mut args: SetArgs, manager: &AliasManager, formatter: &Form
 
     if let Err(e) = validate_alias_endpoint(&args.endpoint) {
         return formatter.fail(ExitCode::UsageError, &alias_endpoint_error_message(e));
+    }
+    if let Some(endpoint) = &args.admin_endpoint
+        && let Err(error) = parse_admin_endpoint(endpoint)
+    {
+        return formatter.fail(ExitCode::UsageError, &error.to_string());
     }
 
     if args.client_cert.is_some() != args.client_key.is_some() {
@@ -340,6 +416,7 @@ async fn execute_set(mut args: SetArgs, manager: &AliasManager, formatter: &Form
         args.secret_key.as_deref().unwrap_or_default(),
     );
     alias.anonymous = args.anonymous;
+    alias.admin_endpoint = args.admin_endpoint;
     alias.client_cert = args.client_cert;
     alias.client_key = args.client_key;
     alias.region = args.region;
@@ -431,6 +508,12 @@ async fn execute_list(args: ListArgs, manager: &AliasManager, formatter: &Format
                 for alias in &aliases {
                     let styled_name = formatter.style_name(&format!("{:<12}", alias.name));
                     let styled_url = formatter.style_url(&alias.endpoint);
+                    let admin = alias
+                        .resolve_admin_endpoint(None)
+                        .ok()
+                        .flatten()
+                        .map(|url| format!(", management: {}", formatter.style_url(url.as_str())))
+                        .unwrap_or_default();
                     let styled_region = formatter.style_date(&alias.region);
                     let styled_lookup = formatter.style_date(&alias.bucket_lookup);
                     let styled_auth = formatter.style_date(if alias.anonymous {
@@ -446,7 +529,7 @@ async fn execute_list(args: ListArgs, manager: &AliasManager, formatter: &Format
                         },
                     );
                     formatter.println(&format!(
-                        "{styled_name} {styled_url} (region: {styled_region}, lookup: {styled_lookup}, auth: {styled_auth}, mtls: {styled_mtls})"
+                        "{styled_name} {styled_url} (region: {styled_region}, lookup: {styled_lookup}, auth: {styled_auth}, mtls: {styled_mtls}{admin})"
                     ));
                 }
             } else {
@@ -602,6 +685,11 @@ impl PortableAlias {
         Self {
             name: alias.name.clone(),
             endpoint: alias.endpoint.clone(),
+            admin_endpoint: alias.admin_endpoint.as_deref().and_then(|endpoint| {
+                parse_admin_endpoint(endpoint)
+                    .ok()
+                    .map(|_| endpoint.to_string())
+            }),
             credentials: (include_credentials
                 && !alias.anonymous
                 && !alias.access_key.is_empty()
@@ -632,6 +720,14 @@ impl PortableAlias {
         }
         validate_alias_endpoint(&self.endpoint)
             .map_err(|error| format!("Alias '{}' has an invalid endpoint: {error}", self.name))?;
+        if let Some(endpoint) = &self.admin_endpoint {
+            parse_admin_endpoint(endpoint).map_err(|error| {
+                format!(
+                    "Alias '{}' has an invalid management endpoint: {error}",
+                    self.name
+                )
+            })?;
+        }
         if self.signature != "v4" {
             return Err(format!(
                 "Alias '{}' uses unsupported signature '{}'; expected v4",
@@ -673,6 +769,7 @@ impl PortableAlias {
         Ok(Alias {
             name: self.name,
             endpoint: self.endpoint,
+            admin_endpoint: self.admin_endpoint,
             access_key,
             secret_key,
             anonymous: self.anonymous,
@@ -791,6 +888,7 @@ mod tests {
         let args = SetArgs {
             name: "test".to_string(),
             endpoint: "http://localhost:9000".to_string(),
+            admin_endpoint: None,
             access_key: Some("accesskey".to_string()),
             secret_key: Some("secretkey".to_string()),
             anonymous: false,
@@ -817,6 +915,35 @@ mod tests {
         assert_eq!(info.name, "test");
         assert_eq!(info.endpoint, "http://localhost:9000");
         assert_eq!(info.region, "us-east-1");
+    }
+
+    #[test]
+    fn alias_set_and_portable_export_support_management_endpoint() {
+        let command = Cli::try_parse_from([
+            "rc",
+            "alias",
+            "set",
+            "local",
+            "http://data:9000",
+            "access",
+            "secret",
+            "--admin-endpoint",
+            "https://management:9443/proxy",
+        ])
+        .unwrap();
+        let Commands::Alias(AliasCommands::Set(args)) = command.command else {
+            panic!("expected alias set");
+        };
+        let mut alias = Alias::new(&args.name, &args.endpoint, "access", "secret");
+        alias.admin_endpoint = args.admin_endpoint;
+        let exported = PortableAlias::from_alias(&alias, false);
+        let stored = serde_json::to_value(&exported).unwrap();
+        assert_eq!(stored["adminEndpoint"], "https://management:9443/proxy");
+        assert!(stored.get("credentials").is_none());
+        assert_eq!(
+            exported.into_alias().unwrap().admin_endpoint,
+            alias.admin_endpoint
+        );
     }
 
     #[test]
@@ -889,6 +1016,7 @@ mod tests {
         let portable = PortableAlias {
             name: "local".to_string(),
             endpoint: "ftp://localhost:9000".to_string(),
+            admin_endpoint: None,
             credentials: None,
             anonymous: false,
             client_cert: None,
@@ -909,6 +1037,7 @@ mod tests {
         let portable = PortableAlias {
             name: "local".to_string(),
             endpoint: "http://localhost:9000".to_string(),
+            admin_endpoint: None,
             credentials: None,
             anonymous: false,
             client_cert: None,
@@ -1011,6 +1140,7 @@ mod tests {
         SetArgs {
             name: "rustfs".to_string(),
             endpoint: endpoint.to_string(),
+            admin_endpoint: None,
             access_key: Some("accesskey".to_string()),
             secret_key: Some("secretkey".to_string()),
             anonymous: false,

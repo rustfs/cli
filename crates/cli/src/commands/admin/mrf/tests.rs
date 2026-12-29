@@ -92,7 +92,7 @@ async fn status_and_list_keep_complete_partial_and_unsupported_exit_codes_distin
             }
             api.observations.lock().unwrap().push_back(Ok(response));
             assert_eq!(
-                execute_with_api(&command, ENDPOINT, &api, &formatter()).await,
+                execute_with_api(&command, ENDPOINTS, &api, &formatter()).await,
                 expected,
                 "{command:?}: {state}"
             );
@@ -128,7 +128,7 @@ async fn get_reports_absence_as_unconfirmed_and_preserves_auth_error() {
                 },
             })));
         assert_eq!(
-            execute_with_api(&MrfCommands::Get(target()), ENDPOINT, &api, &formatter()).await,
+            execute_with_api(&MrfCommands::Get(target()), ENDPOINTS, &api, &formatter()).await,
             expected
         );
         assert_eq!(
@@ -142,7 +142,7 @@ async fn get_reports_absence_as_unconfirmed_and_preserves_auth_error() {
         .unwrap()
         .push_back(Err(Error::Auth("denied".into())));
     assert_eq!(
-        execute_with_api(&MrfCommands::Get(target()), ENDPOINT, &api, &formatter()).await,
+        execute_with_api(&MrfCommands::Get(target()), ENDPOINTS, &api, &formatter()).await,
         ExitCode::AuthError
     );
 }
@@ -170,7 +170,7 @@ async fn every_action_requires_matching_retained_unverified_receipt() {
                     },
                 })));
             assert_eq!(
-                execute_with_api(&command, ENDPOINT, &api, &formatter()).await,
+                execute_with_api(&command, ENDPOINTS, &api, &formatter()).await,
                 expected
             );
             assert_eq!(
@@ -184,7 +184,7 @@ async fn every_action_requires_matching_retained_unverified_receipt() {
             .unwrap()
             .push_back(Err(Error::Network("ack lost".into())));
         assert_eq!(
-            execute_with_api(&command, ENDPOINT, &api, &formatter()).await,
+            execute_with_api(&command, ENDPOINTS, &api, &formatter()).await,
             ExitCode::GeneralError
         );
         assert_eq!(
@@ -210,16 +210,45 @@ async fn versioned_mutation_writes_original_request_before_a_lost_reply_and_neve
         },
     });
     let api = MockApi::default();
+    let mut owner = observation(MrfReply::Get {
+        observation: MrfCurrentResponsibility {
+            contract_version: 1,
+            observed_at_ms: 20,
+            responsibility: Some(row()),
+            revision: Some(revision.clone()),
+        },
+    });
+    owner.deployment_id = None;
+    api.observations
+        .lock()
+        .unwrap()
+        .push_back(Ok(owner.clone()));
+    assert_eq!(
+        execute_with_api(&command, ENDPOINTS, &api, &formatter()).await,
+        ExitCode::UnsupportedFeature
+    );
+    assert!(!output.exists());
+    assert_eq!(
+        *api.calls.lock().unwrap(),
+        [Call::Get(NODE.into(), ID.into())]
+    );
+    let api = MockApi::default();
+    owner.deployment_id = Some(DEPLOYMENT.into());
+    api.observations.lock().unwrap().push_back(Ok(owner));
     api.observations
         .lock()
         .unwrap()
         .push_back(Err(Error::Network("ack lost".into())));
     assert_eq!(
-        execute_with_api(&command, ENDPOINT, &api, &formatter()).await,
+        execute_with_api(&command, ENDPOINTS, &api, &formatter()).await,
         ExitCode::GeneralError
     );
     let handoff: Reconciliation = recovery::read_json(&output, 1024 * 1024).unwrap();
     let calls = api.calls.lock().unwrap();
+    assert_eq!(handoff.format_version, 2);
+    assert_eq!(handoff.endpoint, ENDPOINT);
+    assert_eq!(handoff.admin_endpoint.as_deref(), Some(ADMIN));
+    assert_eq!(handoff.deployment_id.as_deref(), Some(DEPLOYMENT));
     assert_eq!(
         handoff.expected_revision.as_deref(),
         Some(revision.as_str())
@@ -227,11 +256,14 @@ async fn versioned_mutation_writes_original_request_before_a_lost_reply_and_neve
     assert_eq!(handoff.request.request_id.as_deref(), Some(REQUEST_ID));
     assert_eq!(
         *calls,
-        vec![Call::VersionedAction(serde_json::json!({
-            "nodeId": NODE,
-            "request": handoff.request,
-            "expectedRevision": revision,
-        }))]
+        vec![
+            Call::Get(NODE.into(), ID.into()),
+            Call::VersionedAction(serde_json::json!({
+                "nodeId": NODE,
+                "request": handoff.request,
+                "expectedRevision": revision,
+            }))
+        ]
     );
 }
 
@@ -239,6 +271,9 @@ async fn versioned_mutation_writes_original_request_before_a_lost_reply_and_neve
 async fn reconciliation_is_read_only_and_rejects_a_different_endpoint_or_action() {
     for variant in [
         "same",
+        "bound",
+        "other_admin",
+        "other_cluster",
         "other_endpoint",
         "other_action",
         "missing_digest",
@@ -258,9 +293,26 @@ async fn reconciliation_is_read_only_and_rejects_a_different_endpoint_or_action(
         if variant == "tampered_reason" {
             action.request.reason = Some("changed after acknowledgement".into());
         }
+        let bound = matches!(variant, "bound" | "other_admin" | "other_cluster");
         let package = Reconciliation {
             kind: "mrf-reconciliation".into(),
-            format_version: 1,
+            format_version: if bound { 2 } else { 1 },
+            admin_endpoint: bound.then(|| {
+                if variant == "other_admin" {
+                    "http://other:9001/"
+                } else {
+                    ADMIN
+                }
+                .to_string()
+            }),
+            deployment_id: bound.then(|| {
+                if variant == "other_cluster" {
+                    ID
+                } else {
+                    DEPLOYMENT
+                }
+                .to_string()
+            }),
             endpoint: if variant == "other_endpoint" {
                 "http://other:9000/".into()
             } else {
@@ -313,9 +365,9 @@ async fn reconciliation_is_read_only_and_rejects_a_different_endpoint_or_action(
             receipt: input,
         });
         assert_eq!(
-            execute_with_api(&command, ENDPOINT, &api, &formatter()).await,
+            execute_with_api(&command, ENDPOINTS, &api, &formatter()).await,
             match variant {
-                "same" => ExitCode::Success,
+                "same" | "bound" => ExitCode::Success,
                 "legacy" => ExitCode::GeneralError,
                 _ => ExitCode::Conflict,
             },
@@ -324,7 +376,7 @@ async fn reconciliation_is_read_only_and_rejects_a_different_endpoint_or_action(
         assert_eq!(
             *calls,
             match variant {
-                "other_endpoint" => vec![],
+                "other_endpoint" | "other_admin" => vec![],
                 "legacy" => vec![Call::Get(NODE.into(), ID.into())],
                 _ => vec![Call::Receipt(NODE.into(), ID.into(), REQUEST_ID.into())],
             }
@@ -356,6 +408,8 @@ async fn malformed_saved_dispositions_fail_before_any_request() {
             let saved = Reconciliation {
                 kind: "mrf-reconciliation".into(),
                 format_version: 1,
+                admin_endpoint: None,
+                deployment_id: None,
                 endpoint: ENDPOINT.into(),
                 node_id: NODE.into(),
                 request,
@@ -363,7 +417,7 @@ async fn malformed_saved_dispositions_fail_before_any_request() {
             };
             std::fs::write(&input, serde_json::to_vec(&saved).unwrap()).unwrap();
             assert!(
-                reconcile(&input, ENDPOINT, &api).await.is_err(),
+                reconcile(&input, ENDPOINTS, &api).await.is_err(),
                 "{invalid}"
             );
             assert!(api.calls.lock().unwrap().is_empty());
@@ -383,6 +437,8 @@ async fn legacy_reconciliation_requires_the_expected_generation_state_and_audit_
         let saved = Reconciliation {
             kind: "mrf-reconciliation".into(),
             format_version: 1,
+            admin_endpoint: None,
+            deployment_id: None,
             endpoint: ENDPOINT.into(),
             node_id: NODE.into(),
             request: actions()[index].action().unwrap().unwrap().request,
@@ -440,7 +496,7 @@ async fn legacy_reconciliation_requires_the_expected_generation_state_and_audit_
                         revision: None,
                     },
                 })));
-            let result = reconcile(&input, ENDPOINT, &api).await;
+            let result = reconcile(&input, ENDPOINTS, &api).await;
             if variant == "same" {
                 assert!(result.is_ok(), "{status}");
             } else {
@@ -483,7 +539,13 @@ async fn risk_acceptance_invalid_acknowledgment_does_not_call_api() {
     args.acknowledge_unverified_data_risk = false;
     let api = MockApi::default();
     assert_eq!(
-        execute_with_api(&MrfCommands::AcceptRisk(args), ENDPOINT, &api, &formatter()).await,
+        execute_with_api(
+            &MrfCommands::AcceptRisk(args),
+            ENDPOINTS,
+            &api,
+            &formatter()
+        )
+        .await,
         ExitCode::UsageError
     );
     assert!(api.calls.lock().unwrap().is_empty());

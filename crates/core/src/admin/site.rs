@@ -61,7 +61,7 @@ pub fn validate_site_replication_repair_operation_id(operation_id: &str) -> Resu
     }
 }
 
-/// Capability contract advertised by `/rustfs/admin/v4/runtime/capabilities`.
+/// Retired repair contract retained for decoding historical reports.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SiteReplicationRepairCapabilityContract {
     pub contract_version: u32,
@@ -78,27 +78,10 @@ pub struct SiteReplicationRepairCapabilityContract {
 impl SiteReplicationRepairCapabilityContract {
     /// Reject incomplete or incompatible server advertisements before using a repair route.
     pub fn validate(&self) -> Result<()> {
-        let supported = self.status.state == super::RuntimeCapabilityState::Supported;
-        let modes_ok = self.modes.len() == 2
-            && ["dry-run", "execute"]
-                .iter()
-                .all(|required| self.modes.iter().any(|mode| mode == required));
-        if self.contract_version != 1
-            || !supported
-            || !modes_ok
-            || self.execute_route != "/rustfs/admin/v3/site-replication/repair"
-            || self.status_route != "/rustfs/admin/v3/site-replication/repair/status"
-            || self.preflight_token_contract != "hmac-sha256-v1"
-            || self.operation_id_format != "uuid"
-            || self.max_retained_successful_operations == 0
-            || self.disabled_by_default
-        {
-            return Err(Error::UnsupportedFeature(
-                "RustFS did not advertise the supported durable site-replication repair contract"
-                    .to_string(),
-            ));
-        }
-        Ok(())
+        Err(Error::UnsupportedFeature(
+            "Legacy repair tokens are retired. Use siteReplication:repair with a request ID."
+                .into(),
+        ))
     }
 }
 
@@ -431,6 +414,40 @@ pub struct PeerSiteSpec {
         skip_serializing_if = "String::is_empty"
     )]
     pub ca_cert_pem: String,
+}
+
+/// Conditional registration of a peer's data and management origins.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteAdminEndpointRequest<'a> {
+    pub data_endpoint: &'a str,
+    pub admin_endpoint: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub data_ca_cert_pem: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub admin_ca_cert_pem: &'a str,
+    pub access_key: &'a str,
+    pub secret_key: &'a str,
+    pub expected_deployment_id: &'a str,
+    pub expected_revision: u64,
+}
+
+/// Receipt for a verified management origin registration.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteAdminEndpointRevision {
+    pub deployment_id: String,
+    pub revision: u64,
+}
+
+/// Current registered peer addresses and their revision.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteAdminEndpointBinding {
+    pub deployment_id: String,
+    pub data_endpoint: String,
+    pub admin_endpoint: String,
+    pub revision: u64,
 }
 
 impl fmt::Debug for PeerSiteSpec {
@@ -850,6 +867,16 @@ pub struct SiteStatusOptions {
     pub metrics: bool,
     pub peer_state: bool,
     pub ilm_expiry_rules: bool,
+    /// Optional Admin v5 exact site ID or `replicationSites/<id>` filter.
+    pub site: Option<String>,
+    /// Optional Admin v5 exact bucket name or `buckets/<name>` filter.
+    pub bucket: Option<String>,
+    /// Optional Admin v5 exact policy name or `policies/<name>` filter.
+    pub policy: Option<String>,
+    /// Optional Admin v5 exact user name or `users/<name>` filter.
+    pub user: Option<String>,
+    /// Optional Admin v5 exact group name or `groups/<name>` filter.
+    pub group: Option<String>,
 }
 
 /// Request body for `site-replication/remove`.

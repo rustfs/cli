@@ -8,11 +8,10 @@ use std::time::Duration;
 use admin_support::{rc_binary, rc_host_alias, start_admin_sequence_test_server};
 use serde_json::{Value, json};
 
-const ROUTE: &str = "/rustfs/admin/v4/buckets/runner-cache/lifecycle/hourly";
+const ROUTE: &str = "/rustfs/admin/v5/buckets/runner-cache/hourlyLifecycle";
 const REVISION: &str = "a7131763-3661-4148-8cb4-ed3efb3c9bb0";
-const CONFIG: &str =
-    r#"{"version":1,"revision":"a7131763-3661-4148-8cb4-ed3efb3c9bb0","rules":[]}"#;
-const CONFIG_WITH_RULE: &str = r#"{"version":1,"revision":"a7131763-3661-4148-8cb4-ed3efb3c9bb0","rules":[{"id":"runner","status":"Enabled","hours":6,"filter":{"prefix":"cache/","tags":[{"key":"job","value":"runner"}]}}]}"#;
+const CONFIG: &str = r#"{"name":"buckets/runner-cache/hourlyLifecycle","etag":"\"a7131763-3661-4148-8cb4-ed3efb3c9bb0\"","rules":[]}"#;
+const CONFIG_WITH_RULE: &str = r#"{"name":"buckets/runner-cache/hourlyLifecycle","etag":"\"a7131763-3661-4148-8cb4-ed3efb3c9bb0\"","rules":[{"id":"runner","enabled":true,"expireHours":6,"prefix":"cache/","tags":[{"key":"job","value":"runner"}]}]}"#;
 
 fn lifecycle(endpoint: &str, args: &[&str]) -> Output {
     Command::new(rc_binary())
@@ -54,24 +53,17 @@ fn add_hourly_rule_signs_the_revision_and_preserves_the_prefix() {
         .recv_timeout(Duration::from_secs(5))
         .expect("hourly PUT");
     assert_eq!((get.method.as_str(), get.target.as_str()), ("GET", ROUTE));
-    assert_eq!((put.method.as_str(), put.target.as_str()), ("PUT", ROUTE));
+    assert_eq!(put.method, "PATCH");
+    assert_eq!(put.target, format!("{ROUTE}?updateMask=rules"));
     let header = put.headers.to_ascii_lowercase();
-    assert!(header.contains(&format!("if-match: \"{REVISION}\"")));
-    assert!(
-        header
-            .split("signedheaders=")
-            .nth(1)
-            .expect("SigV4 signed headers")
-            .split(',')
-            .next()
-            .expect("header list")
-            .split(';')
-            .any(|name| name == "if-match")
-    );
-    let body: Value = serde_json::from_slice(&put.body).expect("hourly request JSON");
-    assert_eq!(body["version"], 1);
-    assert_eq!(body["rules"][0]["hours"], 6);
-    assert_eq!(body["rules"][0]["filter"], json!({"prefix":"cache/"}));
+    assert!(header.contains("authorization: aws4-hmac-sha256"));
+    assert!(header.contains("x-amz-content-sha256"));
+    let body: Value = serde_json::from_slice(&put.body).unwrap();
+    assert_eq!(body["etag"], format!("\"{REVISION}\""));
+    assert_eq!(body["name"], "buckets/runner-cache/hourlyLifecycle");
+    assert_eq!(body["rules"][0]["expireHours"], 6);
+    assert_eq!(body["rules"][0]["prefix"], "cache/");
+    assert_eq!(body["rules"][0]["enabled"], true);
     server.join().expect("mock requests completed");
 }
 
@@ -93,7 +85,9 @@ fn stale_hourly_remove_reports_conflict() {
             .method,
         "GET"
     );
-    let put = requests.recv_timeout(Duration::from_secs(5)).expect("PUT");
+    let put = requests
+        .recv_timeout(Duration::from_secs(5))
+        .expect("PATCH");
     assert_eq!(
         serde_json::from_slice::<Value>(&put.body).expect("request JSON")["rules"],
         json!([])
@@ -102,8 +96,9 @@ fn stale_hourly_remove_reports_conflict() {
 }
 
 #[test]
-fn invalid_hourly_revision_stops_a_rule_change_before_put() {
-    let response = r#"{"version":1,"revision":"invalid/revision","rules":[]}"#;
+fn invalid_hourly_revision_stops_a_rule_change_before_patch() {
+    let response =
+        r#"{"name":"buckets/runner-cache/hourlyLifecycle","etag":"invalid/revision","rules":[]}"#;
     let (endpoint, requests, server) = start_admin_sequence_test_server(vec![("200 OK", response)]);
     let output = lifecycle(
         &endpoint,
@@ -111,7 +106,7 @@ fn invalid_hourly_revision_stops_a_rule_change_before_put() {
     );
 
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid hourly lifecycle revision"));
+    assert!(output.stdout.is_empty());
     assert_eq!(
         requests
             .recv_timeout(Duration::from_secs(5))
@@ -129,7 +124,7 @@ fn invalid_hourly_revision_stops_a_rule_change_before_put() {
 #[test]
 fn hourly_list_distinguishes_old_server_permission_and_missing_bucket() {
     for (status, body, exit_code) in [
-        ("426 Upgrade Required", "", 7),
+        ("501 Not Implemented", "", 7),
         ("403 Forbidden", r#"{"code":"AccessDenied"}"#, 4),
         ("404 Not Found", r#"{"code":"NoSuchBucket"}"#, 5),
     ] {

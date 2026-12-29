@@ -10,6 +10,8 @@
 
 Adding v3 does not silently change the JSON emitted by existing commands. Each command implementation must document when it adopts v3. Consumers should choose a parser from the command's documented output version instead of inferring a version from the installed `rc` release.
 
+The Admin API version describes the network protocol. Some [admin commands](admin.md) keep the v3 JSON envelope over Admin API v5. Others return v5 resources, operation records, or receipts directly. Check the command before looking for `schema_version` or `data`.
+
 ## Version 3 envelope
 
 Every v3 record contains:
@@ -79,8 +81,8 @@ When migrating:
 5. For watch output, validate and process each JSON Lines record independently.
 6. For normalized metrics, retain labels and per-sample `collected_at` timestamps; do not infer one timestamp for the entire stream.
 7. Ignore unknown object properties while continuing to require documented fields and types.
-8. For KMS operations, treat `not-configured` as a successful status state; dispatch configuration/service results by `configure`, `reconfigure`, `start`, `restart`, or `stop`; dispatch key results by `key_create`, `key_delete`, or `key_cancel_deletion`; dispatch the non-exporting object diagnostic by `roundtrip`; and never expect temporary object names, content, digests, secret configuration, ciphertext, or data-key fields.
-9. For OIDC operations, dispatch `list`, `get`, and `validate`; provider records expose only `client_secret_configured`, never a client-secret value.
+8. For KMS, `configure`, `reconfigure` and `roundtrip` retain the v3 `kms` success envelope. Read other KMS results directly. A top-level `state` of `NOT_CONFIGURED` is a successful status result. Key lists use `kmsKeys` and `nextPageToken`.
+9. For OIDC, read the v5 provider or `identityProviders` list directly. `credentialsConfigured` indicates whether credentials are set. No client-secret value is returned.
 10. For `admin_iam_archive`, dispatch `iam.export` or `iam.import`. Records expose only archive versions, byte/entity counts, conflict counts, and import outcome counts; archive contents and server-provided per-entity error strings are never output.
 
 Commands adopting version-operation records migrate only their version-aware JSON paths. Legacy JSON remains unchanged for unversioned `stat`, `rm`, and `cp` results where the server reports no version identifiers. Scripts selecting versions must dispatch on `schema_version: 3` and read operation fields under `data`.

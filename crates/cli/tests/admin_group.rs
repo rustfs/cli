@@ -14,6 +14,7 @@ fn add_group(endpoint: &str, options: &[&str]) -> Output {
         .args(options)
         .env("RC_CONFIG_DIR", config.path())
         .env("RC_HOST_myalias", rc_host_alias(endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", endpoint)
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
         .output()
@@ -30,11 +31,12 @@ fn group_add_sends_initial_members_including_an_empty_list() {
         ),
         (
             vec!["--json", "--members", "alice,bob"],
-            json!(["alice", "bob"]),
+            json!(["users/alice", "users/bob"]),
             "Group 'team' created successfully with members",
         ),
     ] {
-        let (endpoint, requests, server) = start_admin_test_server("");
+        let (endpoint, requests, server) =
+            start_admin_test_server(r#"{"name":"groups/team","status":"ENABLED"}"#);
         let output = add_group(&endpoint, &options);
         assert!(
             output.status.success(),
@@ -43,12 +45,16 @@ fn group_add_sends_initial_members_including_an_empty_list() {
         );
 
         let request = requests.try_recv().expect("group add must send a request");
-        assert_eq!(request.method, "PUT");
-        assert_eq!(request.target, "/rustfs/admin/v3/update-group-members");
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/rustfs/admin/v5/groups?groupId=team");
         let body: Value = serde_json::from_slice(&request.body).expect("request JSON");
-        assert_eq!(body["group"], "team");
-        assert_eq!(body["members"], members);
-        assert_eq!(body["isRemove"], false);
+        assert!(body.get("group").is_none());
+        if members == json!([]) {
+            assert!(body.get("members").is_none())
+        } else {
+            assert_eq!(body["members"], members)
+        }
+        assert!(body.get("isRemove").is_none());
         let result: Value = serde_json::from_slice(&output.stdout).expect("success JSON");
         assert_eq!(
             result,

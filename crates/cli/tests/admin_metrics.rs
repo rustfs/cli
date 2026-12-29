@@ -54,6 +54,7 @@ fn metrics_normalized_jsonl_preserves_numbers_labels_timestamps_and_partial_stat
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -123,7 +124,7 @@ fn metrics_normalized_jsonl_preserves_numbers_labels_timestamps_and_partial_stat
         .expect("captured admin request");
     assert_eq!(
         request.target,
-        "/rustfs/admin/v3/realtime?disks=%2Fdata1&hosts=node-1&interval=3s&n=2&types=3&by-disk=true&by-host=true"
+        "/rustfs/admin/media/v5/realtime?disks=%2Fdata1&hosts=node-1&interval=3s&n=2&types=3&by-disk=true&by-host=true"
     );
     handle.join().expect("admin test server finished");
 }
@@ -152,6 +153,7 @@ fn metrics_raw_format_emits_bounded_server_records_without_v3_wrapping() {
         ])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -171,6 +173,7 @@ fn metrics_empty_response_is_explicit() {
         .args(["admin", "metrics", "myalias"])
         .env("RC_CONFIG_DIR", config_dir.path())
         .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
         .output()
         .expect("run rc command");
 
@@ -183,7 +186,11 @@ fn metrics_empty_response_is_explicit() {
     let request = receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("captured admin request");
-    assert!(request.target.starts_with("/rustfs/admin/v3/realtime?"));
+    assert!(
+        request
+            .target
+            .starts_with("/rustfs/admin/media/v5/realtime?")
+    );
     handle.join().expect("admin test server finished");
 }
 
@@ -200,6 +207,7 @@ fn metrics_permission_denial_and_unsupported_have_distinct_exit_codes() {
             .args(["admin", "metrics", "myalias"])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 
@@ -224,6 +232,7 @@ fn metrics_rejects_malformed_and_oversized_records() {
             .args(["admin", "metrics", "myalias"])
             .env("RC_CONFIG_DIR", config_dir.path())
             .env("RC_HOST_myalias", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
             .output()
             .expect("run rc command");
 
@@ -247,4 +256,35 @@ fn metrics_samples_above_server_limit_are_usage_errors_before_network_access() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn realtime_short_stream_does_not_report_a_successful_sample_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let (endpoint, receiver, handle) = start_admin_response_test_server(
+        "200 OK",
+        "application/x-ndjson",
+        "{\"final\":false}\n".to_owned(),
+    );
+    let output = Command::new(rc_binary())
+        .args(["--json", "admin", "metrics", "myalias", "--samples", "2"])
+        .env("RC_CONFIG_DIR", dir.path())
+        .env("RC_HOST_myalias", rc_host_alias("http://127.0.0.1:1"))
+        .env("RC_ADMIN_ENDPOINT_myalias", &endpoint)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "one of two requested samples must not look complete"
+    );
+    let request = receiver
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap();
+    assert!(
+        request
+            .target
+            .starts_with("/rustfs/admin/media/v5/realtime?")
+    );
+    assert!(request.target.contains("n=2"));
+    handle.join().unwrap();
 }
