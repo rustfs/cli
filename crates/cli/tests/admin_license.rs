@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
-const ACTIVE: &str = r#"{"name":"serverLicense","deploymentId":"b455c267-ab89-462e-ae94-111111111111","status":"ACTIVE","licenseId":"01900000-0000-7000-8000-000000000001","expiresAt":"2031-01-01T00:00:00Z","keyId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+const ACTIVE: &str = r#"{"name":"serverLicense","deploymentId":"b455c267-ab89-462e-ae94-111111111111","status":"ACTIVE","licenseId":"01900000-0000-7000-8000-000000000001","planCode":"SUPPORT-PLUS","startsAt":"2030-12-01T00:00:00Z","expiresAt":"2031-01-01T00:00:00Z","keyId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
 const TOKEN: &str = "header.privatepayload.signature";
 
 fn output_v3_validator() -> Validator {
@@ -124,9 +124,14 @@ fn show_and_import_sign_only_the_admin_request() {
         "b455c267-ab89-462e-ae94-111111111111"
     );
     assert_eq!(json["data"]["status"], "ACTIVE");
+    assert_eq!(json["data"]["planCode"], "SUPPORT-PLUS");
+    assert_eq!(json["data"]["startsAt"], "2030-12-01T00:00:00Z");
+    assert_eq!(json["data"]["expiresAt"], "2031-01-01T00:00:00Z");
     for (source, input) in [(file.to_str().unwrap(), ""), ("-", TOKEN)] {
         let import = run(&endpoint, &["import", "prod", source], input);
         assert!(import.status.success(), "{}", diagnostics(&import));
+        assert!(diagnostics(&import).contains("Support plan: SUPPORT-PLUS"));
+        assert!(diagnostics(&import).contains("Starts: 2030-12-01T00:00:00Z"));
         assert!(diagnostics(&import).contains("2031-01-01"));
         assert!(!diagnostics(&import).contains("privatepayload"));
     }
@@ -174,6 +179,26 @@ fn show_and_import_sign_only_the_admin_request() {
 }
 
 #[test]
+fn older_v5_reports_do_not_invent_service_details() {
+    let legacy = r#"{"name":"serverLicense","deploymentId":"dep","status":"ACTIVE","licenseId":"legacy","expiresAt":"2031-01-01T00:00:00Z"}"#;
+    let (endpoint, _requests, server) =
+        license_server(vec![("200 OK", legacy), ("200 OK", legacy)]);
+    let human = run(&endpoint, &["show", "prod"], "");
+    assert!(human.status.success(), "{}", diagnostics(&human));
+    let display = diagnostics(&human);
+    assert!(display.contains("License ID: legacy"));
+    assert!(!display.contains("Support plan:"));
+    assert!(!display.contains("Starts:"));
+    let output = run(&endpoint, &["show", "prod", "--json"], "");
+    assert!(output.status.success(), "{}", diagnostics(&output));
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_valid_v3(&json);
+    assert!(json["data"]["planCode"].is_null());
+    assert!(json["data"]["startsAt"].is_null());
+    server.join().unwrap();
+}
+
+#[test]
 fn rejects_a_different_v5_resource_without_disclosing_the_response() {
     let wrong = r#"{"name":"privatepayload","deploymentId":"other","status":"MISSING"}"#;
     let (endpoint, requests, server) = license_server(vec![("200 OK", wrong)]);
@@ -216,7 +241,7 @@ fn missing_and_oversized_input_never_reach_the_cluster() {
 
 #[test]
 fn human_output_sanitizes_control_and_escape_sequences() {
-    let payload = r#"{"name":"serverLicense","deploymentId":"dep-\u001b[31mred\r\nfake","status":"ACTIVE","licenseId":"lic-\u0007bell\u202ebidi","expiresAt":"2031-01-01\u001b]2;title\u0007","keyId":"key-\t\u001b[2Jclear"}"#;
+    let payload = r#"{"name":"serverLicense","deploymentId":"dep-\u001b[31mred\r\nfake","status":"ACTIVE","licenseId":"lic-\u0007bell\u202ebidi","planCode":"plan-\u001b[2Jbad","startsAt":"2030-12-01\r\nline","expiresAt":"2031-01-01\u001b]2;title\u0007","keyId":"key-\t\u001b[2Jclear"}"#;
     let (endpoint, _requests, server) = license_server(vec![("200 OK", payload)]);
     let out = run(&endpoint, &["show", "prod"], "");
     assert!(out.status.success(), "{}", diagnostics(&out));
@@ -230,6 +255,8 @@ fn human_output_sanitizes_control_and_escape_sequences() {
     );
     assert!(stdout.contains(r"Deployment ID: dep-\u{1b}[31mred\r\nfake"));
     assert!(stdout.contains(r"License ID: lic-\u{7}bell\u{202e}bidi"));
+    assert!(stdout.contains(r"Support plan: plan-\u{1b}[2Jbad"));
+    assert!(stdout.contains(r"Starts: 2030-12-01\r\nline"));
     assert!(stdout.contains(r"Expires: 2031-01-01\u{1b}]2;title\u{7}"));
     assert!(stdout.contains(r"Trusted key ID: key-\t\u{1b}[2Jclear"));
     server.join().unwrap();

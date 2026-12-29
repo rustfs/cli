@@ -103,11 +103,13 @@ older `rc` version if that version rejects or drops the management address.
 
 Run `rc admin capabilities local` to see the current Admin API v5 methods, views, and features. This request uses the management address and does not require `admin:ServerInfo`. Admin commands require v5. They never retry a failed request against an older API. If a write returns an unknown outcome, check the resource or use `rc admin operation` with its operation name before retrying.
 
-### Buy and install a server license
+### Show a support plan in Console
 
-Use the management endpoint of any node in the target cluster. The server needs an explicit `RUSTFS_ADMIN_LEGACY_ON_S3` setting to enable Admin API v5. Set it to `true` during migration if older admin clients still use S3, or `false` for separate management only. Configure the alias as described above. Before buying, check for both `GetServerLicense` and `ImportServerLicense` with `rc admin capabilities local`. Each command checks its own method before proceeding. Run `rc admin license show local` to find the deployment ID. Compare the trusted key ID with [RustFS Connect](https://connect.rustfs.com/buy) before paying. If the node reports `UNCONFIGURED`, first configure the trusted server license public key on all nodes.
+A support subscription covers one deployment. Importing a service credential or letting it expire leaves storage access, enterprise features and capacity limits unchanged. Private editions keep their existing license provider.
 
-New customers can [register with an email address](https://connect.rustfs.com/register), verify it, and create an organization. Existing users can sign in with a password or a linked GitHub account. As an owner or admin, enter the deployment ID and confirm the subscription in Stripe. After the confirmation email, open **My licenses**. Import once per cluster using one of these methods. Replace the example filename with the downloaded file.
+Use the management endpoint of any node in the target cluster. The server needs an explicit `RUSTFS_ADMIN_LEGACY_ON_S3` setting to enable Admin API v5. Set it to `true` during migration if older admin clients still use S3, or `false` for separate management only. Configure the alias as described above. Before buying, check for both `GetServerLicense` and `ImportServerLicense` with `rc admin capabilities local`. Each command checks its own method before proceeding. Run `rc admin license show local` to find the deployment ID. Compare the trusted key ID with [RustFS Connect](https://connect.rustfs.com/buy) before paying. If the node reports `UNCONFIGURED`, first configure the trusted service verification key on all nodes.
+
+New customers can [register with an email address](https://connect.rustfs.com/register), verify it, and create an organization. Existing users can sign in with a password or a linked GitHub account. As an owner or admin, enter the deployment ID and confirm the subscription in Stripe. After the confirmation email, open **My services**. Import once per cluster using one of these methods. Replace the example filename with the downloaded file.
 
 ```bash
 rc admin license import local ./rustfs.license
@@ -120,7 +122,7 @@ rc admin license import local "$SIGNED_LICENSE_URL"
 rc admin license show local --json
 ```
 
-A successful import reports `ACTIVE`. The CLI downloads signed links directly over HTTPS without redirects or cluster credentials. Keep the URL and file private. Prefer standard input to avoid exposing the URL in process arguments. Download and import the new file after renewal.
+A successful import reports `ACTIVE`. Open **License** in Console or look for `data.planCode`, `data.startsAt` and `data.expiresAt` in the JSON output. Older servers can omit the plan and start time. The displayed period comes from the last import. Check Connect for current billing details. The CLI downloads signed links directly over HTTPS without redirects or cluster credentials. Keep the URL and file private. Prefer standard input to avoid exposing the URL in process arguments. Download and import the new file after renewal.
 
 ### Basic Operations
 
