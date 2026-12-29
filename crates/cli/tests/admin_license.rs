@@ -420,3 +420,152 @@ fn malformed_ok_json_response_is_redacted() {
 
     server.join().unwrap();
 }
+
+#[test]
+fn bad_request_import_returns_usage_error_with_guidance_and_redacts_body() {
+    let (endpoint, _requests, server) = license_server(vec![(
+        "400 Bad Request",
+        r#"{"error":{"message":"LEAKED_400_SECRET_TOKEN"}}"#,
+    )]);
+
+    let out = run(&endpoint, &["import", "prod", "-", "--json"], TOKEN);
+    assert_eq!(out.status.code(), Some(2), "{}", diagnostics(&out));
+    assert!(out.stdout.is_empty());
+    let diag = diagnostics(&out);
+    assert!(!diag.contains("LEAKED_400_SECRET_TOKEN"));
+    assert!(!diag.contains("privatepayload"));
+
+    let json: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_valid_v3(&json);
+    assert_eq!(json["schema_version"], 3);
+    assert_eq!(json["type"], "server_license");
+    assert_eq!(json["status"], "error");
+    assert_eq!(json["error"]["type"], "usage_error");
+    assert_eq!(json["error"]["retryable"], false);
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Check the license signature, deployment ID and validity period"),
+        "unexpected error message: {}",
+        json["error"]["message"]
+    );
+
+    server.join().unwrap();
+}
+
+#[test]
+fn truncated_ok_response_marks_import_non_retryable_and_show_retryable() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let methods = r#"{"name":"apiCapabilities","apiVersion":"v5","methods":["GetServerLicense","ImportServerLicense"]}"#;
+        let discovery = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{methods}",
+            methods.len()
+        );
+        let truncated = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 500\r\nconnection: close\r\n\r\n{\"name\":\"serverLicense\"";
+
+        for raw_reply in [discovery.as_str(), truncated, discovery.as_str(), truncated] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0_u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0);
+                req.extend_from_slice(&buf[..n]);
+                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = std::str::from_utf8(&req[..header_end]).unwrap();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while req.len() - header_end < content_length {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0);
+                req.extend_from_slice(&buf[..n]);
+            }
+            stream.write_all(raw_reply.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
+
+    let import = run(&endpoint, &["import", "prod", "-", "--json"], TOKEN);
+    assert_eq!(import.status.code(), Some(3), "{}", diagnostics(&import));
+    assert!(import.stdout.is_empty());
+    let import_diag = diagnostics(&import);
+    assert!(!import_diag.contains("privatepayload"));
+    assert!(!import_diag.contains("Failed to read response"));
+    let import_json: Value = serde_json::from_slice(&import.stderr).unwrap();
+    assert_valid_v3(&import_json);
+    assert_eq!(import_json["schema_version"], 3);
+    assert_eq!(import_json["type"], "server_license");
+    assert_eq!(import_json["status"], "error");
+    assert_eq!(import_json["error"]["type"], "network_error");
+    assert_eq!(import_json["error"]["retryable"], false);
+    assert!(
+        import_json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("outcome is unknown"),
+        "unexpected import message: {}",
+        import_json["error"]["message"]
+    );
+
+    let show = run(&endpoint, &["show", "prod", "--json"], "");
+    assert_eq!(show.status.code(), Some(3), "{}", diagnostics(&show));
+    assert!(show.stdout.is_empty());
+    let show_diag = diagnostics(&show);
+    assert!(!show_diag.contains("Failed to read response"));
+    let show_json: Value = serde_json::from_slice(&show.stderr).unwrap();
+    assert_valid_v3(&show_json);
+    assert_eq!(show_json["schema_version"], 3);
+    assert_eq!(show_json["type"], "server_license");
+    assert_eq!(show_json["status"], "error");
+    assert_eq!(show_json["error"]["type"], "network_error");
+    assert_eq!(show_json["error"]["retryable"], true);
+
+    server.join().unwrap();
+}
+
+#[test]
+fn json_escaped_input_exceeding_wire_limit_never_reaches_cluster() {
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+
+    // 40,000 quotes fit within the 64 KiB raw limit but expand past 65 KiB in JSON.
+    let payload = "\"".repeat(40_000);
+    let out = run(&endpoint, &["import", "prod", "-", "--json"], &payload);
+    assert_eq!(out.status.code(), Some(2), "{}", diagnostics(&out));
+    assert!(out.stdout.is_empty());
+    let json: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_valid_v3(&json);
+    assert_eq!(json["schema_version"], 3);
+    assert_eq!(json["type"], "server_license");
+    assert_eq!(json["status"], "error");
+    assert_eq!(json["error"]["type"], "usage_error");
+    assert_eq!(json["error"]["retryable"], false);
+
+    match listener.accept() {
+        Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+        other => panic!("expected zero requests to cluster, got {other:?}"),
+    }
+}

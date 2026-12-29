@@ -53,7 +53,7 @@ fn access_denied() -> Error {
     Error::Auth("Admin v5 access denied".into())
 }
 
-fn unknown_write() -> Error {
+pub(super) fn unknown_write() -> Error {
     Error::Network(
         "The outcome is unknown. Inspect the resource or operation before retrying.".into(),
     )
@@ -67,13 +67,8 @@ impl AdminClient {
         body: Option<Vec<u8>>,
         content_type: &'static str,
     ) -> Result<reqwest::Response> {
-        let response = self
-            .v5_send_with_denial(method, path, query, body, content_type)
-            .await?;
-        if response.status() == StatusCode::FORBIDDEN {
-            return Err(access_denied());
-        }
-        Ok(response)
+        self.v5_send_preserving(method, path, query, body, content_type, None)
+            .await
     }
 
     // Preserve a 403 response for reads with an explicitly authorized
@@ -85,6 +80,26 @@ impl AdminClient {
         query: &[(&str, &str)],
         body: Option<Vec<u8>>,
         content_type: &'static str,
+    ) -> Result<reqwest::Response> {
+        self.v5_send_preserving(
+            method,
+            path,
+            query,
+            body,
+            content_type,
+            Some(StatusCode::FORBIDDEN),
+        )
+        .await
+    }
+
+    pub(super) async fn v5_send_preserving(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<Vec<u8>>,
+        content_type: &'static str,
+        preserve: Option<StatusCode>,
     ) -> Result<reqwest::Response> {
         let mut url = format!("{}/rustfs/admin/{path}", self.endpoint);
         for (i, (k, v)) in query.iter().enumerate() {
@@ -115,14 +130,14 @@ impl AdminClient {
         };
         let response = req.send().await.map_err(|_| unknown())?;
         match response.status() {
-            s if s.is_success() => Ok(response),
+            s if s.is_success() || preserve == Some(s) => Ok(response),
             StatusCode::PAYLOAD_TOO_LARGE => Err(Error::RequestRejected(
                 "Admin v5 request exceeds the size limit".into(),
             )),
             StatusCode::UNAUTHORIZED => Err(Error::Auth(
                 "Admin v5 authentication failed. Check or renew your credentials.".into(),
             )),
-            StatusCode::FORBIDDEN => Ok(response),
+            StatusCode::FORBIDDEN => Err(access_denied()),
             StatusCode::NOT_FOUND => Err(Error::NotFound("Admin v5 resource not found".into())),
             StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => Err(Error::Conflict(
                 "Admin v5 conflict. Refresh the resource before retrying.".into(),
