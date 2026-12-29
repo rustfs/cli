@@ -164,6 +164,54 @@ fn config_history_redacts_secret_bearing_data() {
 }
 
 #[test]
+fn config_import_dry_run_preserves_targets_and_ldap() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("scanner.conf");
+    std::fs::write(&file, "scanner speed=fast\n").unwrap();
+    let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![
+        ("200 OK", SCANNER_HELP),
+        (
+            "200 OK",
+            r#"{"directives":"scanner speed=default\nnotify_webhook:primary endpoint=\"http://127.0.0.1:9998\"\naudit_webhook:logs endpoint=\"http://127.0.0.1:9998\"","etag":"\"revision\""}"#,
+        ),
+    ]);
+    let output = run(
+        &[
+            "--json",
+            "admin",
+            "config",
+            "import",
+            "myalias",
+            "--file",
+            file.to_str().unwrap(),
+            "--dry-run",
+        ],
+        &endpoint,
+        &dir,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let result = &value["data"]["operations"][0]["result"];
+    let changes = result["diff"]["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["scope"], "scanner");
+    assert_eq!(changes[0]["after"], "fast");
+    let warning = result["warning"].as_str().unwrap();
+    assert!(warning.contains("LDAP") && warning.contains("targets"));
+    for path in ["configSchemas/scanner", "configuration/directives"] {
+        let request = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, format!("/rustfs/admin/v5/{path}"));
+    }
+    handle.join().unwrap();
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
 fn config_set_dry_run_never_sends_mutation() {
     let config_dir = tempfile::tempdir().expect("create config dir");
     let (endpoint, receiver, handle) = start_admin_sequence_test_server(vec![

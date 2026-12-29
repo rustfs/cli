@@ -295,16 +295,18 @@ fn redacted_value(key: &str, value: &str) -> String {
     }
 }
 
-fn document_map(input: &str, allow_bare_keys: bool) -> Result<BTreeMap<(String, String), String>> {
+fn document_map(
+    directives: impl IntoIterator<Item = ParsedDirective>,
+) -> BTreeMap<(String, String), String> {
     let mut values = BTreeMap::new();
-    for directive in parse_directives(input, allow_bare_keys)? {
+    for directive in directives {
         for (key, value) in directive.entries {
             if let Some(value) = value {
                 values.insert((directive.scope.clone(), key), value);
             }
         }
     }
-    Ok(values)
+    values
 }
 
 /// Validate the syntax accepted by the RustFS config mutation endpoints.
@@ -422,7 +424,7 @@ fn change(
 
 /// Build a client-side preflight diff for a set or delete mutation.
 pub fn config_mutation_diff(current: &str, directive: &str, delete: bool) -> Result<ConfigDiff> {
-    let current_values = document_map(current, false)?;
+    let current_values = document_map(parse_directives(current, false)?);
     let directives = parse_directives(directive, delete)?;
     let mut changes = Vec::new();
 
@@ -462,10 +464,55 @@ pub fn config_mutation_diff(current: &str, directive: &str, delete: bool) -> Res
     })
 }
 
-/// Build a client-side preflight diff for a full configuration replacement.
+/// V5 imports may repeat a target from the public export exactly once.
+/// Compare whole rows before flattening to preserve order and duplicate keys.
 pub fn config_import_diff(current: &str, replacement: &str) -> Result<ConfigDiff> {
-    let current_values = document_map(current, false)?;
-    let replacement_values = document_map(replacement, false)?;
+    let ordinary = |row: &ParsedDirective| {
+        let subsystem = row.scope.split(':').next().unwrap_or_default();
+        subsystem != "identity_ldap"
+            && !subsystem.starts_with("notify_")
+            && !subsystem.starts_with("audit_")
+    };
+    let (current, targets): (Vec<_>, Vec<_>) = parse_directives(current, false)?
+        .into_iter()
+        .partition(ordinary);
+    let mut exported = targets
+        .into_iter()
+        .filter(|row| row.scope.starts_with("notify_") || row.scope.starts_with("audit_"))
+        .map(|row| (row.scope, row.entries))
+        .collect::<BTreeMap<_, _>>();
+    let (next, protected): (Vec<_>, Vec<_>) = parse_directives(replacement, false)?
+        .into_iter()
+        .partition(ordinary);
+    if next.is_empty() {
+        return Err(Error::Config(
+            "Import requires at least one ordinary configuration setting.".into(),
+        ));
+    }
+    for row in protected {
+        if row.entries.is_empty() || exported.remove(&row.scope) != Some(row.entries) {
+            return Err(Error::Config(
+                "Omit LDAP settings and leave notification and audit targets unchanged during import.".into(),
+            ));
+        }
+    }
+    Ok(replacement_diff(current, next))
+}
+
+/// Preview the full revision when a history entry includes its configuration.
+pub fn config_restore_diff(current: &str, revision: &str) -> Result<ConfigDiff> {
+    Ok(replacement_diff(
+        parse_directives(current, false)?,
+        parse_directives(revision, false)?,
+    ))
+}
+
+fn replacement_diff(
+    current: Vec<ParsedDirective>,
+    replacement: Vec<ParsedDirective>,
+) -> ConfigDiff {
+    let current_values = document_map(current);
+    let replacement_values = document_map(replacement);
     let keys = current_values
         .keys()
         .chain(replacement_values.keys())
@@ -481,15 +528,58 @@ pub fn config_import_diff(current: &str, replacement: &str) -> Result<ConfigDiff
             changes.push(change(scope, key, before, after));
         }
     }
-    Ok(ConfigDiff {
+    ConfigDiff {
         changes,
         replaces_full_config: true,
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_import_checks_protected_rows_before_flattening() {
+        let target = "notify_webhook:primary enable=on queue_limit=10";
+        let current = format!("scanner cycle=60\n{target}");
+        for rows in [
+            format!("{target}\n{target}"),
+            "notify_webhook:primary enable=on\nnotify_webhook:primary queue_limit=10".into(),
+            "notify_webhook:primary queue_limit=10 enable=on".into(),
+            "notify_webhook:primary enable=on enable=on queue_limit=10".into(),
+            "identity_ldap".into(),
+            "notify_webhook:primary".into(),
+        ] {
+            assert!(config_import_diff(&current, &format!("scanner cycle=61\n{rows}")).is_err());
+        }
+        let restored = config_restore_diff(&current, "scanner cycle=60").unwrap();
+        assert_eq!(restored.changes.len(), 2);
+    }
+
+    #[test]
+    fn config_import_preserves_protected_scopes_and_rejects_partial_target_rows() {
+        let target = "notify_webhook:primary enable=on queue_limit=10";
+        let current = format!(
+            "scanner cycle=60\n{target}\naudit_webhook:logs enable=on\nidentity_ldap enable=on"
+        );
+        for replacement in [
+            "scanner cycle=61".to_owned(),
+            format!("scanner cycle=61\n{target}"),
+        ] {
+            let diff = config_import_diff(&current, &replacement).unwrap();
+            assert!(diff.replaces_full_config);
+            assert_eq!(diff.changes.len(), 1);
+            assert_eq!(diff.changes[0].scope, "scanner");
+        }
+        for invalid in [
+            "scanner cycle=61\nnotify_webhook:primary enable=on",
+            "scanner cycle=61\nnotify_webhook:primary enable=off queue_limit=10",
+            "scanner cycle=61\nidentity_ldap enable=on",
+            target,
+        ] {
+            assert!(config_import_diff(&current, invalid).is_err());
+        }
+    }
 
     #[test]
     fn validates_assignments_without_echoing_secret_values() {

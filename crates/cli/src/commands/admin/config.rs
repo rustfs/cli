@@ -6,8 +6,8 @@ use clap::{Args, Subcommand, ValueEnum};
 use rc_core::Error;
 use rc_core::admin::{
     ConfigApi, ConfigDiff, ConfigDocument, ConfigHistoryEntry, ModuleSwitches,
-    config_document_fields, config_import_diff, config_mutation_diff, redact_config_document,
-    validate_config_directive, validate_config_import,
+    config_document_fields, config_import_diff, config_mutation_diff, config_restore_diff,
+    redact_config_document, validate_config_directive, validate_config_import,
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -41,9 +41,9 @@ pub enum ConfigCommands {
     History(HistoryArgs),
     /// Replace configuration from a history entry
     Restore(RestoreArgs),
-    /// Export the full server configuration to a file
+    /// Export the visible server configuration to a file
     Export(ExportArgs),
-    /// Replace the full server configuration from a file
+    /// Replace ordinary settings from a file, preserving notification and audit targets and LDAP
     Import(ImportArgs),
     /// Inspect or update event notification and audit module switches
     #[command(name = "module-switch", subcommand)]
@@ -132,7 +132,7 @@ pub struct ImportArgs {
     pub file: PathBuf,
     #[arg(long)]
     pub dry_run: bool,
-    /// Confirm replacement of the complete server configuration
+    /// Confirm replacement of ordinary settings, including resets for omitted keys
     #[arg(long)]
     pub yes: bool,
 }
@@ -567,7 +567,7 @@ async fn restore(
     };
     validate_config_directive(document, false)?;
     let current = api.get_full_config().await?;
-    let diff = config_import_diff(&current.content, document)?;
+    let diff = config_restore_diff(&current.content, document)?;
     if !args.dry_run {
         api.restore_config(&args.restore_id).await?;
     }
@@ -605,15 +605,17 @@ async fn export(
     Ok(())
 }
 
+const IMPORT_WARNING: &str = "Import resets omitted settings to defaults and preserves notification and audit targets and LDAP settings.";
+
 async fn import(
     args: ImportArgs,
     api: &dyn ConfigApi,
     formatter: &Formatter,
 ) -> rc_core::Result<()> {
     if !args.dry_run && !args.yes {
-        return Err(Error::Config(
-            "Import replaces the complete server configuration; pass --yes to confirm".to_string(),
-        ));
+        return Err(Error::Config(format!(
+            "{IMPORT_WARNING} Please pass --yes to confirm."
+        )));
     }
     let content = std::fs::read_to_string(&args.file).map_err(|error| {
         Error::Io(std::io::Error::new(
@@ -638,10 +640,7 @@ async fn import(
         args.dry_run,
         None,
         diff,
-        combine_warnings(
-            Some("Import replaces the complete server configuration."),
-            help_warning,
-        ),
+        combine_warnings(Some(IMPORT_WARNING), help_warning),
         None,
         formatter,
     );
