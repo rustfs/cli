@@ -105,7 +105,7 @@ Run `rc admin capabilities local` to see the current Admin API v5 methods, views
 
 ### Buy and install a server license
 
-Use an alias with a management address for a node that supports the Admin V5 license API. Run `rc admin license show local` to find the deployment ID. Compare the trusted key ID with [RustFS Connect](https://connect.rustfs.com/buy) before paying. If the node reports `UNCONFIGURED`, first configure the trusted server license public key on all nodes.
+Configure the alias with the Admin API v5 endpoint of any node in the target cluster as described above. Check for `GetServerLicense` and `ImportServerLicense` in the server's v5 capabilities. Run `rc admin license show local` to find the deployment ID. Compare the trusted key ID with [RustFS Connect](https://connect.rustfs.com/buy) before paying. If the node reports `UNCONFIGURED`, first configure the trusted server license public key on all nodes.
 
 New customers can [register with an email address](https://connect.rustfs.com/register), verify it, and create an organization. Existing users can sign in with a password or a linked GitHub account. As an owner or admin, enter the deployment ID and confirm the subscription in Stripe. After the confirmation email, open **My licenses**. Import once per cluster using one of these methods. Replace the example filename with the downloaded file.
 
