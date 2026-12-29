@@ -51,7 +51,8 @@
         "iam_policy_entities",
         "iam_policy_detach",
         "admin_iam_archive",
-        "iam_access_keys"
+        "iam_access_keys",
+        "server_license"
       ]
     },
     "pagination": {
@@ -2841,6 +2842,20 @@
         "data": { "type": "object" },
         "meta": { "$ref": "#/definitions/meta" }
       }
+    },
+    "serverLicenseData": {
+      "type": "object",
+      "required": ["deploymentId", "status", "keyId", "licenseId", "expiresAt"],
+      "properties": {
+        "deploymentId": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["UNCONFIGURED", "MISSING", "NOT_YET_VALID", "ACTIVE", "EXPIRED"]
+        },
+        "keyId": { "$ref": "#/definitions/nullableString" },
+        "licenseId": { "$ref": "#/definitions/nullableString" },
+        "expiresAt": { "$ref": "#/definitions/nullableString" }
+      }
     }
   },
   "oneOf": [
@@ -3146,6 +3161,17 @@
           "properties": {
             "type": { "const": "on_demand_migration" },
             "data": { "$ref": "#/definitions/onDemandMigrationSuccessData" }
+          }
+        }
+      ]
+    },
+    {
+      "allOf": [
+        { "$ref": "#/definitions/successEnvelope" },
+        {
+          "properties": {
+            "type": { "const": "server_license" },
+            "data": { "$ref": "#/definitions/serverLicenseData" }
           }
         }
       ]

@@ -15,6 +15,7 @@ mod diagnostics;
 mod groups_v5;
 pub use delete_residue::DeleteResidueClient;
 pub use groups_v5::{AdminV5Group, AdminV5GroupDetails};
+pub mod license;
 mod native;
 mod node_control;
 use native::{bad, field, id, resource, revision};
