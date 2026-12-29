@@ -14,19 +14,40 @@ const RESPONSE: BoundedJsonResponse = BoundedJsonResponse {
 
 fn map_license_error(_: &AdminClient, status: StatusCode, _: &str) -> Error {
     match status {
-        StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => Error::Auth("Server license permission denied".into()),
-        StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED => Error::UnsupportedFeature("Server license API unavailable".into()),
-        StatusCode::BAD_REQUEST => Error::InvalidPath("Check the license signature, deployment ID and validity period".into()),
-        StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => Error::Conflict("License conflicts with the installed grant".into()),
-        _ => Error::Network("Server license unavailable. Check the node's trusted key and run 'rc admin license show' before retrying".into()),
+        StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => {
+            Error::Auth("Server license permission denied".into())
+        }
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
+            Error::UnsupportedFeature("Server license API unavailable".into())
+        }
+        StatusCode::BAD_REQUEST => Error::InvalidPath(
+            "Check the license signature, deployment ID and validity period".into(),
+        ),
+        StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => {
+            Error::Conflict("License conflicts with the installed grant".into())
+        }
+        _ => Error::Network(
+            "Server license unavailable. Check the node's trusted key and run 'rc admin license show' before retrying"
+                .into(),
+        ),
+    }
+}
+
+impl AdminClient {
+    async fn request_license(&self, method: Method, body: Option<&[u8]>) -> Result<LicenseReport> {
+        let bytes = self
+            .request_bounded_bytes(method, "/license", None, body, RESPONSE)
+            .await?;
+        // Deserialization errors can echo attacker-controlled field or variant names.
+        serde_json::from_slice(&bytes)
+            .map_err(|_| Error::General("Server returned an invalid license response".into()))
     }
 }
 
 #[async_trait::async_trait]
 impl LicenseApi for AdminClient {
     async fn show_license(&self) -> Result<LicenseReport> {
-        self.request_bounded_json(Method::GET, "/license", None, None, RESPONSE)
-            .await
+        self.request_license(Method::GET, None).await
     }
 
     async fn import_license(&self, bytes: &[u8]) -> Result<LicenseReport> {
@@ -35,9 +56,7 @@ impl LicenseApi for AdminClient {
                 "Expected a non-empty license up to 64 KiB".into(),
             ));
         }
-        let report: LicenseReport = self
-            .request_bounded_json(Method::PUT, "/license", None, Some(bytes), RESPONSE)
-            .await?;
+        let report = self.request_license(Method::PUT, Some(bytes)).await?;
         if report.status != LicenseStatus::Active
             || report.license_id.is_none()
             || report.expires_at.is_none()
@@ -160,6 +179,121 @@ mod tests {
             let error = fetch().await.unwrap_err();
             assert!(!error.to_string().contains("secret"));
         }
+        server.await.unwrap();
+    }
+
+    async fn start_mock_admin(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (AdminClient, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let header_end = loop {
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    assert!(read > 0);
+                    buf.extend_from_slice(&chunk[..read]);
+                    if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = std::str::from_utf8(&buf[..header_end]).unwrap();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                while buf.len() - header_end < content_length {
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    assert!(read > 0);
+                    buf.extend_from_slice(&chunk[..read]);
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+        let mut client = AdminClient::new(&rc_core::Alias::new(
+            "test",
+            &endpoint,
+            "test-access",
+            "test-secret",
+        ))
+        .unwrap();
+        client.http_client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        (client, task)
+    }
+
+    #[tokio::test]
+    async fn method_not_allowed_maps_to_unsupported_feature() {
+        let (client, server) = start_mock_admin(vec![
+            ("405 Method Not Allowed", ""),
+            ("405 Method Not Allowed", ""),
+            ("404 Not Found", ""),
+            ("501 Not Implemented", ""),
+        ])
+        .await;
+
+        let show_err = client.show_license().await.unwrap_err();
+        assert!(matches!(show_err, Error::UnsupportedFeature(_)));
+        assert_eq!(show_err.exit_code(), 7);
+
+        let import_err = client.import_license(b"signed-token").await.unwrap_err();
+        assert!(matches!(import_err, Error::UnsupportedFeature(_)));
+        assert_eq!(import_err.exit_code(), 7);
+
+        let not_found_err = client.show_license().await.unwrap_err();
+        assert!(matches!(not_found_err, Error::UnsupportedFeature(_)));
+        assert_eq!(not_found_err.exit_code(), 7);
+
+        let not_impl_err = client.import_license(b"signed-token").await.unwrap_err();
+        assert!(matches!(not_impl_err, Error::UnsupportedFeature(_)));
+        assert_eq!(not_impl_err.exit_code(), 7);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_ok_json_errors_are_redacted() {
+        let (client, server) = start_mock_admin(vec![
+            (
+                "200 OK",
+                r#"{"deploymentId":"dep-1","status":"SECRET_SENTINEL_VARIANT"}"#,
+            ),
+            ("200 OK", "not-json-SECRET_SENTINEL_BODY"),
+        ])
+        .await;
+
+        let show_err = client.show_license().await.unwrap_err();
+        assert!(matches!(show_err, Error::General(_)));
+        assert_eq!(
+            show_err.to_string(),
+            "Server returned an invalid license response"
+        );
+        assert!(!show_err.to_string().contains("SECRET_SENTINEL_VARIANT"));
+
+        let import_err = client.import_license(b"signed-token").await.unwrap_err();
+        assert!(matches!(import_err, Error::General(_)));
+        assert_eq!(
+            import_err.to_string(),
+            "Server returned an invalid license response"
+        );
+        assert!(!import_err.to_string().contains("SECRET_SENTINEL_BODY"));
+
         server.await.unwrap();
     }
 }

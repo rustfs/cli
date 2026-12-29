@@ -2,11 +2,37 @@
 mod admin_support;
 
 use admin_support::{rc_binary, rc_host_alias, run_with_stdin, start_admin_sequence_test_server};
+use jsonschema::Validator;
+use serde_json::Value;
+use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
 const ACTIVE: &str = r#"{"deploymentId":"b455c267-ab89-462e-ae94-111111111111","status":"ACTIVE","licenseId":"01900000-0000-7000-8000-000000000001","expiresAt":"2031-01-01T00:00:00Z","keyId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
 const TOKEN: &str = "header.privatepayload.signature";
+
+fn output_v3_validator() -> Validator {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/output_v3.json");
+    let schema: Value = serde_json::from_str(
+        &std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display())),
+    )
+    .expect("output v3 schema should parse");
+    jsonschema::validator_for(&schema).expect("output v3 schema should compile")
+}
+
+fn assert_valid_v3(value: &Value) {
+    let errors = output_v3_validator()
+        .iter_errors(value)
+        .map(|error| error.to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        errors.is_empty(),
+        "invalid v3 output:\n{}\nvalue:\n{}",
+        errors.join("\n"),
+        serde_json::to_string_pretty(value).unwrap()
+    );
+}
 
 fn run(endpoint: &str, args: &[&str], input: &str) -> Output {
     let config = tempfile::tempdir().unwrap();
@@ -40,7 +66,11 @@ fn show_and_import_sign_only_the_admin_request() {
     std::fs::write(&file, TOKEN).unwrap();
     let show = run(&endpoint, &["show", "prod", "--json"], "");
     assert!(show.status.success(), "{}", diagnostics(&show));
-    let json: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    let json: Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_valid_v3(&json);
+    assert_eq!(json["schema_version"], 3);
+    assert_eq!(json["type"], "server_license");
+    assert_eq!(json["status"], "success");
     assert_eq!(
         json["data"]["deploymentId"],
         "b455c267-ab89-462e-ae94-111111111111"
@@ -100,4 +130,174 @@ fn missing_and_oversized_input_never_reach_the_cluster() {
         let out = run("http://127.0.0.1:1", &["import", "prod", "-"], &bytes);
         assert_eq!(out.status.code(), Some(2), "{}", diagnostics(&out));
     }
+}
+
+#[test]
+fn human_output_sanitizes_control_and_escape_sequences() {
+    let payload = r#"{"deploymentId":"dep-\u001b[31mred\r\nfake","status":"ACTIVE","licenseId":"lic-\u0007bell\u202ebidi","expiresAt":"2031-01-01\u001b]2;title\u0007","keyId":"key-\t\u001b[2Jclear"}"#;
+    let (endpoint, _requests, server) = start_admin_sequence_test_server(vec![("200 OK", payload)]);
+    let out = run(&endpoint, &["show", "prod"], "");
+    assert!(out.status.success(), "{}", diagnostics(&out));
+    let stdout = String::from_utf8(out.stdout).expect("stdout must be UTF-8");
+    assert!(
+        !stdout.contains('\x1b')
+            && !stdout.contains('\x07')
+            && !stdout.contains('\r')
+            && !stdout.contains('\u{202e}'),
+        "raw terminal control sequences leaked into stdout: {stdout:?}"
+    );
+    assert!(stdout.contains(r"Deployment ID: dep-\u{1b}[31mred\r\nfake"));
+    assert!(stdout.contains(r"License ID: lic-\u{7}bell\u{202e}bidi"));
+    assert!(stdout.contains(r"Expires: 2031-01-01\u{1b}]2;title\u{7}"));
+    assert!(stdout.contains(r"Trusted key ID: key-\t\u{1b}[2Jclear"));
+    server.join().unwrap();
+}
+
+#[test]
+fn json_error_paths_emit_valid_v3_envelopes_without_bogus_force_hint() {
+    let missing_show = run("http://127.0.0.1:1", &["show", "missing", "--json"], "");
+    assert_eq!(
+        missing_show.status.code(),
+        Some(5),
+        "{}",
+        diagnostics(&missing_show)
+    );
+    assert!(missing_show.stdout.is_empty());
+    let json: Value = serde_json::from_slice(&missing_show.stderr).unwrap();
+    assert_valid_v3(&json);
+    assert_eq!(json["schema_version"], 3);
+    assert_eq!(json["type"], "server_license");
+    assert_eq!(json["status"], "error");
+    assert_eq!(json["error"]["type"], "not_found");
+
+    let missing_import = run(
+        "http://127.0.0.1:1",
+        &["import", "missing", "-", "--json"],
+        TOKEN,
+    );
+    assert_eq!(
+        missing_import.status.code(),
+        Some(5),
+        "{}",
+        diagnostics(&missing_import)
+    );
+    assert!(missing_import.stdout.is_empty());
+    let json: Value = serde_json::from_slice(&missing_import.stderr).unwrap();
+    assert_valid_v3(&json);
+    assert_eq!(json["type"], "server_license");
+    assert_eq!(json["error"]["type"], "not_found");
+    assert!(!diagnostics(&missing_import).contains("privatepayload"));
+
+    let empty_import = run("http://127.0.0.1:1", &["import", "prod", "-", "--json"], "");
+    assert_eq!(
+        empty_import.status.code(),
+        Some(2),
+        "{}",
+        diagnostics(&empty_import)
+    );
+    assert!(empty_import.stdout.is_empty());
+    let json: Value = serde_json::from_slice(&empty_import.stderr).unwrap();
+    assert_valid_v3(&json);
+    assert_eq!(json["type"], "server_license");
+    assert_eq!(json["error"]["type"], "usage_error");
+
+    let (endpoint, _requests, server) = start_admin_sequence_test_server(vec![
+        ("404 Not Found", ""),
+        ("405 Method Not Allowed", ""),
+        ("501 Not Implemented", ""),
+        ("403 Forbidden", TOKEN),
+        ("409 Conflict", ""),
+        ("503 Service Unavailable", ""),
+    ]);
+
+    for (args, input) in [
+        (&["show", "prod", "--json"][..], ""),
+        (&["import", "prod", "-", "--json"][..], TOKEN),
+        (&["show", "prod", "--json"][..], ""),
+    ] {
+        let out = run(&endpoint, args, input);
+        assert_eq!(out.status.code(), Some(7), "{}", diagnostics(&out));
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !stderr.contains("--force"),
+            "unexpected --force hint in unsupported error: {stderr}"
+        );
+        let json: Value = serde_json::from_str(&stderr).unwrap();
+        assert_valid_v3(&json);
+        assert_eq!(json["schema_version"], 3);
+        assert_eq!(json["type"], "server_license");
+        assert_eq!(json["status"], "error");
+        assert_eq!(json["error"]["type"], "unsupported_feature");
+        assert_eq!(json["error"]["retryable"], false);
+        assert_eq!(json["error"]["capability"], "admin.server-license");
+    }
+
+    for (expected_code, expected_type, expected_retryable) in [
+        (4, "auth_error", false),
+        (6, "conflict", false),
+        (3, "network_error", true),
+    ] {
+        let out = run(&endpoint, &["import", "prod", "-", "--json"], TOKEN);
+        assert_eq!(
+            out.status.code(),
+            Some(expected_code),
+            "{}",
+            diagnostics(&out)
+        );
+        assert!(out.stdout.is_empty());
+        let diag = diagnostics(&out);
+        assert!(!diag.contains("privatepayload"));
+        let json: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_valid_v3(&json);
+        assert_eq!(json["schema_version"], 3);
+        assert_eq!(json["type"], "server_license");
+        assert_eq!(json["status"], "error");
+        assert_eq!(json["error"]["type"], expected_type);
+        assert_eq!(json["error"]["retryable"], expected_retryable);
+    }
+
+    server.join().unwrap();
+}
+
+#[test]
+fn method_not_allowed_returns_unsupported_feature_in_human_mode() {
+    let (endpoint, _requests, server) =
+        start_admin_sequence_test_server(vec![("405 Method Not Allowed", "")]);
+    let out = run(&endpoint, &["show", "prod"], "");
+    assert_eq!(out.status.code(), Some(7), "{}", diagnostics(&out));
+    assert!(out.stdout.is_empty());
+    assert!(!diagnostics(&out).contains("--force"));
+    server.join().unwrap();
+}
+
+#[test]
+fn malformed_ok_json_response_is_redacted() {
+    let bad_variant = r#"{"deploymentId":"dep-1","status":"LEAKED_SECRET_VARIANT"}"#;
+    let bad_body = "not-json-LEAKED_SECRET_BODY";
+    let (endpoint, _requests, server) =
+        start_admin_sequence_test_server(vec![("200 OK", bad_variant), ("200 OK", bad_body)]);
+
+    let show = run(&endpoint, &["show", "prod", "--json"], "");
+    assert_eq!(show.status.code(), Some(1), "{}", diagnostics(&show));
+    assert!(show.stdout.is_empty());
+    let show_diag = diagnostics(&show);
+    assert!(show_diag.contains("Server returned an invalid license response"));
+    assert!(!show_diag.contains("LEAKED_SECRET_VARIANT"));
+    let show_json: Value = serde_json::from_slice(&show.stderr).unwrap();
+    assert_valid_v3(&show_json);
+    assert_eq!(show_json["schema_version"], 3);
+    assert_eq!(show_json["type"], "server_license");
+    assert_eq!(show_json["status"], "error");
+    assert_eq!(show_json["error"]["type"], "general_error");
+
+    let import = run(&endpoint, &["import", "prod", "-"], TOKEN);
+    assert_eq!(import.status.code(), Some(1), "{}", diagnostics(&import));
+    assert!(import.stdout.is_empty());
+    let import_diag = diagnostics(&import);
+    assert!(import_diag.contains("Server returned an invalid license response"));
+    assert!(!import_diag.contains("LEAKED_SECRET_BODY"));
+    assert!(!import_diag.contains("privatepayload"));
+
+    server.join().unwrap();
 }

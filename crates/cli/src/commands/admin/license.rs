@@ -1,14 +1,18 @@
 //! Import downloaded files and signed links using a single authenticated cluster endpoint.
 
-use super::get_admin_client;
+use super::{emit_observability_error, normalize_admin_alias};
 use crate::exit_code::ExitCode;
 use crate::output::Formatter;
 use clap::Subcommand;
 use rc_core::admin::license::{LicenseApi, LicenseReport, LicenseStatus, MAX_LICENSE_BYTES};
-use rc_core::{Error, Result};
+use rc_core::{AliasManager, Error, Result};
+use rc_s3::AdminClient;
 use std::io::IsTerminal;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use zeroize::Zeroizing;
+
+const OUTPUT_TYPE: &str = "server_license";
+const CAPABILITY: &str = "admin.server-license";
 
 #[derive(Subcommand)]
 pub enum LicenseCommands {
@@ -81,14 +85,32 @@ async fn import(api: &dyn LicenseApi, source: &str) -> Result<LicenseReport> {
     }
 }
 
+fn admin_client(alias_name: &str) -> Result<AdminClient> {
+    let alias_manager = AliasManager::new()?;
+    let alias = alias_manager.get(normalize_admin_alias(alias_name))?;
+    AdminClient::new(&alias)
+}
+
 pub async fn execute(command: LicenseCommands, formatter: &Formatter) -> ExitCode {
-    let (alias, source) = match command {
-        LicenseCommands::Show { alias } => (alias, None),
-        LicenseCommands::Import { alias, source } => (alias, Some(Zeroizing::new(source))),
+    let (alias, source, error_context) = match command {
+        LicenseCommands::Show { alias } => (alias, None, "Failed to show server license"),
+        LicenseCommands::Import { alias, source } => (
+            alias,
+            Some(Zeroizing::new(source)),
+            "Failed to import server license",
+        ),
     };
-    let client = match get_admin_client(&alias, formatter) {
+    let client = match admin_client(&alias) {
         Ok(client) => client,
-        Err(code) => return code,
+        Err(error) => {
+            return emit_observability_error(
+                OUTPUT_TYPE,
+                CAPABILITY,
+                error_context,
+                &error,
+                formatter,
+            );
+        }
     };
     let result = match source {
         Some(source) => import(&client, &source).await,
@@ -97,7 +119,12 @@ pub async fn execute(command: LicenseCommands, formatter: &Formatter) -> ExitCod
     match result {
         Ok(report) => {
             if formatter.is_json() {
-                formatter.json(&serde_json::json!({"schema_version": 3, "type": "server_license", "status":"success", "data":report}));
+                formatter.json(&serde_json::json!({
+                    "schema_version": 3,
+                    "type": OUTPUT_TYPE,
+                    "status": "success",
+                    "data": report,
+                }));
             } else {
                 let status = match report.status {
                     LicenseStatus::Unconfigured => "UNCONFIGURED (no trusted server license key)",
@@ -108,24 +135,22 @@ pub async fn execute(command: LicenseCommands, formatter: &Formatter) -> ExitCod
                 };
                 formatter.println(&format!(
                     "Deployment ID: {}\nLicense: {status}",
-                    report.deployment_id
+                    formatter.sanitize_text(&report.deployment_id)
                 ));
                 if let Some(id) = report.license_id {
-                    formatter.println(&format!("License ID: {id}"));
+                    formatter.println(&format!("License ID: {}", formatter.sanitize_text(&id)));
                 }
                 if let Some(expiry) = report.expires_at {
-                    formatter.println(&format!("Expires: {expiry}"));
+                    formatter.println(&format!("Expires: {}", formatter.sanitize_text(&expiry)));
                 }
                 if let Some(id) = report.key_id {
-                    formatter.println(&format!("Trusted key ID: {id}"));
+                    formatter.println(&format!("Trusted key ID: {}", formatter.sanitize_text(&id)));
                 }
             }
             ExitCode::Success
         }
         Err(error) => {
-            let code = ExitCode::from_i32(error.exit_code()).unwrap_or(ExitCode::GeneralError);
-            formatter.error_with_code(code, &error.to_string());
-            code
+            emit_observability_error(OUTPUT_TYPE, CAPABILITY, error_context, &error, formatter)
         }
     }
 }
