@@ -503,6 +503,7 @@ async fn create(
         || created.state != "paused"
         || created.bucket != args.bucket
         || created.request != request
+        || !matches_bucket_generation(&inventory.inventory.bucket_incarnation, &created)
         || validate_recovery_uuid(&created.id).is_err()
     {
         return Ok(recovery::error("integrity_create", &Error::General("Creation outcome is unknown: the paused-job receipt did not match the request. No automatic resume or recreation was attempted.".into()), true, formatter));
@@ -533,9 +534,9 @@ async fn create(
         endpoint,
         admin_endpoint: bound.then_some(admin_endpoint),
         deployment_id: created.deployment_id.clone(),
+        inventory_bucket_incarnation: created.bucket_incarnation.clone(),
         job: created,
         inventory_observed_at: inventory.inventory.observed_at,
-        inventory_bucket_incarnation: inventory.inventory.bucket_incarnation,
         digest_source_reference: args.digest_source_reference.clone(),
         qualification,
         readiness,
@@ -658,6 +659,32 @@ async fn job(
     Ok(code)
 }
 
+fn matches_bucket_generation(saved: &str, current: &IntegrityJob) -> bool {
+    if saved == current.bucket_incarnation {
+        return true;
+    }
+
+    // Historical receipts stored the raw bucket UUID. V5 projects that UUID
+    // into a deployment- and bucket-specific identifier on both read paths.
+    let Some(deployment) = current.deployment_id.as_deref() else {
+        return false;
+    };
+    if validate_recovery_uuid(saved).is_err() || validate_recovery_uuid(deployment).is_err() {
+        return false;
+    }
+    let (Ok(namespace), Ok(generation)) = (
+        uuid::Uuid::parse_str(deployment),
+        uuid::Uuid::parse_str(saved),
+    ) else {
+        return false;
+    };
+    let name = format!(
+        "rustfs.admin.v5.integrityBucket/{}/{generation}",
+        current.bucket
+    );
+    uuid::Uuid::new_v5(&namespace, name.as_bytes()).to_string() == current.bucket_incarnation
+}
+
 async fn read_job_for_receipt(
     target: &JobTarget,
     path: &Path,
@@ -686,7 +713,7 @@ async fn read_job_for_receipt(
     )?;
     if current.bucket != target.bucket
         || !current.id.eq_ignore_ascii_case(&target.job_id)
-        || current.bucket_incarnation != receipt.job.bucket_incarnation
+        || !matches_bucket_generation(&receipt.job.bucket_incarnation, &current)
         || current.request != receipt.job.request
     {
         return Err(Error::Conflict(

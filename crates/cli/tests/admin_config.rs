@@ -164,7 +164,7 @@ fn config_history_redacts_secret_bearing_data() {
 }
 
 #[test]
-fn config_import_dry_run_preserves_targets_and_ldap() {
+fn config_import_dry_run_previews_resets_only_in_editable_sections() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("scanner.conf");
     std::fs::write(&file, "scanner speed=fast\n").unwrap();
@@ -172,7 +172,7 @@ fn config_import_dry_run_preserves_targets_and_ldap() {
         ("200 OK", SCANNER_HELP),
         (
             "200 OK",
-            r#"{"directives":"scanner speed=default\nnotify_webhook:primary endpoint=\"http://127.0.0.1:9998\"\naudit_webhook:logs endpoint=\"http://127.0.0.1:9998\"","etag":"\"revision\""}"#,
+            r#"{"directives":"scanner speed=default\nheal bitrot_cycle=86400","etag":"\"revision\""}"#,
         ),
     ]);
     let output = run(
@@ -197,11 +197,15 @@ fn config_import_dry_run_preserves_targets_and_ldap() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let result = &value["data"]["operations"][0]["result"];
     let changes = result["diff"]["changes"].as_array().unwrap();
-    assert_eq!(changes.len(), 1);
-    assert_eq!(changes[0]["scope"], "scanner");
-    assert_eq!(changes[0]["after"], "fast");
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0]["scope"], "heal");
+    assert_eq!(changes[0]["before"], "86400");
+    assert!(changes[0]["after"].is_null());
+    assert_eq!(changes[1]["scope"], "scanner");
+    assert_eq!(changes[1]["after"], "fast");
     let warning = result["warning"].as_str().unwrap();
     assert!(warning.contains("LDAP") && warning.contains("targets"));
+    assert!(warning.contains("s3vectors_maintenance") && warning.contains("identity_openid"));
     for path in ["configSchemas/scanner", "configuration/directives"] {
         let request = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(request.method, "GET");
@@ -209,6 +213,43 @@ fn config_import_dry_run_preserves_targets_and_ldap() {
     }
     handle.join().unwrap();
     assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn config_import_rejects_non_editable_sections_before_network_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.txt");
+    for (flag, row) in [
+        (
+            "--dry-run",
+            "notify_webhook:primary endpoint=https://example.invalid",
+        ),
+        ("--yes", "audit_webhook:logs enable=on"),
+        (
+            "--dry-run",
+            "identity_ldap server_addr=ldaps://example.invalid:636",
+        ),
+        ("--yes", "console_storage_units mode=binary"),
+    ] {
+        std::fs::write(&file, format!("scanner cycle=61\n{row}\n")).unwrap();
+        let output = run(
+            &[
+                "admin",
+                "config",
+                "import",
+                "myalias",
+                "--file",
+                file.to_str().unwrap(),
+                flag,
+            ],
+            "http://127.0.0.1:1",
+            &dir,
+        );
+        assert_eq!(output.status.code(), Some(2));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("identity_openid"), "{error}");
+        assert!(!error.contains("example.invalid"));
+    }
 }
 
 #[test]

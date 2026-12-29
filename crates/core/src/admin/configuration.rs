@@ -330,10 +330,33 @@ pub fn config_document_fields(input: &str) -> Result<Vec<(String, String)>> {
     Ok(fields)
 }
 
-/// Reject server redaction markers even on fields unknown to this client.
-pub fn validate_config_import(input: &str) -> Result<()> {
-    for directive in parse_directives(input, false)? {
-        for (_, value) in directive.entries {
+/// Subsystems available to both V5 configuration sections and directive writes.
+pub const EDITABLE_CONFIG_SUBSYSTEMS: &[&str] = &[
+    "scanner",
+    "heal",
+    "storage_class",
+    "s3vectors_maintenance",
+    "identity_openid",
+];
+
+fn editable_directive(row: &ParsedDirective) -> bool {
+    let subsystem = row
+        .scope
+        .split_once(':')
+        .map_or(row.scope.as_str(), |(name, _)| name);
+    EDITABLE_CONFIG_SUBSYSTEMS.contains(&subsystem)
+}
+
+fn parse_import(input: &str) -> Result<Vec<ParsedDirective>> {
+    let directives = parse_directives(input, false)?;
+    for directive in &directives {
+        if !editable_directive(directive) {
+            return Err(Error::Config(format!(
+                "Only these configuration sections are editable through Admin V5: {}.",
+                EDITABLE_CONFIG_SUBSYSTEMS.join(", ")
+            )));
+        }
+        for (_, value) in &directive.entries {
             if value.as_deref() == Some("*redacted*") {
                 return Err(Error::Config(
                     "Redacted secret placeholders cannot be imported".to_string(),
@@ -341,7 +364,12 @@ pub fn validate_config_import(input: &str) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(directives)
+}
+
+/// Reject non-editable sections and redaction markers before contacting the server.
+pub fn validate_config_import(input: &str) -> Result<()> {
+    parse_import(input).map(|_| ())
 }
 
 /// Redact secret-bearing fields in a RustFS line-oriented configuration document.
@@ -464,39 +492,15 @@ pub fn config_mutation_diff(current: &str, directive: &str, delete: bool) -> Res
     })
 }
 
-/// V5 imports may repeat a target from the public export exactly once.
-/// Compare whole rows before flattening to preserve order and duplicate keys.
+/// V5 REPLACE resets only the editable sections. All other sections are preserved.
 pub fn config_import_diff(current: &str, replacement: &str) -> Result<ConfigDiff> {
-    let ordinary = |row: &ParsedDirective| {
-        let subsystem = row.scope.split(':').next().unwrap_or_default();
-        subsystem != "identity_ldap"
-            && !subsystem.starts_with("notify_")
-            && !subsystem.starts_with("audit_")
+    let mut current = if current.trim().is_empty() {
+        Vec::new()
+    } else {
+        parse_directives(current, false)?
     };
-    let (current, targets): (Vec<_>, Vec<_>) = parse_directives(current, false)?
-        .into_iter()
-        .partition(ordinary);
-    let mut exported = targets
-        .into_iter()
-        .filter(|row| row.scope.starts_with("notify_") || row.scope.starts_with("audit_"))
-        .map(|row| (row.scope, row.entries))
-        .collect::<BTreeMap<_, _>>();
-    let (next, protected): (Vec<_>, Vec<_>) = parse_directives(replacement, false)?
-        .into_iter()
-        .partition(ordinary);
-    if next.is_empty() {
-        return Err(Error::Config(
-            "Import requires at least one ordinary configuration setting.".into(),
-        ));
-    }
-    for row in protected {
-        if row.entries.is_empty() || exported.remove(&row.scope) != Some(row.entries) {
-            return Err(Error::Config(
-                "Omit LDAP settings and leave notification and audit targets unchanged during import.".into(),
-            ));
-        }
-    }
-    Ok(replacement_diff(current, next))
+    current.retain(editable_directive);
+    Ok(replacement_diff(current, parse_import(replacement)?))
 }
 
 /// Preview the full revision when a history entry includes its configuration.
@@ -539,46 +543,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_import_checks_protected_rows_before_flattening() {
+    fn config_import_rejects_protected_rows_even_when_unchanged() {
         let target = "notify_webhook:primary enable=on queue_limit=10";
         let current = format!("scanner cycle=60\n{target}");
         for rows in [
+            target.to_owned(),
             format!("{target}\n{target}"),
             "notify_webhook:primary enable=on\nnotify_webhook:primary queue_limit=10".into(),
             "notify_webhook:primary queue_limit=10 enable=on".into(),
             "notify_webhook:primary enable=on enable=on queue_limit=10".into(),
             "identity_ldap".into(),
             "notify_webhook:primary".into(),
+            "audit_webhook:logs enable=on".into(),
+            "identity_ldap server_addr=ldaps://example.invalid:636".into(),
+            "other_subsystem example=value".into(),
         ] {
-            assert!(config_import_diff(&current, &format!("scanner cycle=61\n{rows}")).is_err());
+            let input = format!("scanner cycle=61\n{rows}");
+            assert!(config_import_diff(&current, &input).is_err(), "{rows}");
+            assert!(validate_config_import(&input).is_err(), "{rows}");
         }
+        assert!(config_import_diff(&current, target).is_err());
         let restored = config_restore_diff(&current, "scanner cycle=60").unwrap();
         assert_eq!(restored.changes.len(), 2);
     }
 
     #[test]
-    fn config_import_preserves_protected_scopes_and_rejects_partial_target_rows() {
-        let target = "notify_webhook:primary enable=on queue_limit=10";
-        let current = format!(
-            "scanner cycle=60\n{target}\naudit_webhook:logs enable=on\nidentity_ldap enable=on"
+    fn config_import_only_resets_omitted_editable_subsystems() {
+        let editable = concat!(
+            "scanner cycle=60\nheal bitrot_cycle=86400\nstorage_class standard=EC:2\n",
+            "s3vectors_maintenance enable=on\nidentity_openid:work config_url=https://issuer.invalid/discovery"
         );
-        for replacement in [
-            "scanner cycle=61".to_owned(),
-            format!("scanner cycle=61\n{target}"),
-        ] {
-            let diff = config_import_diff(&current, &replacement).unwrap();
-            assert!(diff.replaces_full_config);
-            assert_eq!(diff.changes.len(), 1);
-            assert_eq!(diff.changes[0].scope, "scanner");
-        }
-        for invalid in [
-            "scanner cycle=61\nnotify_webhook:primary enable=on",
-            "scanner cycle=61\nnotify_webhook:primary enable=off queue_limit=10",
-            "scanner cycle=61\nidentity_ldap enable=on",
-            target,
-        ] {
-            assert!(config_import_diff(&current, invalid).is_err());
-        }
+        let current = format!(
+            "{editable}\nnotify_webhook:primary enable=on\naudit_webhook:logs enable=on\nidentity_ldap enable=on\nother_subsystem example=value"
+        );
+        assert!(validate_config_import(editable).is_ok());
+        assert!(
+            config_import_diff(&current, editable)
+                .unwrap()
+                .changes
+                .is_empty()
+        );
+        let diff = config_import_diff(&current, "scanner cycle=61").unwrap();
+        assert!(diff.replaces_full_config);
+        assert_eq!(diff.changes.len(), 5);
+        assert_eq!(diff.changes.iter().filter(|c| c.after.is_none()).count(), 4);
+        assert!(
+            diff.changes
+                .iter()
+                .any(|c| c.scope == "scanner" && c.after.as_deref() == Some("61"))
+        );
+    }
+
+    #[test]
+    fn config_import_can_populate_an_empty_export_but_not_import_empty_input() {
+        let diff = config_import_diff("", "scanner cycle=61").unwrap();
+        assert_eq!(diff.changes.len(), 1);
+        assert!(diff.changes[0].before.is_none());
+        assert!(config_import_diff("scanner cycle=60", "  ").is_err());
     }
 
     #[test]

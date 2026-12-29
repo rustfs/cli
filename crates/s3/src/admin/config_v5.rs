@@ -7,7 +7,9 @@ use super::{
 use bytes::Bytes;
 use rc_core::{
     Error, Result,
-    admin::{is_sensitive_config_key, recovery::validate_recovery_uuid},
+    admin::{
+        EDITABLE_CONFIG_SUBSYSTEMS, is_sensitive_config_key, recovery::validate_recovery_uuid,
+    },
 };
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -198,12 +200,10 @@ impl AdminV5ConfigSection {
 
     /// Generic configuration writes cannot replace dedicated target operations.
     pub fn validate_write_scope(id: &str) -> Result<()> {
-        if !matches!(
-            id,
-            "scanner" | "heal" | "storage_class" | "s3vectors_maintenance" | "identity_openid"
-        ) && !id
-            .strip_prefix("identity_openid:")
-            .is_some_and(|target| member(target) && !matches!(target, "default" | "_"))
+        if !EDITABLE_CONFIG_SUBSYSTEMS.contains(&id)
+            && !id
+                .strip_prefix("identity_openid:")
+                .is_some_and(|target| member(target) && !matches!(target, "default" | "_"))
         {
             return Err(Error::UnsupportedFeature(
                 "This section does not support Admin v5 configuration changes".into(),

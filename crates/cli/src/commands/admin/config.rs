@@ -41,9 +41,12 @@ pub enum ConfigCommands {
     History(HistoryArgs),
     /// Replace configuration from a history entry
     Restore(RestoreArgs),
-    /// Export the visible server configuration to a file
+    /// Export the five editable configuration sections to a file
     Export(ExportArgs),
-    /// Replace ordinary settings from a file, preserving notification and audit targets and LDAP
+    /// Replace settings in scanner, heal, storage_class, s3vectors_maintenance and identity_openid
+    ///
+    /// Omit all other sections, including notification and audit targets and LDAP.
+    /// RustFS preserves those sections and rejects their directives even if unchanged.
     Import(ImportArgs),
     /// Inspect or update event notification and audit module switches
     #[command(name = "module-switch", subcommand)]
@@ -132,7 +135,7 @@ pub struct ImportArgs {
     pub file: PathBuf,
     #[arg(long)]
     pub dry_run: bool,
-    /// Confirm replacement of ordinary settings, including resets for omitted keys
+    /// Confirm replacement of editable settings, including resets for omitted keys
     #[arg(long)]
     pub yes: bool,
 }
@@ -605,7 +608,7 @@ async fn export(
     Ok(())
 }
 
-const IMPORT_WARNING: &str = "Import resets omitted settings to defaults and preserves notification and audit targets and LDAP settings.";
+const IMPORT_WARNING: &str = "Import resets omitted settings in scanner, heal, storage_class, s3vectors_maintenance and identity_openid to defaults. RustFS preserves all other sections, including notification and audit targets and LDAP.";
 
 async fn import(
     args: ImportArgs,
@@ -623,7 +626,6 @@ async fn import(
             format!("failed to read configuration import: {error}"),
         ))
     })?;
-    validate_config_directive(&content, false)?;
     validate_config_import(&content)?;
     let help_warning = validate_server_document(api, &content).await?;
     let current = api.get_full_config().await?;

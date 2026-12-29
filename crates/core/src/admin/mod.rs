@@ -58,8 +58,8 @@ pub use cluster::{
 };
 pub use configuration::{
     ConfigApi, ConfigChange, ConfigDiff, ConfigDocument, ConfigHelp, ConfigHelpEntry,
-    ConfigHistoryEntry, ConfigMutationResult, ModuleSwitches, config_document_fields,
-    config_import_diff, config_mutation_diff, config_restore_diff,
+    ConfigHistoryEntry, ConfigMutationResult, EDITABLE_CONFIG_SUBSYSTEMS, ModuleSwitches,
+    config_document_fields, config_import_diff, config_mutation_diff, config_restore_diff,
     is_sensitive_key as is_sensitive_config_key, redact_config_document, validate_config_directive,
     validate_config_import,
 };

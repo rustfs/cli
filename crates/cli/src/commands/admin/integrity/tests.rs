@@ -392,6 +392,79 @@ async fn job_completion_requires_every_item_and_a_known_evidence_source() {
     }
 }
 
+// UUIDv5 of INCARNATION in DEPLOYMENT for "bucket", shared with the V5 server test.
+const PUBLIC_GENERATION: &str = "d56aa0a8-2994-58cb-9e2b-b5fa0b6f33cf";
+
+#[tokio::test]
+async fn audit_creation_checks_historical_inventory_before_saving_a_v5_receipt() {
+    for generation in [PUBLIC_GENERATION, ID] {
+        let root = tempfile::tempdir().unwrap();
+        let args = create_args(root.path(), "audit");
+        let path = args.receipt.clone();
+        let mut created = support::job("audit", "paused", "pending");
+        created.bucket_incarnation = generation.into();
+        let api = MockApi::default();
+        api.creates.lock().unwrap().push_back(Ok(created.clone()));
+        let code = execute_with_api(
+            &IntegrityCommands::Audit(args),
+            ENDPOINTS,
+            &api,
+            &formatter(),
+        )
+        .await;
+        if generation == PUBLIC_GENERATION {
+            assert_eq!(code, ExitCode::Success);
+            api.jobs.lock().unwrap().push_back(Ok(created));
+            let (saved, _) = read_job_for_receipt(&target(), &path, ENDPOINTS, &api)
+                .await
+                .unwrap();
+            assert_eq!(saved.inventory_bucket_incarnation, PUBLIC_GENERATION);
+        } else {
+            assert_eq!(code, ExitCode::GeneralError);
+            assert!(!path.exists());
+            assert_eq!(api.calls.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn historical_receipt_matches_only_the_same_bucket_generation_on_v5() {
+    for change in [
+        "same",
+        "deployment",
+        "unconfirmed",
+        "generation",
+        "request",
+        "job",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("receipt.json");
+        let mut saved = receipt("audit");
+        let mut current = support::job("audit", "paused", "pending");
+        current.bucket_incarnation = PUBLIC_GENERATION.into();
+        match change {
+            "deployment" => current.deployment_id = Some(ID.into()),
+            "unconfirmed" => current.deployment_id = None,
+            "generation" => {
+                saved.inventory_bucket_incarnation = ID.into();
+                saved.job.bucket_incarnation = ID.into();
+            }
+            "request" => current.request.items[0].version_id = None,
+            "job" => current.id = INCARNATION.into(),
+            _ => {}
+        }
+        recovery::save_receipt(recovery::prepare_receipt(&path).unwrap(), &path, &saved).unwrap();
+        let api = MockApi::default();
+        api.jobs.lock().unwrap().push_back(Ok(current));
+        let result = read_job_for_receipt(&target(), &path, ENDPOINTS, &api).await;
+        if change == "same" {
+            assert_eq!(result.unwrap().1.bucket_incarnation, PUBLIC_GENERATION);
+        } else {
+            assert!(matches!(result, Err(Error::Conflict(_))), "{change}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn job_with_receipt_compares_durable_request_and_never_controls_job() {
     for change in ["none", "endpoint", "incarnation", "request"] {
