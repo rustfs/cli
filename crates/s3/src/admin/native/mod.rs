@@ -139,6 +139,44 @@ impl AdminClient {
             )),
             StatusCode::FORBIDDEN => Err(access_denied()),
             StatusCode::NOT_FOUND => Err(Error::NotFound("Admin v5 resource not found".into())),
+            status @ (StatusCode::BAD_REQUEST | StatusCode::CONFLICT)
+                if path == "v5/tiers" || path.starts_with("v5/tiers/") =>
+            {
+                let document = read_bounded_response_body(response, 16 * 1024, "Admin v5")
+                    .await
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                let matches = |kind: &str, reason: &str| {
+                    document.as_ref().is_some_and(|doc| {
+                        let error = &doc["error"];
+                        error["code"] == status.as_u16()
+                            && error["status"] == kind
+                            && error["details"].as_array().is_some_and(|details| {
+                                details.iter().any(|detail| {
+                                    detail["domain"] == "admin.rustfs.com"
+                                        && detail["reason"] == reason
+                                })
+                            })
+                    })
+                };
+                if status == StatusCode::BAD_REQUEST {
+                    if matches("INVALID_ARGUMENT", "TIER_INVALID_CREDENTIALS") {
+                        return Err(Error::RequestRejected(
+                            "Remote tier credentials were rejected.".into(),
+                        ));
+                    }
+                    return Err(Error::General(format!(
+                        "Admin v5 request rejected ({status})"
+                    )));
+                }
+                Err(Error::Conflict(
+                    if matches("FAILED_PRECONDITION", "TIER_IN_USE") {
+                        "The tier is still in use.".into()
+                    } else {
+                        "Admin v5 conflict. Refresh the resource before retrying.".into()
+                    },
+                ))
+            }
             StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => Err(Error::Conflict(
                 "Admin v5 conflict. Refresh the resource before retrying.".into(),
             )),

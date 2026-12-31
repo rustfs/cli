@@ -117,7 +117,7 @@ pub struct RemoveTierArgs {
     /// Alias name
     pub alias: String,
 
-    /// Retired option. Admin API v5 rejects forced deletion.
+    /// Allow a lifecycle rule to reference the removed tier. Stored versions still block deletion.
     #[arg(long)]
     pub force: bool,
 }
@@ -251,6 +251,15 @@ pub async fn execute(cmd: TierCommands, output_config: OutputConfig) -> ExitCode
 
 async fn execute_add(args: AddTierArgs, output_config: OutputConfig) -> ExitCode {
     let formatter = Formatter::new(output_config);
+
+    if args.tier_name != args.tier_name.to_uppercase() {
+        formatter.error("Tier names must be uppercase");
+        return ExitCode::UsageError;
+    }
+    if matches!(args.tier_name.as_str(), "STANDARD" | "REDUCED_REDUNDANCY") {
+        formatter.error("This tier name is reserved for a storage class");
+        return ExitCode::UsageError;
+    }
 
     let tier_type: TierType = match args.tier_type.parse() {
         Ok(tt) => tt,
@@ -647,17 +656,13 @@ fn display_or_dash(value: &str) -> &str {
 async fn execute_remove(args: RemoveTierArgs, output_config: OutputConfig) -> ExitCode {
     let formatter = Formatter::new(output_config);
 
-    if args.force {
-        formatter.error("Admin API v5 does not support forced tier deletion");
-        return ExitCode::UsageError;
-    }
     let client = match get_admin_client(&args.alias, &formatter) {
         Ok(client) => client,
         Err(code) => return code,
     };
 
     crate::commands::admin::emit_v5(
-        client.v5_change_tier(&args.tier_name, None).await,
+        client.v5_remove_tier(&args.tier_name, args.force).await,
         &formatter,
     )
 }

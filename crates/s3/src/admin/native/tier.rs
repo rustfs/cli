@@ -241,47 +241,54 @@ impl AdminClient {
             .await?;
         check_tier_write(value, &path).map(|_| ())
     }
-    pub async fn v5_change_tier(&self, name: &str, creds: Option<&TierCreds>) -> Result<Value> {
+    async fn v5_tier_revision(&self, name: &str) -> Result<(String, String)> {
         let path = resource("tiers", name)?;
         let tiers = self.v5_tier_rows().await?;
         let row = tiers
             .iter()
             .find(|v| v["name"] == name)
             .ok_or_else(|| Error::NotFound("Tier".into()))?;
-        let etag = revision(row)?;
+        Ok((path, revision(row)?.to_owned()))
+    }
+
+    pub async fn v5_change_tier(&self, name: &str, creds: Option<&TierCreds>) -> Result<Value> {
+        let Some(creds) = creds else {
+            return self.v5_remove_tier(name, false).await;
+        };
+        let (path, etag) = self.v5_tier_revision(name).await?;
         let request_id = uuid::Uuid::new_v4().to_string();
-        if let Some(creds) = creds {
-            let value = self
-                .v5(
-                    Method::PATCH,
-                    &path,
-                    &[("updateMask", "credentials"), ("requestId", &request_id)],
-                    Some(json!({"name":path,"etag":etag,"credentials":creds})),
-                )
-                .await?;
-            check_tier_write(value, &path)
-        } else {
-            let value = self
-                .v5(
-                    Method::DELETE,
-                    &path,
-                    &[("etag", etag), ("requestId", &request_id)],
-                    None,
-                )
-                .await?;
-            if value["name"] != format!("operations/tier-change-{request_id}")
-                || value["metadata"]["target"] != "tiers"
-            {
-                return Err(unknown_write());
-            }
-            let value = operation(value)?;
-            if value["done"] == true
-                && (value["metadata"]["state"] != "SUCCEEDED" || value["response"] != json!({}))
-            {
-                return Err(unknown_write());
-            }
-            Ok(value)
+        let value = self
+            .v5(
+                Method::PATCH,
+                &path,
+                &[("updateMask", "credentials"), ("requestId", &request_id)],
+                Some(json!({"name":path,"etag":etag,"credentials":creds})),
+            )
+            .await?;
+        check_tier_write(value, &path)
+    }
+
+    pub async fn v5_remove_tier(&self, name: &str, force: bool) -> Result<Value> {
+        let (path, etag) = self.v5_tier_revision(name).await?;
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let mut query = vec![("etag", etag.as_str())];
+        if force {
+            query.push(("force", "true"));
         }
+        query.push(("requestId", &request_id));
+        let value = self.v5(Method::DELETE, &path, &query, None).await?;
+        if value["name"] != format!("operations/tier-change-{request_id}")
+            || value["metadata"]["target"] != "tiers"
+        {
+            return Err(unknown_write());
+        }
+        let value = operation(value)?;
+        if value["done"] == true
+            && (value["metadata"]["state"] != "SUCCEEDED" || value["response"] != json!({}))
+        {
+            return Err(unknown_write());
+        }
+        Ok(value)
     }
     pub async fn v5_tier_mutation(
         &self,
