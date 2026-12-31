@@ -305,6 +305,70 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
 
+      # Record the producer identity for the release provenance statement.
+      - name: Write build receipt (Unix)
+        if: runner.os != 'Windows'
+        env:
+          VERSION: ${{ needs.build-check.outputs.version }}
+          SOURCE_REF: ${{ needs.build-check.outputs.source_ref }}
+          SOURCE_SHA: ${{ needs.build-check.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p build-receipts
+          archive="artifacts/rustfs-cli-${{ matrix.os_name }}-${{ matrix.arch }}-${VERSION}.tar.gz"
+          sha=$(shasum -a 256 "$archive" | awk '{print $1}')
+          cat > "build-receipts/build-receipt-${{ matrix.os_name }}-${{ matrix.arch }}.json" <<EOF
+          {
+            "schema": 1,
+            "repository": "${GITHUB_REPOSITORY}",
+            "workflow": "release.yml",
+            "ref": "${SOURCE_REF}",
+            "commit": "${SOURCE_SHA}",
+            "run_id": "${GITHUB_RUN_ID}",
+            "run_attempt": "${GITHUB_RUN_ATTEMPT}",
+            "target": "${{ matrix.target }}",
+            "os": "${{ matrix.os_name }}",
+            "arch": "${{ matrix.arch }}",
+            "archive": "$(basename "$archive")",
+            "sha256": "${sha}",
+            "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+
+      - name: Write build receipt (Windows)
+        if: runner.os == 'Windows'
+        env:
+          VERSION: ${{ needs.build-check.outputs.version }}
+          SOURCE_REF: ${{ needs.build-check.outputs.source_ref }}
+          SOURCE_SHA: ${{ needs.build-check.outputs.source_sha }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build-receipts | Out-Null
+          $archive = "artifacts/rustfs-cli-${{ matrix.os_name }}-${{ matrix.arch }}-${env:VERSION}.zip"
+          $receipt = @{
+            schema = 1
+            repository = $env:GITHUB_REPOSITORY
+            workflow = "release.yml"
+            ref = $env:SOURCE_REF
+            commit = $env:SOURCE_SHA
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            target = "${{ matrix.target }}"
+            os = "${{ matrix.os_name }}"
+            arch = "${{ matrix.arch }}"
+            archive = (Split-Path $archive -Leaf)
+            sha256 = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLower()
+            built_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          }
+          $receipt | ConvertTo-Json | Set-Content -Path "build-receipts/build-receipt-${{ matrix.os_name }}-${{ matrix.arch }}.json"
+
+      - name: Upload build receipt
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: build-receipt-${{ matrix.os_name }}-${{ matrix.arch }}
+          path: build-receipts/*.json
+          if-no-files-found: error
+
       # Upload to Cloudflare R2
       - name: Upload to Cloudflare R2
         if: needs.build-check.outputs.is_release == 'true'
@@ -415,11 +479,6 @@ jobs:
           ls -laR artifacts/
 
       - name: Prepare release assets
-        env:
-          RELEASE_VERSION: ${{ needs.build-check.outputs.version }}
-          SOURCE_REF: ${{ needs.build-check.outputs.source_ref }}
-          SOURCE_SHA: ${{ needs.build-check.outputs.source_sha }}
-          BUILD_TYPE: ${{ contains(needs.build-check.outputs.version, '-') && 'prerelease' || 'release' }}
         run: |
           mkdir -p release-assets
 
@@ -441,24 +500,12 @@ jobs:
             echo "⚠️ No artifacts found to copy"
           fi
 
-          # Generate the CycloneDX SBOM and in-toto build provenance for the
-          # release assets (same supply-chain records as rustfs/rustfs).
-          python3 scripts/security/generate_release_supply_chain_assets.py \
-            --asset-dir release-assets \
-            --version "${RELEASE_VERSION}" \
-            --tag "${RELEASE_VERSION}" \
-            --build-type "${BUILD_TYPE}" \
-            --repository "${GITHUB_REPOSITORY}" \
-            --ref "${SOURCE_REF}" \
-            --sha "${SOURCE_SHA}" \
-            --run-id "${GITHUB_RUN_ID}" \
-            --run-attempt "${GITHUB_RUN_ATTEMPT}" \
-            --cargo-lock Cargo.lock \
-            --workflow release.yml
-
-          # Generate combined checksums file
+          # Generate combined checksums file for the initial archive set.
+          # Native packages merge their hashes later; the supply-chain
+          # records and final checksum manifest are produced by
+          # finalize-release-assets after packaging completes.
           cd release-assets
-          release_files=(*.tar.gz *.zip *.sbom.cdx.json *.provenance.json)
+          release_files=(*.tar.gz *.zip)
           if (( ${#release_files[@]} > 0 )); then
             sha256sum -- "${release_files[@]}" > SHA256SUMS
             echo "✅ SHA256SUMS generated"
@@ -467,6 +514,9 @@ jobs:
           echo "📦 Release assets:"
           ls -la
 
+      # R2 receives the initial archive asset set only. Native packages,
+      # SBOM/provenance records, the final checksum manifest and Sigstore
+      # bundles are published to the GitHub Release by finalize-release-assets.
       - name: Upload release assets to Cloudflare R2
         continue-on-error: true
         env:
@@ -535,16 +585,84 @@ jobs:
   # Sign the final checksum manifest after the DEB/RPM jobs merge package
   # hashes into it. Consumers verify SHA256SUMS.sigstore.json with
   # cosign verify-blob before trusting an archive digest.
-  sign-release-checksums:
-    name: Sign Release Checksums
+  finalize-release-assets:
+    name: Finalize and Sign Release Assets
     needs: [build-check, package-deb-rpm]
     if: needs.build-check.outputs.is_release == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: write
+      actions: read
       id-token: write
     steps:
+      - name: Checkout release source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.build-check.outputs.source_ref }}
+          persist-credentials: false
+
+      - name: Download build receipts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: build-receipt-*
+          path: build-receipts
+          merge-multiple: true
+
+      - name: Download final release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.build-check.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "${TAG}" --repo "${REPOSITORY}" --dir release-assets --clobber
+          test -f release-assets/SHA256SUMS || { echo "SHA256SUMS is missing from the release" >&2; exit 1; }
+          # The release is still a draft; verify the merged checksum manifest
+          # against the assets it covers before regenerating supply-chain files.
+          (cd release-assets && sha256sum --check --quiet SHA256SUMS)
+
+      - name: Generate final SBOM and provenance
+        env:
+          RELEASE_VERSION: ${{ needs.build-check.outputs.version }}
+          SOURCE_REF: ${{ needs.build-check.outputs.source_ref }}
+          SOURCE_SHA: ${{ needs.build-check.outputs.source_sha }}
+          BUILD_TYPE: ${{ contains(needs.build-check.outputs.version, '-') && 'prerelease' || 'release' }}
+        run: |
+          set -euo pipefail
+          test -d build-receipts && find build-receipts -name '*.json' | grep -q . || { echo "build receipts are missing" >&2; exit 1; }
+          python3 scripts/security/generate_release_supply_chain_assets.py \
+            --asset-dir release-assets \
+            --version "${RELEASE_VERSION}" \
+            --tag "${RELEASE_VERSION}" \
+            --build-type "${BUILD_TYPE}" \
+            --repository "${GITHUB_REPOSITORY}" \
+            --ref "${SOURCE_REF}" \
+            --sha "${SOURCE_SHA}" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --run-attempt "${GITHUB_RUN_ATTEMPT}" \
+            --cargo-lock Cargo.lock \
+            --receipts-dir build-receipts \
+            --update-checksums \
+            --workflow release.yml
+          python3 scripts/security/verify_release_supply_chain_assets.py \
+            --asset-dir release-assets \
+            --version "${RELEASE_VERSION}"
+
+      - name: Upload final supply-chain records
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.build-check.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release upload "${TAG}" \
+            release-assets/SHA256SUMS \
+            "release-assets/rustfs-cli-${TAG}.sbom.cdx.json" \
+            "release-assets/rustfs-cli-${TAG}.provenance.json" \
+            --repo "${REPOSITORY}" --clobber
+
       - name: Install pinned Cosign
         run: |
           set -euo pipefail
@@ -556,7 +674,8 @@ jobs:
             "https://github.com/sigstore/cosign/releases/download/${version}/cosign-linux-amd64"
           printf '%s  %s\n' "${sha256}" "${tmp}" | sha256sum --check -
           install -m 755 "${tmp}" "${RUNNER_TEMP}/cosign"
-      - name: Sign and verify final SHA256SUMS
+
+      - name: Sign and verify final release records
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -565,17 +684,27 @@ jobs:
         run: |
           set -euo pipefail
           signed_dir="$(mktemp -d)"
-          gh release download "${TAG}" --repo "${REPOSITORY}" --pattern 'SHA256SUMS' --dir "${signed_dir}" --clobber
-          test -f "${signed_dir}/SHA256SUMS" || { echo "SHA256SUMS is missing from the release" >&2; exit 1; }
-          "${RUNNER_TEMP}/cosign" sign-blob --yes \
-            --bundle "${signed_dir}/SHA256SUMS.sigstore.json" \
-            "${signed_dir}/SHA256SUMS"
-          "${RUNNER_TEMP}/cosign" verify-blob \
-            --bundle "${signed_dir}/SHA256SUMS.sigstore.json" \
-            --certificate-identity "https://github.com/${REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
-            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-            "${signed_dir}/SHA256SUMS"
-          gh release upload "${TAG}" "${signed_dir}/SHA256SUMS.sigstore.json" --repo "${REPOSITORY}" --clobber
+          gh release download "${TAG}" --repo "${REPOSITORY}" \
+            --pattern 'SHA256SUMS' \
+            --pattern "rustfs-cli-${TAG}.sbom.cdx.json" \
+            --pattern "rustfs-cli-${TAG}.provenance.json" \
+            --dir "${signed_dir}" --clobber
+          for name in SHA256SUMS "rustfs-cli-${TAG}.sbom.cdx.json" "rustfs-cli-${TAG}.provenance.json"; do
+            test -f "${signed_dir}/${name}" || { echo "${name} is missing from the release" >&2; exit 1; }
+            "${RUNNER_TEMP}/cosign" sign-blob --yes \
+              --bundle "${signed_dir}/${name}.sigstore.json" \
+              "${signed_dir}/${name}"
+            "${RUNNER_TEMP}/cosign" verify-blob \
+              --bundle "${signed_dir}/${name}.sigstore.json" \
+              --certificate-identity "https://github.com/${REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              "${signed_dir}/${name}"
+          done
+          gh release upload "${TAG}" \
+            "${signed_dir}/SHA256SUMS.sigstore.json" \
+            "${signed_dir}/rustfs-cli-${TAG}.sbom.cdx.json.sigstore.json" \
+            "${signed_dir}/rustfs-cli-${TAG}.provenance.json.sigstore.json" \
+            --repo "${REPOSITORY}" --clobber
 
   # Publish to crates.io
   publish-crates:

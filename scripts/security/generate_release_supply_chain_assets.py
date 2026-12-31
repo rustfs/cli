@@ -29,16 +29,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cargo-lock", default="Cargo.lock", help="Cargo.lock path.")
     parser.add_argument("--workflow", default="release.yml", help="Workflow that assembled these assets.")
     parser.add_argument("--metadata-file", help="Use an existing cargo metadata JSON file.")
+    parser.add_argument("--receipts-dir", help="Directory with build producer receipt JSON files.")
+    parser.add_argument("--update-checksums", action="store_true", help="Rewrite SHA256SUMS after generating the supply-chain files.")
     return parser.parse_args()
 
 
 def load_packages(metadata_file: str | None, cargo_lock: str) -> list[dict]:
     if metadata_file:
         with open(metadata_file, "r", encoding="utf-8") as handle:
-            return json.load(handle).get("packages", [])
-
-    with open(cargo_lock, "rb") as handle:
-        return tomllib.load(handle).get("package", [])
+            packages = json.load(handle).get("packages", [])
+    else:
+        with open(cargo_lock, "rb") as handle:
+            packages = tomllib.load(handle).get("package", [])
+    if not packages:
+        raise RuntimeError("no packages found in the Cargo lockfile/metadata")
+    return packages
 
 
 def utc_now() -> str:
@@ -80,6 +85,10 @@ def component_from_package(package: dict) -> dict:
     if source:
         component["externalReferences"] = [{"type": "distribution", "url": source}]
 
+    checksum = package.get("checksum")
+    if checksum:
+        component["hashes"] = [{"alg": "SHA-256", "content": checksum}]
+
     return component
 
 
@@ -115,6 +124,20 @@ def build_sbom(packages: list[dict], args: argparse.Namespace, timestamp: str) -
                 "version": component_version,
                 "purl": f"pkg:cargo/{PACKAGE}@{component_version}",
             },
+            "properties": [
+                {
+                    "name": "rustfs:sbom:scope",
+                    "value": "resolved Cargo.lock inventory across all workspace targets and features, including development dependencies; not an observed distribution inventory",
+                },
+                {
+                    "name": "rustfs:sbom:source",
+                    "value": args.cargo_lock,
+                },
+                {
+                    "name": "rustfs:sbom:lockfile-sha256",
+                    "value": sha256_file(Path(args.cargo_lock)),
+                },
+            ],
         },
         "components": components,
     }
@@ -127,7 +150,22 @@ def is_release_asset(path: Path) -> bool:
     return name.endswith((".zip", ".tar.gz", ".tgz", ".deb", ".rpm"))
 
 
-def build_provenance(asset_dir: Path, args: argparse.Namespace, timestamp: str) -> dict:
+def load_receipts(receipts_dir: str | None) -> list[dict]:
+    if not receipts_dir:
+        return []
+    path = Path(receipts_dir)
+    if not path.is_dir():
+        raise RuntimeError(f"receipts directory does not exist: {receipts_dir}")
+    receipts = []
+    for item in sorted(path.glob("*.json")):
+        data = json.loads(item.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise RuntimeError(f"receipt {item.name} is not a JSON object")
+        receipts.append(data)
+    return receipts
+
+
+def build_provenance(asset_dir: Path, args: argparse.Namespace, timestamp: str, receipts: list[dict]) -> dict:
     subjects = []
     for asset in sorted(path for path in asset_dir.iterdir() if path.is_file() and is_release_asset(path)):
         subjects.append(
@@ -145,6 +183,27 @@ def build_provenance(asset_dir: Path, args: argparse.Namespace, timestamp: str) 
     if args.run_attempt:
         invocation = f"{invocation}/attempts/{args.run_attempt}" if invocation else args.run_attempt
 
+    producer_commits = {receipt.get("commit") for receipt in receipts if receipt.get("commit")}
+    if args.sha and any(commit != args.sha for commit in producer_commits):
+        raise RuntimeError("build receipts do not match the release source commit")
+    if not args.sha and len(producer_commits) == 1:
+        args.sha = next(iter(producer_commits))
+    producer_runs = {
+        (receipt.get("run_id"), receipt.get("run_attempt"))
+        for receipt in receipts
+        if receipt.get("run_id")
+    }
+    if len(producer_runs) == 1:
+        run_id, run_attempt = next(iter(producer_runs))
+        invocation = f"{run_id}/attempts/{run_attempt}" if run_attempt else str(run_id)
+
+    internal_parameters = {
+        "sha": args.sha,
+        "repository": args.repository,
+    }
+    if receipts:
+        internal_parameters["producers"] = receipts
+
     return {
         "_type": "https://in-toto.io/Statement/v1",
         "subject": subjects,
@@ -159,10 +218,7 @@ def build_provenance(asset_dir: Path, args: argparse.Namespace, timestamp: str) 
                     "version": args.version,
                     "buildType": args.build_type,
                 },
-                "internalParameters": {
-                    "sha": args.sha,
-                    "repository": args.repository,
-                },
+                "internalParameters": internal_parameters,
                 "resolvedDependencies": [
                     {
                         "uri": f"git+https://github.com/{args.repository}.git",
@@ -174,12 +230,23 @@ def build_provenance(asset_dir: Path, args: argparse.Namespace, timestamp: str) 
                 "builder": {"id": f"https://github.com/{args.repository}/actions"},
                 "metadata": {
                     "invocationId": invocation,
-                    "startedOn": timestamp,
-                    "finishedOn": timestamp,
                 },
             },
         },
     }
+
+
+def update_checksums(asset_dir: Path) -> None:
+    names = sorted(
+        path.name
+        for path in asset_dir.iterdir()
+        if path.is_file()
+        and (is_release_asset(path) or path.name.endswith((".sbom.cdx.json", ".provenance.json")))
+    )
+    lines = []
+    for name in names:
+        lines.append(f"{sha256_file(asset_dir / name)}  {name}")
+    (asset_dir / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def write_json(path: Path, payload: dict) -> None:
@@ -196,13 +263,16 @@ def main() -> int:
 
     timestamp = utc_now()
     packages = load_packages(args.metadata_file, args.cargo_lock)
+    receipts = load_receipts(args.receipts_dir)
     version = safe_version(args.version)
 
     sbom_path = asset_dir / f"{PACKAGE}-{version}.sbom.cdx.json"
     provenance_path = asset_dir / f"{PACKAGE}-{version}.provenance.json"
 
     write_json(sbom_path, build_sbom(packages, args, timestamp))
-    write_json(provenance_path, build_provenance(asset_dir, args, timestamp))
+    write_json(provenance_path, build_provenance(asset_dir, args, timestamp, receipts))
+    if args.update_checksums:
+        update_checksums(asset_dir)
 
     print(f"Generated {sbom_path}")
     print(f"Generated {provenance_path}")
