@@ -45,23 +45,23 @@ use rc_core::admin::{
     ExtensionsCatalog, Group, GroupStatus, HealRuntimeState, HealScanMode, HealStartRequest,
     HealStatus, HealTaskRequest, IAM_ACCESS_KEYS_BULK_CAPABILITY,
     IAM_ACCESS_KEYS_BULK_LDAP_CAPABILITY, IAM_ACCESS_KEYS_BULK_OPENID_CAPABILITY,
-    IAM_POLICY_DETACH_CAPABILITY, IAM_POLICY_ENTITIES_CAPABILITY, INSPECT_ARCHIVE_CONTENT_TYPE,
-    IamArchiveApi, IamArchiveImportResult, IamArchiveInventory, IamMutationApi, IamReadApi,
-    InspectArchiveApi, InspectArchiveCapabilityContract, InspectArchiveTransportRequest,
-    KmsBackupCreateRequest, KmsConfigureRequest, KmsCreateKeyRequest, KmsDeleteKeyRequest,
-    KmsRekeyStartRequest, KmsRestoreAbortRequest, KmsRestoreRequest, KmsServiceState,
-    KmsTagKeyRequest, MAX_ACCOUNT_RESPONSE_BYTES, MAX_BUCKET_METADATA_ARCHIVE_BYTES,
-    MAX_DIAGNOSTIC_RESPONSE_BYTES, MAX_IAM_ARCHIVE_BYTES, MAX_IAM_POLICY_DETACH_REQUEST_BYTES,
-    MAX_INSPECT_ARCHIVE_BYTES, MAX_METRICS_LINE_BYTES, MAX_METRICS_RESPONSE_BYTES,
-    MAX_METRICS_SAMPLES, MAX_REPLICATION_DIFF_RESPONSE_BYTES,
-    MAX_REPLICATION_INSPECTION_RESPONSE_BYTES, MAX_SITE_REPLICATION_ERROR_RESPONSE_BYTES,
-    MAX_SITE_REPLICATION_REPAIR_RESPONSE_BYTES, MAX_SITE_REPLICATION_REQUEST_BYTES,
-    MAX_SITE_REPLICATION_SUCCESS_RESPONSE_BYTES, ManualTransitionJobResponse,
-    ManualTransitionRunRequest, ManualTransitionRunResponse, MetricsBatch, MetricsQuery,
-    ModuleSwitches, ObservabilityApi, OidcValidationRequest, PeerSiteSpec, Policy,
-    PolicyDetachEntity, PolicyDetachRequest, PolicyDetachResult, PolicyEntitiesQuery,
-    PolicyEntitiesResult, PolicyEntity, PolicyInfo, PoolStatus, PoolTarget, RealtimeMetrics,
-    RebalanceStartResult, RebalanceStatus, ReplicateEditStatus, ReplicationDiff,
+    IAM_POLICY_DETACH_CAPABILITY, IAM_POLICY_ENTITIES_CAPABILITY,
+    IAM_USER_POLICY_DETACH_CAPABILITY, INSPECT_ARCHIVE_CONTENT_TYPE, IamArchiveApi,
+    IamArchiveImportResult, IamArchiveInventory, IamMutationApi, IamReadApi, InspectArchiveApi,
+    InspectArchiveCapabilityContract, InspectArchiveTransportRequest, KmsBackupCreateRequest,
+    KmsConfigureRequest, KmsCreateKeyRequest, KmsDeleteKeyRequest, KmsRekeyStartRequest,
+    KmsRestoreAbortRequest, KmsRestoreRequest, KmsServiceState, KmsTagKeyRequest,
+    MAX_ACCOUNT_RESPONSE_BYTES, MAX_BUCKET_METADATA_ARCHIVE_BYTES, MAX_DIAGNOSTIC_RESPONSE_BYTES,
+    MAX_IAM_ARCHIVE_BYTES, MAX_IAM_POLICY_DETACH_REQUEST_BYTES, MAX_INSPECT_ARCHIVE_BYTES,
+    MAX_METRICS_LINE_BYTES, MAX_METRICS_RESPONSE_BYTES, MAX_METRICS_SAMPLES,
+    MAX_REPLICATION_DIFF_RESPONSE_BYTES, MAX_REPLICATION_INSPECTION_RESPONSE_BYTES,
+    MAX_SITE_REPLICATION_ERROR_RESPONSE_BYTES, MAX_SITE_REPLICATION_REPAIR_RESPONSE_BYTES,
+    MAX_SITE_REPLICATION_REQUEST_BYTES, MAX_SITE_REPLICATION_SUCCESS_RESPONSE_BYTES,
+    ManualTransitionJobResponse, ManualTransitionRunRequest, ManualTransitionRunResponse,
+    MetricsBatch, MetricsQuery, ModuleSwitches, ObservabilityApi, OidcValidationRequest,
+    PeerSiteSpec, Policy, PolicyDetachEntity, PolicyDetachRequest, PolicyDetachResult,
+    PolicyEntitiesQuery, PolicyEntitiesResult, PolicyEntity, PolicyInfo, PoolStatus, PoolTarget,
+    RealtimeMetrics, RebalanceStartResult, RebalanceStatus, ReplicateEditStatus, ReplicationDiff,
     ReplicationDiffApi, ReplicationInspectionApi, ReplicationMetricScope, ReplicationMetrics,
     ReplicationMrf, ScannerStatus, SecretValue, ServiceAccount, ServiceActionResult,
     SiteAdminEndpointBinding, SiteAdminEndpointRequest, SiteAdminEndpointRevision, SiteRemoveSpec,
@@ -112,6 +112,17 @@ pub struct AdminV5Capabilities {
     pub supported_views: Vec<AdminV5SupportedViews>,
     #[serde(default)]
     pub features: Vec<String>,
+}
+
+impl AdminV5Capabilities {
+    fn user_policy_edits(&self) -> bool {
+        self.features
+            .iter()
+            .any(|f| f == "USER_ACCESS_POLICIES_ONLY")
+            && ["GetUser", "SetUserAccess"]
+                .iter()
+                .all(|method| self.methods.iter().any(|m| m == method))
+    }
 }
 
 fn valid_capability_names(names: &[String]) -> bool {
@@ -1736,6 +1747,13 @@ impl CapabilityApi for AdminClient {
                 })
             }
         }
+        if caps.user_policy_edits() {
+            entries.push(CapabilityEntry {
+                name: IAM_USER_POLICY_DETACH_CAPABILITY.into(),
+                availability: CapabilityAvailability::Available,
+                reason: None,
+            });
+        }
         Ok(CapabilityReport {
             server_version: None,
             runtime_path: "/rustfs/admin/v5/apiCapabilities".into(),
@@ -3169,10 +3187,33 @@ mod tests {
         mpsc::Receiver<CapturedAdminRequest>,
         thread::JoinHandle<()>,
     ) {
+        start_admin_declared_length_after(response_status, content_length, None)
+    }
+
+    fn start_admin_declared_length_after(
+        response_status: &'static str,
+        content_length: usize,
+        discovery: Option<&'static str>,
+    ) -> (
+        String,
+        mpsc::Receiver<CapturedAdminRequest>,
+        thread::JoinHandle<()>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
         let (sender, receiver) = mpsc::channel();
         let handle = thread::spawn(move || {
+            if let Some(doc) = discovery {
+                let (mut stream, _) = listener.accept().expect("accept discovery");
+                let discovery_request = read_admin_request(&mut stream);
+                assert_eq!(discovery_request.target, "/rustfs/admin/v5/apiCapabilities");
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{doc}",
+                    doc.len()
+                )
+                .unwrap();
+            }
             let (mut stream, _) = listener.accept().expect("accept request");
             sender
                 .send(read_admin_request(&mut stream))

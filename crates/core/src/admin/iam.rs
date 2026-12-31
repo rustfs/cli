@@ -86,6 +86,9 @@ pub const IAM_POLICY_ENTITIES_CAPABILITY: &str = "admin.iam.policy-entities";
 /// Capability name used to guard builtin policy detach mutations.
 pub const IAM_POLICY_DETACH_CAPABILITY: &str = "admin.iam.policy-detach";
 
+/// User-only direct policy edits using the revision of a complete access view.
+pub const IAM_USER_POLICY_DETACH_CAPABILITY: &str = "admin.iam.user-policy-detach";
+
 /// Maximum encoded size accepted for one policy-entity response.
 pub const MAX_IAM_POLICY_ENTITIES_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 

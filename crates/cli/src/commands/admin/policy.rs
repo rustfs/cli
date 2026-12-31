@@ -12,9 +12,10 @@ use crate::output::Formatter;
 use rc_core::Error;
 use rc_core::admin::{
     AdminApi, CapabilityApi, CapabilityAvailability, GroupPolicyEntities,
-    IAM_POLICY_DETACH_CAPABILITY, IAM_POLICY_ENTITIES_CAPABILITY, IamMutationApi, IamReadApi,
-    PolicyDetachEntity, PolicyDetachRequest, PolicyDetachResult, PolicyEntitiesQuery,
-    PolicyEntitiesResult, PolicyEntity, UserPolicyEntities,
+    IAM_POLICY_DETACH_CAPABILITY, IAM_POLICY_ENTITIES_CAPABILITY,
+    IAM_USER_POLICY_DETACH_CAPABILITY, IamMutationApi, IamReadApi, PolicyDetachEntity,
+    PolicyDetachRequest, PolicyDetachResult, PolicyEntitiesQuery, PolicyEntitiesResult,
+    PolicyEntity, UserPolicyEntities,
 };
 
 /// Policy management subcommands
@@ -320,7 +321,14 @@ async fn execute_detach_with_api(
             );
         }
     };
-    match report.capability(IAM_POLICY_DETACH_CAPABILITY) {
+    let capability = report.capability(IAM_POLICY_DETACH_CAPABILITY).or_else(|| {
+        if request.entity == PolicyDetachEntity::User {
+            report.capability(IAM_USER_POLICY_DETACH_CAPABILITY)
+        } else {
+            None
+        }
+    });
+    match capability {
         Some(capability) if capability.availability == CapabilityAvailability::Available => {}
         Some(capability) if capability.availability == CapabilityAvailability::PermissionDenied => {
             return emit_policy_detach_error(

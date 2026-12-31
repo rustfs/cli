@@ -76,14 +76,14 @@ pub use diagnostics::{
 };
 pub use iam::{
     GroupPolicyEntities, IAM_POLICY_DETACH_CAPABILITY, IAM_POLICY_ENTITIES_CAPABILITY,
-    IamArchiveApi, IamArchiveImportResult, IamArchiveImportSection, IamArchiveInventory,
-    IamArchiveResultEntities, IamMutationApi, IamReadApi, MAX_IAM_ARCHIVE_BYTES,
-    MAX_IAM_IMPORT_RESPONSE_BYTES, MAX_IAM_POLICY_DETACH_POLICIES,
-    MAX_IAM_POLICY_DETACH_REQUEST_BYTES, MAX_IAM_POLICY_DETACH_RESPONSE_BYTES,
-    MAX_IAM_POLICY_DETACH_SELECTOR_BYTES, MAX_IAM_POLICY_ENTITIES_RESPONSE_BYTES,
-    MAX_IAM_POLICY_ENTITY_SELECTOR_BYTES, MAX_IAM_POLICY_ENTITY_SELECTORS, PolicyDetachEntity,
-    PolicyDetachRequest, PolicyDetachResult, PolicyEntities, PolicyEntitiesQuery,
-    PolicyEntitiesResult, UserPolicyEntities,
+    IAM_USER_POLICY_DETACH_CAPABILITY, IamArchiveApi, IamArchiveImportResult,
+    IamArchiveImportSection, IamArchiveInventory, IamArchiveResultEntities, IamMutationApi,
+    IamReadApi, MAX_IAM_ARCHIVE_BYTES, MAX_IAM_IMPORT_RESPONSE_BYTES,
+    MAX_IAM_POLICY_DETACH_POLICIES, MAX_IAM_POLICY_DETACH_REQUEST_BYTES,
+    MAX_IAM_POLICY_DETACH_RESPONSE_BYTES, MAX_IAM_POLICY_DETACH_SELECTOR_BYTES,
+    MAX_IAM_POLICY_ENTITIES_RESPONSE_BYTES, MAX_IAM_POLICY_ENTITY_SELECTOR_BYTES,
+    MAX_IAM_POLICY_ENTITY_SELECTORS, PolicyDetachEntity, PolicyDetachRequest, PolicyDetachResult,
+    PolicyEntities, PolicyEntitiesQuery, PolicyEntitiesResult, UserPolicyEntities,
 };
 pub use inspect_archive::{
     EncryptedInspectArchive, INSPECT_ARCHIVE_CAPABILITY, INSPECT_ARCHIVE_COMPLETION,
