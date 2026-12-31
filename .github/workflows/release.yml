@@ -415,6 +415,11 @@ jobs:
           ls -laR artifacts/
 
       - name: Prepare release assets
+        env:
+          RELEASE_VERSION: ${{ needs.build-check.outputs.version }}
+          SOURCE_REF: ${{ needs.build-check.outputs.source_ref }}
+          SOURCE_SHA: ${{ needs.build-check.outputs.source_sha }}
+          BUILD_TYPE: ${{ contains(needs.build-check.outputs.version, '-') && 'prerelease' || 'release' }}
         run: |
           mkdir -p release-assets
 
@@ -436,9 +441,24 @@ jobs:
             echo "⚠️ No artifacts found to copy"
           fi
 
+          # Generate the CycloneDX SBOM and in-toto build provenance for the
+          # release assets (same supply-chain records as rustfs/rustfs).
+          python3 scripts/security/generate_release_supply_chain_assets.py \
+            --asset-dir release-assets \
+            --version "${RELEASE_VERSION}" \
+            --tag "${RELEASE_VERSION}" \
+            --build-type "${BUILD_TYPE}" \
+            --repository "${GITHUB_REPOSITORY}" \
+            --ref "${SOURCE_REF}" \
+            --sha "${SOURCE_SHA}" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --run-attempt "${GITHUB_RUN_ATTEMPT}" \
+            --cargo-lock Cargo.lock \
+            --workflow release.yml
+
           # Generate combined checksums file
           cd release-assets
-          release_files=(*.tar.gz *.zip)
+          release_files=(*.tar.gz *.zip *.sbom.cdx.json *.provenance.json)
           if (( ${#release_files[@]} > 0 )); then
             sha256sum -- "${release_files[@]}" > SHA256SUMS
             echo "✅ SHA256SUMS generated"
