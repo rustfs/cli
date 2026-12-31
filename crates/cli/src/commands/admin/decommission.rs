@@ -40,6 +40,10 @@ pub struct StatusArgs {
     /// Alias name of the server
     pub alias: String,
 
+    /// Include capacity and operation diagnostics from the serving node.
+    #[arg(long)]
+    pub detail: bool,
+
     /// Pool command line, or zero-based pool ID with --by-id
     pub pool: Option<String>,
 
@@ -102,6 +106,14 @@ async fn execute_status(args: StatusArgs, formatter: &Formatter) -> ExitCode {
         Ok(c) => c,
         Err(code) => return code,
     };
+    if args.detail {
+        return super::emit_v5(
+            client
+                .v5_decommission_detail(args.pool.as_deref(), args.by_id)
+                .await,
+            formatter,
+        );
+    }
     super::emit_v5(
         client
             .v5_decommission_target(args.pool.as_deref(), args.by_id, "status")

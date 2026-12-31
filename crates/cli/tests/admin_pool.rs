@@ -75,3 +75,44 @@ fn pool_status_resolves_zero_based_index_and_command_line_from_snapshot() {
         assert_eq!(out, row);
     }
 }
+
+#[test]
+fn detail_commands_use_the_requested_v5_snapshot() {
+    let row = json!({"name": format!("pools/{}", "a".repeat(64)), "id":2,"cmdline":"/data2", "status":"Active"});
+    let document = json!({"snapshotEtag":"\"revision\"", "pools":[row]});
+    for (args, path, expected) in [
+        (
+            vec!["pool", "list", "myalias", "--detail"],
+            "pools",
+            &document,
+        ),
+        (
+            vec!["pool", "status", "myalias", "2", "--by-id", "--detail"],
+            "pools",
+            &row,
+        ),
+        (
+            vec!["pool", "status", "myalias", "/data2", "--detail"],
+            "pools",
+            &row,
+        ),
+        (
+            vec!["decommission", "status", "myalias", "--detail"],
+            "decommissions",
+            &document,
+        ),
+    ] {
+        let (out, _) = run(
+            &args,
+            vec![("GET", format!("{path}?view=DETAIL"), document.clone())],
+        );
+        assert_eq!(&out, expected);
+    }
+    let idle =
+        json!({"name":"rebalance","state":"NOT_STARTED","pools":[],"pendingTerminalReload":false});
+    let (out, _) = run(
+        &["rebalance", "status", "myalias", "--detail"],
+        vec![("GET", "rebalance?view=DETAIL".into(), idle.clone())],
+    );
+    assert_eq!(out, idle);
+}

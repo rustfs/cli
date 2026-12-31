@@ -100,6 +100,71 @@ impl AdminClient {
         }
         operation(self.v5_post("scanner:resetCycle",json!({"etag":revision(&scanner)?,"reason":"Operator requested a full scanner cycle via rc"})).await?)
     }
+    async fn pool_detail(&self, path: &str, selector: Option<&str>, by_id: bool) -> Result<Value> {
+        let snapshot = self
+            .v5(Method::GET, path, &[("view", "DETAIL")], None)
+            .await?;
+        field(&snapshot, "snapshotEtag")?;
+        let rows = snapshot["pools"].as_array().ok_or_else(bad)?;
+        for row in rows {
+            pool_id(id(field(row, "name")?, "pools")?)?;
+            field(row, "cmdline")?;
+            row["id"].as_u64().ok_or_else(bad)?;
+        }
+        let Some(selector) = selector else {
+            return Ok(snapshot);
+        };
+        let (field, value) =
+            if let Ok(key) = pool_id(selector) {
+                ("name", json!(format!("pools/{key}")))
+            } else if by_id {
+                (
+                    "id",
+                    json!(selector.parse::<u64>().map_err(|_| Error::InvalidPath(
+                        "Expected a zero-based pool index".into()
+                    ))?),
+                )
+            } else {
+                ("cmdline", json!(selector))
+            };
+        let mut matches = rows.iter().filter(|row| row[field] == value);
+        let row = matches
+            .next()
+            .ok_or_else(|| Error::NotFound("Pool".into()))?;
+        if matches.next().is_some() {
+            return Err(Error::Conflict("Ambiguous pool selector".into()));
+        }
+        Ok(row.clone())
+    }
+
+    pub async fn v5_pool_detail(&self, selector: Option<&str>, by_id: bool) -> Result<Value> {
+        self.pool_detail("pools", selector, by_id).await
+    }
+
+    pub async fn v5_decommission_detail(
+        &self,
+        selector: Option<&str>,
+        by_id: bool,
+    ) -> Result<Value> {
+        self.pool_detail("decommissions", selector, by_id).await
+    }
+
+    pub async fn v5_rebalance_detail(&self) -> Result<Value> {
+        let status = self
+            .v5(Method::GET, "rebalance", &[("view", "DETAIL")], None)
+            .await?;
+        if field(&status, "name")? != "rebalance" {
+            return Err(bad());
+        }
+        if field(&status, "state")? != "NOT_STARTED" {
+            let run = field(&status["detail"], "id")?;
+            if field(&status, "operation")? != format!("operations/rebalance-{run}") {
+                return Err(bad());
+            }
+        }
+        Ok(status)
+    }
+
     pub async fn v5_pool(&self, pool: Option<&str>) -> Result<Value> {
         if let Some(p) = pool {
             return self.v5_resource("pools", pool_id(p)?).await;
