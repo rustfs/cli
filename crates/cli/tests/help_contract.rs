@@ -715,17 +715,22 @@ fn nested_subcommand_help_contract() {
         HelpCase {
             args: &["admin", "replicate", "resync", "start"],
             usage: "Usage: rc admin replicate resync start [OPTIONS] --site <SITE> <ALIAS>",
-            expected_tokens: &["--site", "--yes"],
+            expected_tokens: &["--site", "--yes", "remote site"],
         },
         HelpCase {
             args: &["admin", "replicate", "resync", "status"],
             usage: "Usage: rc admin replicate resync status [OPTIONS] --site <SITE> <ALIAS>",
-            expected_tokens: &["--site"],
+            expected_tokens: &["--site", "resync name"],
         },
         HelpCase {
             args: &["admin", "replicate", "resync", "cancel"],
             usage: "Usage: rc admin replicate resync cancel [OPTIONS] --site <SITE> <ALIAS>",
-            expected_tokens: &["--site", "--yes"],
+            expected_tokens: &["--site", "--yes", "resync name"],
+        },
+        HelpCase {
+            args: &["admin", "replicate", "remove"],
+            usage: "Usage: rc admin replicate remove [OPTIONS] <ALIAS>",
+            expected_tokens: &["--site", "--all", "--force", "unavailable in V5"],
         },
         HelpCase {
             args: &["admin", "replicate", "repair"],
