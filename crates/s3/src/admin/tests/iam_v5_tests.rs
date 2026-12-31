@@ -1,5 +1,7 @@
 use super::*;
 
+const BINDING_CAPS: &str = r#"{"name":"apiCapabilities","apiVersion":"v5","methods":["DetachPolicies","SearchPolicyBindings"]}"#;
+
 const V5_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
 #[tokio::test]
@@ -143,6 +145,7 @@ async fn iam_policy_detach_sends_one_typed_target_and_normalizes_multi_policy_re
 #[tokio::test]
 async fn iam_policy_detach_noop_retry_reports_every_requested_policy_unchanged() {
     let (endpoint, _receiver, handle) = start_admin_sequence_server(vec![
+        ("200 OK", BINDING_CAPS),
         (
             "200 OK",
             r#"{"policyBindings":[{"principal":"users/alice","policies":[],"etag":"\"before\""}]}"#,
@@ -183,7 +186,8 @@ async fn iam_policy_detach_classifies_missing_entity_and_access_denial() {
             "auth",
         ),
     ] {
-        let (endpoint, _receiver, handle) = start_admin_test_server(status, body);
+        let (endpoint, _receiver, handle) =
+            start_admin_sequence_server(vec![("200 OK", BINDING_CAPS), (status, body)]);
         let client = admin_client_for_endpoint(&endpoint);
         let request = PolicyDetachRequest::new(
             vec!["readonly".to_string()],
@@ -292,7 +296,8 @@ async fn iam_policy_detach_rejects_malformed_and_oversized_responses() {
     )
     .expect("valid detach request");
 
-    let (endpoint, _receiver, handle) = start_admin_test_server("200 OK", "{");
+    let (endpoint, _receiver, handle) =
+        start_admin_sequence_server(vec![("200 OK", BINDING_CAPS), ("200 OK", "{")]);
     let malformed = admin_client_for_endpoint(&endpoint)
         .detach_policies(&request)
         .await
@@ -303,7 +308,7 @@ async fn iam_policy_detach_rejects_malformed_and_oversized_responses() {
     handle.join().expect("join malformed detach server");
 
     let (endpoint, _receiver, handle) =
-        start_admin_declared_length_server("200 OK", V5_RESPONSE_LIMIT + 1);
+        start_admin_declared_length_after("200 OK", V5_RESPONSE_LIMIT + 1, Some(BINDING_CAPS));
     let oversized = admin_client_for_endpoint(&endpoint)
         .detach_policies(&request)
         .await
@@ -421,4 +426,34 @@ async fn update_service_account_binds_revision_and_patch_mask() {
         serde_json::json!({"name":"serviceAccounts/service key","etag":"\"revision\"","policy":{"Version":"2012-10-17"},"description":"Updated description"})
     );
     handle.join().expect("server thread should finish");
+}
+
+#[tokio::test]
+async fn distributed_noop_detach_still_requires_authorization() {
+    let (endpoint, rx, handle) = start_admin_sequence_server(vec![
+        (
+            "200 OK",
+            r#"{"name":"apiCapabilities","apiVersion":"v5","methods":["GetUser","SetUserAccess"],"features":["USER_ACCESS_POLICIES_ONLY"]}"#,
+        ),
+        (
+            "200 OK",
+            r#"{"name":"users/alice","accessKey":"alice","accessEtag":"\"before\"","policyStatus":{"state":"AVAILABLE"},"policies":[]}"#,
+        ),
+        (
+            "403 Forbidden",
+            r#"{"error":{"status":"PERMISSION_DENIED"}}"#,
+        ),
+    ]);
+    let client = admin_client_for_endpoint(&endpoint);
+    let req = PolicyDetachRequest::new(
+        vec!["readonly".to_string()],
+        PolicyDetachEntity::User,
+        "alice".to_string(),
+    )
+    .unwrap();
+    let result = client.detach_policies(&req).await;
+    assert!(matches!(result, Err(Error::Auth(_))));
+    handle.join().unwrap();
+    let sent = rx.iter().last().unwrap();
+    assert_eq!(sent.target, "/rustfs/admin/v5/users/alice:setAccess");
 }

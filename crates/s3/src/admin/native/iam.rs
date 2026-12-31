@@ -51,6 +51,69 @@ pub(in crate::admin) fn service_account(v: &Value) -> Result<ServiceAccount> {
     Ok(sa)
 }
 impl AdminClient {
+    async fn user_policy_view(&self, path: &str, entity: &str) -> Result<(Vec<String>, String)> {
+        let view = self
+            .v5(Method::GET, path, &[("view", "DETAIL")], None)
+            .await?;
+        if field(&view, "name")? != format!("users/{entity}")
+            || field(&view, "accessKey")? != entity
+            || view["policyStatus"]["state"] != "AVAILABLE"
+            || !view["policies"].is_array()
+        {
+            return Err(bad());
+        }
+        let policies = names(&view, "policies", "policies")?;
+        if !valid_capability_names(&policies) || policies.iter().any(|p| p.contains(',')) {
+            return Err(bad());
+        }
+        Ok((
+            policies,
+            checked_etag(field(&view, "accessEtag")?)?.to_owned(),
+        ))
+    }
+
+    async fn v5_user_policy_change(
+        &self,
+        entity: &str,
+        policies: &[String],
+        attach: bool,
+    ) -> Result<Vec<String>> {
+        let path = resource("users", entity)?;
+        let (before, etag) = self.user_policy_view(&path, entity).await?;
+        let changed: Vec<_> = policies
+            .iter()
+            .filter(|p| before.contains(p) != attach)
+            .cloned()
+            .collect();
+        // The server must authorize even a no-op against this exact revision.
+        let mut next: std::collections::BTreeSet<_> = before.into_iter().collect();
+        for name in &changed {
+            if attach {
+                next.insert(name.clone());
+            } else {
+                next.remove(name);
+            }
+        }
+        let refs: Vec<_> = next.iter().map(|p| format!("policies/{p}")).collect();
+        let receipt = self
+            .v5_post(
+                &format!("{path}:setAccess"),
+                json!({"policies":refs,"etag":etag}),
+            )
+            .await?;
+        let (after, revision) = self
+            .user_policy_view(&path, entity)
+            .await
+            .map_err(|_| unknown_write())?;
+        if receipt["name"] != format!("users/{entity}")
+            || receipt["accessEtag"] != revision
+            || next != after.into_iter().collect()
+        {
+            return Err(unknown_write());
+        }
+        Ok(changed)
+    }
+
     pub(in crate::admin) async fn v5_binding_change(
         &self,
         group: bool,
@@ -66,6 +129,9 @@ impl AdminClient {
             return Err(Error::InvalidPath(
                 "Policy binding request exceeds the request size limit".into(),
             ));
+        }
+        if !group && self.get_v5_api_capabilities().await?.user_policy_edits() {
+            return self.v5_user_policy_change(entity, policies, attach).await;
         }
         let bindings = self
             .pages(

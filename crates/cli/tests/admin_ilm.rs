@@ -1206,12 +1206,14 @@ fn tier_info_accepts_directory_names_and_decimal_inventory() {
 
 #[test]
 fn tier_writes_bind_request_id_and_target_without_replaying() {
-    for (action, wrong) in [
-        ("add", false),
-        ("edit", false),
-        ("remove", false),
-        ("edit", true),
-        ("remove", true),
+    for (action, wrong, force) in [
+        ("add", false, false),
+        ("edit", false, false),
+        ("remove", false, false),
+        ("remove", false, true),
+        ("edit", true, false),
+        ("remove", true, false),
+        ("remove", true, true),
     ] {
         let config = tempfile::tempdir().unwrap();
         let (endpoint, rx) = admin_support::start_routed_test_server(move |req| {
@@ -1246,6 +1248,9 @@ fn tier_writes_bind_request_id_and_target_without_replaying() {
                 "archive",
             ]);
         }
+        if force {
+            args.push("--force");
+        }
         if action != "remove" {
             args.extend([
                 "--access-key",
@@ -1272,6 +1277,7 @@ fn tier_writes_bind_request_id_and_target_without_replaying() {
         let (method, path) = match action {
             "add" => ("POST", "tiers?tierId=COLD"),
             "edit" => ("PATCH", "tiers/COLD?updateMask=credentials"),
+            "remove" if force => ("DELETE", "tiers/COLD?etag=%22prior%22&force=true"),
             _ => ("DELETE", "tiers/COLD?etag=%22prior%22"),
         };
         assert_eq!(req.method, method);
@@ -1295,5 +1301,85 @@ fn tier_writes_bind_request_id_and_target_without_replaying() {
         if wrong {
             assert!(String::from_utf8_lossy(&out.stderr).contains("outcome is unknown"));
         }
+    }
+}
+
+#[test]
+fn tier_removal_only_renders_the_typed_reference_conflict() {
+    for reason in ["TIER_IN_USE", "ETAG_MISMATCH"] {
+        let config = tempfile::tempdir().unwrap();
+        let (endpoint, rx) = admin_support::start_routed_test_server(move |req| {
+            if req.method == "GET" {
+                return ("200 OK", serde_json::json!({"tiers":[{"name":"COLD","provider":"s3","etag":"\"prior\""}]}).to_string());
+            }
+            ("409 Conflict", serde_json::json!({"error":{
+                "code":409,"status":"FAILED_PRECONDITION","message":"remote details must stay private",
+                "details":[{"domain":"admin.rustfs.com","reason":reason}]
+            }}).to_string())
+        });
+        let out = Command::new(rc_binary())
+            .args(["ilm", "tier", "remove", "COLD", "local"])
+            .env("RC_CONFIG_DIR", config.path())
+            .env("RC_HOST_local", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_local", &endpoint)
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            message.contains("tier is still in use"),
+            reason == "TIER_IN_USE",
+            "{message}"
+        );
+        assert!(!message.contains("remote details"));
+        assert_eq!(rx.try_iter().count(), 2);
+    }
+}
+
+#[test]
+fn tier_add_only_reports_confirmed_credential_errors() {
+    for reason in ["TIER_INVALID_CREDENTIALS", "INVALID_REQUEST"] {
+        let config = tempfile::tempdir().unwrap();
+        let (endpoint, rx) = admin_support::start_routed_test_server(move |_| {
+            ("400 Bad Request", serde_json::json!({"error":{
+                "code":400,"status":"INVALID_ARGUMENT","message":"remote details must stay private",
+                "details":[{"domain":"admin.rustfs.com","reason":reason}]
+            }}).to_string())
+        });
+        let out = Command::new(rc_binary())
+            .args([
+                "ilm",
+                "tier",
+                "add",
+                "rustfs",
+                "COLD",
+                "local",
+                "--endpoint",
+                "https://example.org",
+                "--bucket",
+                "cold",
+                "--access-key",
+                "test-key",
+                "--secret-key",
+                "test-secret",
+            ])
+            .env("RC_CONFIG_DIR", config.path())
+            .env("RC_HOST_local", rc_host_alias(&endpoint))
+            .env("RC_ADMIN_ENDPOINT_local", &endpoint)
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            message.contains("tier credentials were rejected"),
+            reason == "TIER_INVALID_CREDENTIALS",
+            "{message}"
+        );
+        assert!(!message.contains("remote details"));
+        assert_eq!(rx.try_iter().count(), 1);
     }
 }

@@ -32,6 +32,10 @@ pub struct StartArgs {
 pub struct StatusArgs {
     /// Alias name of the server
     pub alias: String,
+
+    /// Include capacity and operation diagnostics from the serving node.
+    #[arg(long)]
+    pub detail: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -62,6 +66,9 @@ pub(super) async fn execute_status(args: StatusArgs, formatter: &Formatter) -> E
         Ok(c) => c,
         Err(code) => return code,
     };
+    if args.detail {
+        return super::emit_v5(client.v5_rebalance_detail().await, formatter);
+    }
     super::emit_v5(client.v5_rebalance("status").await, formatter)
 }
 
