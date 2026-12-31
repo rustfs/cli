@@ -41,7 +41,7 @@ pub enum ReplicateCommands {
     /// Safely edit one exact site replication peer
     Edit(EditArgs),
 
-    /// Manage persisted site resync operation snapshots
+    /// Start, inspect or cancel a site resync
     Resync(ResyncArgs),
 
     /// Plan, execute, or inspect durable site replication repair
@@ -122,13 +122,13 @@ pub struct ResyncArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ResyncCommands {
-    /// Start resync for one exact peer and retain the mutation snapshot
+    /// Start a resync for a remote site and save the returned name
     Start(ResyncMutationArgs),
 
-    /// Read the persisted snapshot from the last start or cancel request
+    /// Read the progress and bucket results of a named resync
     Status(ResyncStatusArgs),
 
-    /// Cancel resync for one exact peer and retain the mutation snapshot
+    /// Cancel an active run by its resync name
     Cancel(ResyncMutationArgs),
 }
 
@@ -137,7 +137,7 @@ pub struct ResyncMutationArgs {
     /// Alias name of the server
     pub alias: String,
 
-    /// Exact deployment ID or unique exact site name
+    /// Remote site name or ID for start, returned resync name for cancel
     #[arg(long)]
     pub site: String,
 
@@ -151,7 +151,7 @@ pub struct ResyncStatusArgs {
     /// Alias name of the server
     pub alias: String,
 
-    /// Exact deployment ID or unique exact site name
+    /// The resync name returned by start
     #[arg(long)]
     pub site: String,
 }
@@ -279,19 +279,19 @@ pub struct RemoveArgs {
     #[arg(long)]
     pub all: bool,
 
-    /// Permanently retire the selected remote sites through the durable v2 protocol
+    /// Forced retirement is unavailable in V5. All peers must acknowledge removal
     #[arg(long)]
     pub force: bool,
 
-    /// Remote sites allowed to miss acknowledgements when dissolving all sites
+    /// Legacy option for forced retirement, unavailable in V5
     #[arg(long = "decommissioned-site", requires_all = ["all", "force"])]
     pub decommissioned_sites: Vec<String>,
 
-    /// Resume an exact durable removal operation
+    /// Legacy forced removal operation, unavailable in V5
     #[arg(long, requires = "force")]
     pub operation_id: Option<String>,
 
-    /// Confirm permanent decommissioning
+    /// Legacy confirmation for forced retirement, unavailable in V5
     #[arg(long, requires = "force")]
     pub yes: bool,
 }
